@@ -22,7 +22,7 @@ export const DEFAULT_REASONER_MAX_DIFF_BYTES = 24000;
 export const MAX_REASONER_RETRY_TOKENS = 32768;
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 1_500;
-export const DEFAULT_MAX_CHUNKS = 16;
+export const DEFAULT_MAX_CHUNKS = 32;
 export const DEFAULT_CONCURRENCY = 4;
 
 export function isReasoningModelName(model) {
@@ -88,8 +88,10 @@ function parsePositiveInt(raw, flagName) {
 }
 
 function readFlagValue(argv, index, flagName) {
-  const val = argv[index + 1];
-  if (val === undefined || val.length === 0 || (flagName === "--base" && val.startsWith("-"))) {
+  const raw = argv[index + 1];
+  const isRefFlag = flagName === "--base" || flagName === "--head";
+  const val = isRefFlag && typeof raw === "string" ? raw.trim() : raw;
+  if (val === undefined || val.length === 0 || (isRefFlag && val.startsWith("-"))) {
     throw new Error(`Missing or invalid value for ${flagName}`);
   }
   return val;
@@ -130,6 +132,7 @@ export function parseCiReviewArgs(argv, env = process.env) {
   const envModel = String(env.AI_REVIEW_API_MODEL ?? "").trim();
   const envMaxTokens = String(env.AI_REVIEW_API_MAX_TOKENS ?? "").trim();
   const envMaxDiffBytes = String(env.AI_REVIEW_API_MAX_DIFF_BYTES ?? "").trim();
+  const envMaxChunks = String(env.AI_REVIEW_API_MAX_CHUNKS ?? "").trim();
   const envTimeoutMs = String(env.AI_REVIEW_API_TIMEOUT_MS ?? "").trim();
   const envConcurrency = String(env.AI_REVIEW_API_CONCURRENCY ?? "").trim();
 
@@ -137,11 +140,12 @@ export function parseCiReviewArgs(argv, env = process.env) {
   let hasExplicitMaxDiffBytes = Boolean(envMaxDiffBytes);
   const opts = {
     base: null,
+    head: null,
     apiKey: String(env.AI_REVIEW_API_KEY || env.DEEPSEEK_API_KEY || "").trim(),
     apiBase: envBase ? validateApiBase(envBase) : DEFAULT_API_BASE,
     model: envModel || DEFAULT_API_MODEL,
     maxDiffBytes: envMaxDiffBytes ? parsePositiveInt(envMaxDiffBytes, "AI_REVIEW_API_MAX_DIFF_BYTES") : DEFAULT_MAX_DIFF_BYTES,
-    maxChunks: DEFAULT_MAX_CHUNKS,
+    maxChunks: envMaxChunks ? parsePositiveInt(envMaxChunks, "AI_REVIEW_API_MAX_CHUNKS") : DEFAULT_MAX_CHUNKS,
     concurrency: envConcurrency ? parsePositiveInt(envConcurrency, "AI_REVIEW_API_CONCURRENCY") : DEFAULT_CONCURRENCY,
     maxTokens: envMaxTokens ? parsePositiveInt(envMaxTokens, "AI_REVIEW_API_MAX_TOKENS") : DEFAULT_MAX_TOKENS,
     timeoutMs: envTimeoutMs ? parsePositiveInt(envTimeoutMs, "AI_REVIEW_API_TIMEOUT_MS") : DEFAULT_TIMEOUT_MS,
@@ -166,6 +170,13 @@ export function parseCiReviewArgs(argv, env = process.env) {
       const val = arg.slice("--base=".length);
       if (!val || val.startsWith("-")) throw new Error("Invalid value for --base");
       opts.base = val;
+    } else if (arg === "--head") {
+      opts.head = readFlagValue(argv, i, "--head");
+      i += 1;
+    } else if (arg.startsWith("--head=")) {
+      const val = arg.slice("--head=".length).trim();
+      if (!val || val.startsWith("-")) throw new Error("Invalid value for --head");
+      opts.head = val;
     } else if (arg === "--model") {
       opts.model = readFlagValue(argv, i, "--model");
       i += 1;
@@ -616,11 +627,12 @@ function printHelp() {
   console.log(`Usage: node scripts/ci-ai-review.mjs [options]
 
 Options:
-  --base <ref>             Diff base ref (<ref>...HEAD)
+  --base <ref>             Diff base ref (<ref>...HEAD, or <base>...<head> with --head)
+  --head <ref>             Diff head ref (commit-to-commit with --base; omits working tree)
   --model <name>           Model name (default: ${DEFAULT_API_MODEL}, or AI_REVIEW_API_MODEL)
   --api-base <url>         OpenAI-compatible base URL (default: ${DEFAULT_API_BASE}, or AI_REVIEW_API_BASE)
   --max-diff-bytes <n>     Max diff bytes per chunk (default: ${DEFAULT_MAX_DIFF_BYTES})
-  --max-chunks <n>         Max chunks per run (default: ${DEFAULT_MAX_CHUNKS})
+  --max-chunks <n>         Max chunks per run (default: ${DEFAULT_MAX_CHUNKS}, or AI_REVIEW_API_MAX_CHUNKS)
   --concurrency <n>        Max concurrent chunk requests (default: ${DEFAULT_CONCURRENCY}, or AI_REVIEW_API_CONCURRENCY)
   --max-tokens <n>         Max completion tokens (default: ${DEFAULT_REASONER_MAX_TOKENS} for reasoning models, ${DEFAULT_MAX_TOKENS} otherwise)
   --timeout-ms <n>         Per-request timeout ms (default: ${DEFAULT_TIMEOUT_MS})
@@ -647,7 +659,7 @@ async function main() {
   const rootDir = resolveGitToplevel(process.cwd()) ?? process.cwd();
   let diffContext;
   try {
-    diffContext = collectDiffContext(rootDir, { base: opts.base, maxDiffBytes: opts.maxDiffBytes });
+    diffContext = collectDiffContext(rootDir, { base: opts.base, head: opts.head, maxDiffBytes: opts.maxDiffBytes });
   } catch (err) {
     const errVerdict = { kind: "runner_error", ok: false, exitCode: 2, reason: `Failed to collect git diff: ${String(err)}` };
     writeCommentFile(opts.commentOut, formatPrReviewComment(errVerdict, { model: opts.model, headSha: process.env.PR_HEAD_SHA }));

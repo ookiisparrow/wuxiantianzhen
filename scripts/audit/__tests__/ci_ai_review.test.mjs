@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const AI_REVIEW_SCRIPT = path.join(ROOT, "scripts/ai-review.mjs");
 const CI_REVIEW_SCRIPT = path.join(ROOT, "scripts/ci-ai-review.mjs");
 const WORKFLOW_FILE = path.join(ROOT, ".github/workflows/ai-review.yml");
 
@@ -204,23 +207,80 @@ test("runCiAiReview fails closed on API error and redacts secrets from errors an
   assert.match(comment, /<!-- wxtz-ci-ai-review -->/);
 });
 
-test("ai-review.yml workflow uses pull_request safely, skips cleanly without secret, and never logs secrets", () => {
+test("ai-review.yml workflow stages pull_request_target safely without checking out PR code and never logs secrets", () => {
   const yaml = fs.readFileSync(WORKFLOW_FILE, "utf8");
-  assert.match(yaml, /^\s*pull_request:/m);
-  assert.doesNotMatch(yaml, /pull_request_target/);
-  assert.match(yaml, /concurrency:/);
-  assert.match(yaml, /cancel-in-progress:\s*true/);
-  assert.match(yaml, /contents:\s*read/);
-  assert.match(yaml, /pull-requests:\s*write/);
-  assert.match(yaml, /DEEPSEEK_API_KEY/);
-  assert.match(yaml, /timeout-minutes:\s*20/);
-  assert.match(yaml, /AI_REVIEW_API_MAX_TOKENS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_TOKENS\s*\}\}/);
-  assert.match(yaml, /AI_REVIEW_API_CONCURRENCY:\s*\$\{\{\s*vars\.AI_REVIEW_API_CONCURRENCY\s*\}\}/);
-  assert.match(yaml, /skip=true/);
-  assert.match(yaml, /<!-- wxtz-ci-ai-review -->/);
-  assert.match(yaml, /--advisory/);
+  for (const pattern of [
+    /^\s*pull_request:/m,
+    /^\s*pull_request_target:/m,
+    /github\.event\.pull_request\.head\.repo\.full_name\s*==\s*github\.repository/,
+    /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.pull_request\.number\s*\}\}/,
+    /cancel-in-progress:\s*true/,
+    /contents:\s*read/,
+    /pull-requests:\s*write/,
+    /checks:\s*write/,
+    /persist-credentials:\s*false/,
+    /github\.event_name\s*==\s*'pull_request_target'\s*&&\s*github\.event\.repository\.default_branch/,
+    /git fetch --no-tags origin "\$PR_BASE_SHA" "\$PR_HEAD_SHA"/,
+    /github\.rest\.checks\.create/,
+    /github\.rest\.checks\.update/,
+    /DEEPSEEK_API_KEY/,
+    /timeout-minutes:\s*20/,
+    /AI_REVIEW_API_MAX_TOKENS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_TOKENS\s*\}\}/,
+    /AI_REVIEW_API_MAX_CHUNKS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_CHUNKS\s*\}\}/,
+    /AI_REVIEW_API_CONCURRENCY:\s*\$\{\{\s*vars\.AI_REVIEW_API_CONCURRENCY\s*\}\}/,
+    /--base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA" --advisory/,
+    /skip=true/,
+    /<!-- wxtz-ci-ai-review -->/,
+  ]) {
+    assert.match(yaml, pattern);
+  }
   assert.doesNotMatch(yaml, /echo\s+.*\$(\{)?(DEEPSEEK|AI_REVIEW)_API_KEY\b/);
   assert.doesNotMatch(yaml, /printenv\s+.*API_KEY/);
+});
+
+test("DEFAULT_MAX_CHUNKS is 32, parseCiReviewArgs honors AI_REVIEW_API_MAX_CHUNKS and --head, and collectDiffContext diffs commits without dirty tree", async () => {
+  const mod = await loadCiReview();
+  const aiMod = await import(pathToFileURL(AI_REVIEW_SCRIPT).href);
+  assert.equal(mod.DEFAULT_MAX_CHUNKS, 32);
+  assert.equal(mod.parseCiReviewArgs([], {}).maxChunks, 32);
+  assert.equal(mod.parseCiReviewArgs([], { AI_REVIEW_API_MAX_CHUNKS: "48" }).maxChunks, 48);
+  assert.equal(mod.parseCiReviewArgs(["--max-chunks", "20"], { AI_REVIEW_API_MAX_CHUNKS: "48" }).maxChunks, 20);
+  assert.equal(mod.parseCiReviewArgs(["--base", "abc", "--head", "def"], {}).head, "def");
+  assert.equal(mod.parseCiReviewArgs(["--base=abc", "--head=def"], {}).head, "def");
+  for (const bad of [["--head", "-bad"], ["--head="], ["--head=-bad"]]) {
+    assert.throws(() => mod.parseCiReviewArgs(bad, {}), /invalid value for --head/i);
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ci-head-diff-"));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  try {
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(dir, "tracked.txt"), "base\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "base");
+    const baseSha = git("rev-parse", "HEAD");
+    git("checkout", "-b", "pr-branch");
+    fs.writeFileSync(path.join(dir, "pr-only.txt"), "from-pr\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "pr commit");
+    const prHeadSha = git("rev-parse", "HEAD");
+    git("checkout", "main");
+    fs.writeFileSync(path.join(dir, "tracked.txt"), "main-later-and-dirty\n", "utf8");
+    fs.writeFileSync(path.join(dir, "untracked-main.txt"), "noise\n", "utf8");
+
+    const ctx = aiMod.collectDiffContext(dir, { base: baseSha, head: prHeadSha });
+    assert.equal(ctx.scopeLabel, `base (${baseSha}...${prHeadSha})`);
+    assert.equal(ctx.filesSummary, "A\tpr-only.txt");
+    assert.match(ctx.diffText, /\+from-pr/);
+    assert.doesNotMatch(ctx.diffText, /main-later-and-dirty|noise/);
+    assert.throws(() => aiMod.collectDiffContext(dir, { head: prHeadSha }), /without --base/i);
+    assert.throws(() => aiMod.collectDiffContext(dir, { cached: true, head: prHeadSha }), /cached/i);
+    assert.throws(() => aiMod.collectDiffContext(dir, { base: baseSha, head: "--output=/tmp/x" }), /Invalid --head/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("parseCiReviewArgs and runCiAiReview pick model-aware max_tokens defaults and honor explicit overrides", async () => {
