@@ -17,7 +17,7 @@
       "id": "BP12-A1",
       "title": "审计、织女端 UX 扫描器与云构建守卫加固",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
       "dependsOn": [],
@@ -38,7 +38,10 @@
       "branch": "fix/bp12-a1-audit-ux-and-build-guards",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A1",
-      "acceptanceSummary": "Closes #180, Closes #151, Closes #150, Closes #146：在 test-hygiene.mjs 跟踪 Date.now()/performance.now() 变量与差值绑定；在 check-weaver-ux.mjs 将 styleTexts 纳入 STATIC_EMOJI_BAN 扫描；在 ratchet.mjs 恢复 TemplateLiteral 片段解析失败的词法回退/Fail-Closed；在 bypass-range-p0.mjs 相对仓库根解析 node_modules（严禁删除 packages/cloud/src/ports/http.ts:69 keepAlive 定时器——#150 已证实为误报）；在 build-cloud.mjs 校验扫描完整性并将 node_modules 检查限定至 bytesInOutput > 0，收紧 correct_phase2_guards.test.ts (9) 与 pr31_build_cloud_scanner.test.ts。所有 check-weaver-ux 测试放入 scripts/audit/__tests__/ratchet_monotonic.test.mjs。"
+      "acceptanceSummary": "Closes #180, Closes #151, Closes #150, Closes #146：在 test-hygiene.mjs 跟踪 Date.now()/performance.now() 变量与差值绑定；在 check-weaver-ux.mjs 将 styleTexts 纳入 STATIC_EMOJI_BAN 扫描；在 ratchet.mjs 恢复 TemplateLiteral 片段解析失败的词法回退/Fail-Closed；在 bypass-range-p0.mjs 相对仓库根解析 node_modules（严禁删除 packages/cloud/src/ports/http.ts:69 keepAlive 定时器——#150 已证实为误报）；在 build-cloud.mjs 校验扫描完整性并将 node_modules 检查限定至 bytesInOutput > 0，收紧 correct_phase2_guards.test.ts (9) 与 pr31_build_cloud_scanner.test.ts。所有 check-weaver-ux 测试放入 scripts/audit/__tests__/ratchet_monotonic.test.mjs。",
+      "netProdLines": 161,
+      "cloudBundleBytes": 1006987,
+      "note": "Prerequisite PR #216 (2f7c2b3) CI-gated packages/admin/src/__tests__/douyinCsvParse.test.ts:77 newly caught by #180; packages/cloud/src/ports/http.ts:69 keepAlive timer preserved (#150 false positive)."
     },
     {
       "id": "BP12-B1",

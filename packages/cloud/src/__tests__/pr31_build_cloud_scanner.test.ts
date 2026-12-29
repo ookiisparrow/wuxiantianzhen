@@ -74,7 +74,11 @@ test("BP10-01 esbuild guards: blocks undeclared bare packages, escaped specifier
         assertNoBlacklistedBundleInputs(
           {
             inputs: { "node_modules/fast-check/lib/index.js": {} },
-            outputs: {},
+            outputs: {
+              "dist/entry.mjs": {
+                inputs: { "node_modules/fast-check/lib/index.js": { bytesInOutput: 64 } },
+              },
+            },
           },
           ROOT,
         ),
@@ -83,15 +87,37 @@ test("BP10-01 esbuild guards: blocks undeclared bare packages, escaped specifier
     assert.doesNotThrow(() =>
       assertNoBlacklistedBundleInputs(
         {
-          inputs: { "packages/shared/src/doudian/csvParsers.ts": {} },
+          inputs: {
+            "packages/shared/src/doudian/csvParsers.ts": {},
+            "node_modules/fast-check/lib/index.js": {},
+          },
           outputs: {
             "dist/entry.mjs": {
-              inputs: { "packages/shared/src/doudian/csvParsers.ts": { bytesInOutput: 0 } },
+              inputs: {
+                "packages/shared/src/doudian/csvParsers.ts": { bytesInOutput: 0 },
+                "node_modules/fast-check/lib/index.js": { bytesInOutput: 0 },
+              },
             },
           },
         },
         ROOT,
       ),
+    );
+
+    const badParseDir = path.join(bareDir, "bad-parse");
+    fs.mkdirSync(badParseDir, { recursive: true });
+    fs.writeFileSync(path.join(badParseDir, "broken.mjs"), "export const x = ;\n", "utf8");
+    assert.throws(
+      () => assertNoUndeclaredBareImports(badParseDir, {}),
+      /bare-import scan failed.*unparseable module/s,
+    );
+
+    const badDynDir = path.join(bareDir, "bad-dyn");
+    fs.mkdirSync(badDynDir, { recursive: true });
+    fs.writeFileSync(path.join(badDynDir, "dyn.mjs"), "export const load = (p) => import(p);\n", "utf8");
+    assert.throws(
+      () => assertNoUndeclaredBareImports(badDynDir, {}),
+      /bare-import scan failed.*unresolvable dynamic import/s,
     );
 
     const badSubpathEntry = path.join(tmpDir, "bad_subpath.ts");
@@ -101,7 +127,10 @@ test("BP10-01 esbuild guards: blocks undeclared bare packages, escaped specifier
       'import { COLLECTIONS } from "@wxtz/shared/notDeclared";\nexport const doctor = async () => ({ ok: true, collections: COLLECTIONS });\nexport const main = doctor;\n',
       "utf8",
     );
-    assert.throws(() => buildCloudArtifact({ entryFile: badSubpathEntry, outDir: badSubpathOut }), /Build failed/);
+    assert.throws(
+      () => buildCloudArtifact({ entryFile: badSubpathEntry, outDir: badSubpathOut }),
+      /Could not resolve.*@wxtz\/shared\/notDeclared/,
+    );
 
     const badInMemEntry = path.join(tmpDir, "bad_inmem.ts");
     const badInMemOut = path.join(tmpDir, "out_inmem");

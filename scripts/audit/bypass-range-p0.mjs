@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   evalSubVectors,
   matchesExpectedToken,
@@ -8,6 +10,8 @@ import {
   summarizeOutput,
   withSandboxMutations,
 } from "./bypass-range-cases.mjs";
+
+const P0_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 export const P0_RUNTIME_KEYS = Object.freeze([
   "B35::p0_stealth_ratchet_baseline_increase",
@@ -393,7 +397,7 @@ export function buildP0RuntimeExtension() {
       '    runGit(["add", "."]);',
       '    if (runGit(["commit", "-m", "base"]).status !== 0) return { blocked: false, detail: "git commit failed" };',
       '    const baseSha = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
-      '    const srcNm = p0Path.join(process.cwd(), "node_modules");',
+      `    const srcNm = ${JSON.stringify(path.join(P0_REPO_ROOT, "node_modules"))};`,
       '    if (p0Fs.existsSync(srcNm)) p0Fs.symlinkSync(srcNm, p0Path.join(tmpDir, "node_modules"), "dir");',
       '    const baselineFile = p0Path.join(auditDest, "ratchet-baseline.json");',
       '    const parsed = JSON.parse(p0Fs.readFileSync(baselineFile, "utf8"));',
