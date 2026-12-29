@@ -1,0 +1,202 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-13-guardrail-streamline",
+  "docPath": "docs/13-防错与交付门禁纠偏瘦身蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 4,
+    "maxWallSeconds": 14400,
+    "maxTotalTokens": 200000000
+  },
+  "cards": [
+    {
+      "id": "BP13-01",
+      "title": "门禁接线补齐、自耗测试去重、小程序单测类型检查与洞察转卡Schema对齐",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "package.json",
+        ".github/REVIEW_POLICY.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "AGENTS.md",
+        "scripts/verify-receipt.mjs",
+        "scripts/run-verify.mjs",
+        "scripts/audit/bypass-range.mjs",
+        "scripts/blueprint/planner.py",
+        "scripts/stitch-intake-insights.mjs",
+        "packages/mp-buyer/tsconfig.test.json",
+        "packages/mp-weaver/tsconfig.test.json",
+        "packages/mp-buyer/__tests__/utils.test.ts",
+        "packages/workstation/src/__tests__/_archGuardHelpers.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/stateful_conformance.test.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/shared/src/__tests__/wave2c_t13_bypass_range_gate12.test.ts",
+        "packages/shared/src/__tests__/wave4b_formal_and_bypass_fidelity.test.ts",
+        "packages/workstation/src/__tests__/architecture-guards.test.ts",
+        "packages/workstation/src/__tests__/wave2b_t11a_browser_lock.test.ts",
+        "packages/workstation/src/__tests__/wave4a_ws_security.test.ts",
+        "packages/workstation/src/__tests__/wave4c_ws_contracts_security.test.ts",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs",
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "refactor/bp13-01-wire-gates-and-dedup-self-burn",
+      "requiresHumanGate": false,
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-01",
+      "acceptanceSummary": "在 stateful_conformance.test.ts CmdWatchdogSweep 断言 res.data.errors === undefined；修复 scripts/blueprint/test_planner.py:2031,2034 _check_run_budget(0.0, ...) 改为基于 time.monotonic() 消除宿主机长开机时长误报，并将 test:blueprint 接入 verify-receipt.mjs REQUIRED_VERIFY_STEPS（保持 audit:bypass-range 为第 14 道末位门禁）及同步更新 REVIEW_POLICY.md/AGENTS.md/planner.py/wave2c_t13；在 bypass-range.mjs 新增 --list-cases --json 快查并将 T13.3 与 T16.3 改为注册清单全检 + 定向 --case 实跑以消除 npm test 内重复跑 2 次全量靶场；抽出 workstation __tests__/_archGuardHelpers.ts 使 architecture-guards.test.ts 仅执行 1 次；修复 mp-buyer/__tests__/utils.test.ts:133 TS2352，新增 mp-buyer/mp-weaver tsconfig.test.json 接入 typecheck（严禁污染生产小程序 tsconfig.json）；修复 stitch-intake-insights.mjs 导出合法清单并通过 planner.validate_manifest() 零报错。"
+    },
+    {
+      "id": "BP13-02",
+      "title": "形式化校验去空转（退役自指SYNC_COMMIT与字面量Tier-2）与PR按路径触发+夜间深检分流",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP13-01"
+      ],
+      "touchPaths": [
+        "scripts/formal/formal-runner-common.mjs",
+        "scripts/formal/check-blind-qc-sla.mjs",
+        "scripts/formal/check-cron-lease-watchdog.mjs",
+        "scripts/formal/check-dispatch-reship.mjs",
+        "scripts/formal/check-order-split-stock.mjs",
+        "scripts/formal/check-payout-settlement.mjs",
+        "scripts/formal/check-webhook-out-of-order.mjs",
+        ".agents/skills/verify-blind-qc-sla-formal/SKILL.md",
+        ".agents/skills/verify-cron-lease-watchdog-formal/SKILL.md",
+        ".agents/skills/verify-dispatch-reship-formal/SKILL.md",
+        ".agents/skills/verify-order-split-stock-formal/SKILL.md",
+        ".agents/skills/verify-payout-settlement-formal/SKILL.md",
+        ".agents/skills/verify-webhook-out-of-order-formal/SKILL.md",
+        ".github/workflows/verify.yml",
+        ".github/workflows/nightly-deep.yml",
+        ".github/REVIEW_POLICY.md",
+        "AGENTS.md",
+        "scripts/pr-merge.mjs",
+        "scripts/blueprint/planner.py",
+        "scripts/bootstrap-cloud-dev.mjs",
+        "scripts/stitch-intake-insights.mjs",
+        "scripts/audit/bypass-range.mjs",
+        "scripts/audit/bypass-range-cases.mjs",
+        "scripts/audit/bypass-range-rt.mjs",
+        "scripts/audit/bypass-range-w4.mjs",
+        "scripts/audit/bypass-range-p0.mjs"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "cron-lease-watchdog",
+        "dispatch-reship",
+        "order-split-stock",
+        "payout-settlement",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/correct_phase2_guards.test.ts",
+        "packages/cloud/src/__tests__/ci_workflow_guards.test.ts",
+        "packages/cloud/src/__tests__/formal_order_split_stock.test.ts",
+        "packages/cloud/src/__tests__/wave2a_t10a_dispatch_dual_tier.test.ts",
+        "packages/cloud/src/__tests__/wave2a_t10b_order_split_drift.test.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/shared/src/__tests__/wave4b_formal_and_bypass_fidelity.test.ts",
+        "packages/shared/src/__tests__/wave4c_formal_bypass_security.test.ts",
+        "scripts/audit/__tests__/formal_cron_lease_watchdog.test.mjs",
+        "scripts/audit/__tests__/formal_payout_settlement.test.mjs",
+        "scripts/audit/__tests__/formal_webhook_out_of_order.test.mjs",
+        "scripts/audit/__tests__/pr_merge_interlock.test.mjs",
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "refactor/bp13-02-retire-formal-sync-sha-and-tier2",
+      "requiresHumanGate": false,
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02",
+      "acceptanceSummary": "将 check-blind-qc-sla.mjs 迁入 formal-runner-common.mjs；跨 formal-runner-common.mjs、全部 6 个 check-*.mjs 与 6 份 verify-*-formal/SKILL.md 退役自指 SYNC_COMMIT/SYNC_COVERED_SHA256 与脆弱 sliceBetween/tier2Shell 字符串匹配，完整保留 COVERED_FILES、TIER1_ALLOWED_SUPPORT_IMPORTS、#58 裸 barrel 与侧车 AST 审计、SKILL 覆盖对账、SANY 检查、默认死锁检测、29 个突变体单不变式归因及 --bootstrap-only；将 pr-merge.mjs FORMAL_SYNC_COMMIT_DIFF_RE 收紧为仅匹配新增行以恢复默认 Squash Merge；在 verify.yml 保持 3 个必过 Job 名与 6-way 注册不变，在 jobs.formal 内按 formal/**/scripts/formal/** 变更条件执行重型 Java+TLC 步骤，并新增 nightly-deep.yml（17 19 * * *）跑全套 6 模型 TLC + fuzz + soak + release guard + Node 20.19 smoke:cloud；原子更新单测与 bypass-range 负向 formalDrift 探针（保持 >= 6 个且覆盖全部 6 个 slug），实跑 6 套 formal:* 全绿且实现显著净减行。"
+    },
+    {
+      "id": "BP13-03",
+      "title": "并行可信AI审查隔离（pull_request_target只检main+显式CheckRun）、Owner证据仲裁与Stitch硬墙加固",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP13-02"
+      ],
+      "touchPaths": [
+        ".github/workflows/ai-review.yml",
+        ".github/workflows/stitch-auto-merge.yml",
+        ".github/REVIEW_POLICY.md",
+        "AGENTS.md",
+        "scripts/ci-ai-review.mjs",
+        "scripts/ai-review.mjs",
+        "scripts/ai-review-gate.mjs",
+        "scripts/ai-review-receipt.mjs",
+        "scripts/pr-merge.mjs",
+        "scripts/stitch-territory.json",
+        "scripts/check-stitch-territory.mjs",
+        "scripts/stitch-auto-merge.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/ci_ai_review.test.mjs",
+        "scripts/audit/__tests__/ai_review_chunked.test.mjs",
+        "scripts/audit/__tests__/ai_review_gate.test.mjs",
+        "scripts/audit/__tests__/pr_merge_interlock.test.mjs",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs",
+        "scripts/audit/__tests__/stitch_auto_merge.test.mjs",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts"
+      ],
+      "branch": "feat/bp13-03-trusted-ai-review-arbitration-and-stitch-wall",
+      "requiresHumanGate": false,
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-03",
+      "acceptanceSummary": "将 ai-review.yml 升级为并行 pull_request_target + Owner 限定 issue_comment（严禁 workflow_run 串行化；actions/checkout 强制固定 default_branch + persist-credentials:false，绝不检出或执行 PR 代码，仅 git fetch PR 对象做只读 diff），赋予 checks:write 向 PR_HEAD_SHA 显式创建与更新同名 Check Run 'AI PR 自动审查（Advisory）' 并移除 continue-on-error:true，同步放宽 stitch-auto-merge.yml workflow_run.event 兼容 pull_request_target；在 AI 审查分片中排除 pnpm-lock.yaml 等锁文件与同步生成产物，生成稳定 findingId，支持仓库 OWNER 通过 /wxtz-arbitrate（绑定 40 位 head_sha、单条 finding_id、真实存在 evidence_ref 与 >=20 字 reason）在不重调 DeepSeek API 的前提下确定性重评 Bot 评论为 PASS_WITH_ARBITRATION 并同步打绿 Check Run 与 pr:merge；加固 Stitch Territory S（将 packages/admin/index.html 与 f3b3Core.js 移入 deniedExactPaths、拒 120000 软链、缺失 patch 优先 blob 回退否则 fail-closed、yield-to-primary 查询失败 fail-closed、人类误用 stitch/* 分支不自动关单删分支）。"
+    },
+    {
+      "id": "BP13-04",
+      "title": "TS7语义级契约响应/字段兼容门禁、路由DB流向与包装CAS静态守卫、Admin HTML/XSS扫描与verify:changed快检",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP13-03"
+      ],
+      "touchPaths": [
+        "package.json",
+        "AGENTS.md",
+        ".github/REVIEW_POLICY.md",
+        "scripts/check-contract-compat.mjs",
+        "scripts/lint/wxtz-oxlint-plugin.mjs",
+        "scripts/lint/ts7-semantic-guards.mjs",
+        "scripts/verify-changed.mjs",
+        "scripts/run-verify-fast.mjs",
+        "scripts/audit/bypass-range.mjs",
+        "scripts/audit/bypass-range-cases.mjs",
+        "scripts/audit/bypass-range-rt.mjs",
+        "scripts/audit/bypass-range-w4.mjs",
+        "scripts/audit/bypass-range-p0.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/bp10_05_protocol_epoch_and_contract_gate.test.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/cloud/src/__tests__/cli_verify_workflow.test.ts",
+        "packages/shared/src/__tests__/wave4b_formal_and_bypass_fidelity.test.ts",
+        "packages/shared/src/__tests__/wave4c_formal_bypass_security.test.ts",
+        "scripts/lint/__tests__/wxtz-oxlint-plugin.test.mjs"
+      ],
+      "branch": "feat/bp13-04-ts7-contract-route-guards-and-fast-verify",
+      "requiresHumanGate": false,
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-04",
+      "acceptanceSummary": "基于 TS7 typescript/unstable/sync API 新建 scripts/lint/ts7-semantic-guards.mjs（用毕必调 api.close()）；升级 check-contract-compat.mjs 拦截删除已发布 spec.fields（除非转入 deprecatedFields）并用 TS7 TypeChecker 实现 133/133 Action 响应字段全覆盖对账，拦截 Record<string, unknown>、T | Record<string, unknown> 混合逃逸与必选响应字段变可选；在不改业务路由代码的前提下用 TS7 校验 routes/*.ts 内 DbAdapter 类型表达式（含解构/别名/宽化）仅允许作为实参流入 services/**、kit/{auth,config,routeAuth}.ts 与 runtime/adminJwt.ts，并对返回 {moved}/{updated} 的自建包装 CAS 函数实施防丢弃检查；在 wxtz/no-raw-innerhtml 放行 Admin 普通对象安全计算属性写（保持 B05/B06/B23/B29..B34 恶意探针 100% 拦截）并用 parse5 扫描 packages/admin/index.html 内联事件/javascript: URL/外链脚本；新增无状态按包秒级快检 npm run verify:changed（scripts/verify-changed.mjs）并校准 AGENTS.md §5。"
+    }
+  ]
+}
