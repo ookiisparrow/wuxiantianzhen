@@ -1178,25 +1178,94 @@ test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access Clou
   );
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 
-  // Shared CloudBase host invariant: mp-buyer must initialize shared env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })
-  const buyerPrimSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/sharedPrimitives.ts"), "utf8")).codeNoComments;
-  const buyerCloudSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8")).codeNoComments;
-  const SHARED_CLOUD_INIT_RE = /new\s+wx\s*\.\s*cloud\s*\.\s*Cloud\s*\(\s*\{\s*resourceAppid\b[\s\S]*?\bresourceEnv\b/;
-  assert.equal(SHARED_CLOUD_INIT_RE.test("wx.cloud.init({ env: resourceEnv });"), false);
-  assert.match(
-    buyerPrimSrc,
-    SHARED_CLOUD_INIT_RE,
+  // Shared CloudBase host invariant (AST): mp-buyer sharedPrimitives must call new wx.cloud.Cloud({ resourceAppid, resourceEnv }),
+  // and mp-buyer/utils/cloud.ts must import exact initCloudRuntime and export initBuyerCloudRuntime forwarding gd unmodified.
+  const { parseJsTsAst, walkAst } = (await import(pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href)) as {
+    parseJsTsAst: (src: string, file: string, opts?: { sourceType?: string }) => {
+      errors: unknown[];
+      program: { body: Array<Record<string, unknown>> };
+    };
+    walkAst: (node: unknown, cb: (n: Record<string, unknown>) => void | false) => void;
+  };
+  const isMemberChain = (node: unknown, parts: readonly string[]): boolean => {
+    let cur = node as Record<string, unknown> | undefined;
+    for (let i = parts.length - 1; i >= 1; i--) {
+      if (!cur || cur.type !== "MemberExpression" || cur.computed) return false;
+      const prop = cur.property as Record<string, unknown> | undefined;
+      if (!prop || prop.type !== "Identifier" || prop.name !== parts[i]) return false;
+      cur = cur.object as Record<string, unknown> | undefined;
+    }
+    return Boolean(cur && cur.type === "Identifier" && cur.name === parts[0]);
+  };
+  const propKeyName = (prop: Record<string, unknown>): string | null => {
+    if (prop.type !== "Property" || prop.computed) return null;
+    const key = prop.key as Record<string, unknown> | undefined;
+    return key?.type === "Identifier" ? String(key.name) : key?.type === "Literal" && typeof key.value === "string" ? key.value : null;
+  };
+  const hasSharedCloudInitAst = (src: string, label: string): boolean => {
+    const parsed = parseJsTsAst(src, label, { sourceType: "module" });
+    assert.equal(parsed.errors.length, 0, `${label} parse error`);
+    let found = false;
+    walkAst(parsed.program, (node) => {
+      if (node.type !== "NewExpression" || !isMemberChain(node.callee, ["wx", "cloud", "Cloud"])) return;
+      const args = Array.isArray(node.arguments) ? (node.arguments as Array<Record<string, unknown>>) : [];
+      const first = args[0];
+      if (!first || first.type !== "ObjectExpression") return;
+      const keys = new Set((first.properties as Array<Record<string, unknown>>).map(propKeyName).filter(Boolean));
+      if (keys.has("resourceAppid") && keys.has("resourceEnv")) found = true;
+    });
+    return found;
+  };
+  const delegatesInitBuyerCloudRuntimeAst = (src: string, label: string): boolean => {
+    const parsed = parseJsTsAst(src, label, { sourceType: "module" });
+    assert.equal(parsed.errors.length, 0, `${label} parse error`);
+    const hasExactImport = parsed.program.body.some((stmt) => {
+      if (stmt.type !== "ImportDeclaration" || stmt.importKind === "type") return false;
+      if ((stmt.source as Record<string, unknown>)?.value !== "./sharedPrimitives") return false;
+      return (stmt.specifiers as Array<Record<string, unknown>>).some((spec) => {
+        if (spec.type !== "ImportSpecifier" || spec.importKind === "type") return false;
+        const imported = spec.imported as Record<string, unknown> | undefined;
+        const local = spec.local as Record<string, unknown> | undefined;
+        return imported?.type === "Identifier" && imported.name === "initCloudRuntime" && local?.type === "Identifier" && local.name === "initCloudRuntime";
+      });
+    });
+    if (!hasExactImport) return false;
+    return parsed.program.body.some((stmt) => {
+      if (stmt.type !== "ExportNamedDeclaration" || stmt.exportKind === "type") return false;
+      const decl = stmt.declaration as Record<string, unknown> | undefined;
+      if (!decl || decl.type !== "VariableDeclaration") return false;
+      return (decl.declarations as Array<Record<string, unknown>>).some((d) => {
+        const id = d.id as Record<string, unknown> | undefined;
+        const init = d.init as Record<string, unknown> | undefined;
+        if (id?.type !== "Identifier" || id.name !== "initBuyerCloudRuntime" || init?.type !== "ArrowFunctionExpression") return false;
+        const params = init.params as Array<Record<string, unknown>>;
+        if (params.length !== 1 || params[0]?.type !== "Identifier") return false;
+        const body = init.body as Record<string, unknown> | undefined;
+        if (!body || body.type !== "CallExpression") return false;
+        const callee = body.callee as Record<string, unknown> | undefined;
+        const args = body.arguments as Array<Record<string, unknown>>;
+        return callee?.type === "Identifier" && callee.name === "initCloudRuntime" && args.length === 1 && args[0]?.type === "Identifier" && args[0].name === params[0].name;
+      });
+    });
+  };
+
+  assert.equal(hasSharedCloudInitAst("wx.cloud.init({ env: resourceEnv });", "neg-init.ts"), false);
+  assert.equal(hasSharedCloudInitAst('const s = "new wx.cloud.Cloud({ resourceAppid, resourceEnv })";', "neg-str.ts"), false);
+  assert.equal(delegatesInitBuyerCloudRuntimeAst('import { isRecord as initCloudRuntime } from "./sharedPrimitives";\nexport const initBuyerCloudRuntime = (gd: BuyerCloudRuntimeHost): void => initCloudRuntime(gd);', "neg-alias.ts"), false);
+  assert.equal(delegatesInitBuyerCloudRuntimeAst('import { initCloudRuntime } from "./sharedPrimitives";\nexport const initBuyerCloudRuntime = (gd: BuyerCloudRuntimeHost): void => initCloudRuntime({ ...gd, cloudResourceAppid: "" });', "neg-strip.ts"), false);
+  assert.equal(delegatesInitBuyerCloudRuntimeAst('import { initCloudRuntime } from "./sharedPrimitives";\nconst initBuyerCloudRuntime = (gd: BuyerCloudRuntimeHost): void => initCloudRuntime(gd);', "neg-unexported.ts"), false);
+
+  const buyerPrimPath = path.join(ROOT, "packages/mp-buyer/utils/sharedPrimitives.ts");
+  const buyerCloudPath = path.join(ROOT, "packages/mp-buyer/utils/cloud.ts");
+  assert.equal(
+    hasSharedCloudInitAst(fs.readFileSync(buyerPrimPath, "utf8"), buyerPrimPath),
+    true,
     "packages/mp-buyer/utils/sharedPrimitives.ts must initialize shared CloudBase env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })",
   );
-  assert.match(
-    buyerCloudSrc,
-    /\bimport\s*\{[^}]*\binitCloudRuntime\b[^}]*\}\s*from\s*["']\.\/sharedPrimitives["']/,
-    "packages/mp-buyer/utils/cloud.ts must import initCloudRuntime from ./sharedPrimitives",
-  );
-  assert.match(
-    buyerCloudSrc,
-    /\binitBuyerCloudRuntime\s*=\s*\([^)]*\)\s*:\s*void\s*=>\s*initCloudRuntime\(/,
-    "packages/mp-buyer/utils/cloud.ts must delegate initBuyerCloudRuntime to initCloudRuntime",
+  assert.equal(
+    delegatesInitBuyerCloudRuntimeAst(fs.readFileSync(buyerCloudPath, "utf8"), buyerCloudPath),
+    true,
+    "packages/mp-buyer/utils/cloud.ts must import exact initCloudRuntime from ./sharedPrimitives and export initBuyerCloudRuntime forwarding its host arg unmodified",
   );
 });
 

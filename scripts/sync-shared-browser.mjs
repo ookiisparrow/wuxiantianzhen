@@ -565,6 +565,7 @@ export function buildSharedBrowserArtifacts() {
     .filter((action) => CLOUD_ACTION_META[action].domain === "weaver" && CLOUD_ACTION_META[action].readOnly)
     .sort();
   const readOnlyWeaverBlock = `export const READ_ONLY_WEAVER_ACTIONS = Object.freeze([\n${readOnlyWeaverActions.map((a) => `  ${JSON.stringify(a)},`).join("\n")}\n] as const);\n`;
+  stripAllowedImports(MP_RUNTIME_PRIMITIVES_TS, parseModuleAst(MP_RUNTIME_PRIMITIVES_TS, "MP_RUNTIME_PRIMITIVES_TS.ts"), new Set(), "MP_RUNTIME_PRIMITIVES_TS.ts");
   const mpHeader = `/// <reference path="../typings/wx.d.ts" />\n// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts + scripts/sync-shared-browser.mjs — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n`;
   const mpRuntimeBlock = `${cleanStripped(MP_RUNTIME_PRIMITIVES_TS)}`;
   const mpWeaverSharedPrimitivesTs = `${mpHeader}${cleanStripped(primSource)}\n${readOnlyWeaverBlock}\n${mpRuntimeBlock}`;

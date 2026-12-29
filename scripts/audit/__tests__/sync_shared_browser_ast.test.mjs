@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { parseJsTsAst } from "../js-lexer.mjs";
 import {
@@ -141,5 +145,30 @@ test("generated mini-program runtime primitives unify postLocalJson domain-list 
   } finally {
     if (prevWx === undefined) delete globalThis.wx;
     else globalThis.wx = prevWx;
+  }
+});
+
+test("buildSharedBrowserArtifacts rejects injected imports inside MP_RUNTIME_PRIMITIVES_TS", async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const srcPath = path.join(repoRoot, "scripts/sync-shared-browser.mjs");
+  const origSrc = fs.readFileSync(srcPath, "utf8");
+  const mutatedSrc = origSrc.replace(
+    "export const apiErr =",
+    'import { bogus } from "./nonexistent";\nexport const __bad = bogus();\nexport const apiErr =',
+  );
+  assert.notEqual(mutatedSrc, origSrc);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-mp-zero-import-"));
+  try {
+    const tmpScripts = path.join(tmpRoot, "scripts");
+    fs.mkdirSync(tmpScripts, { recursive: true });
+    fs.symlinkSync(path.join(repoRoot, "packages"), path.join(tmpRoot, "packages"), "dir");
+    fs.symlinkSync(path.join(repoRoot, "scripts/audit"), path.join(tmpScripts, "audit"), "dir");
+    const tmpScript = path.join(tmpScripts, "sync-shared-browser.mjs");
+    fs.writeFileSync(tmpScript, mutatedSrc, "utf8");
+    const mod = await import(`${pathToFileURL(tmpScript).href}?t=${Date.now()}`);
+    assert.throws(() => mod.buildSharedBrowserArtifacts(), /zero-import/i);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

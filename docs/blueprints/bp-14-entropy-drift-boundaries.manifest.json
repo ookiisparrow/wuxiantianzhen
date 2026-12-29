@@ -131,9 +131,9 @@
       "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
-      "netProdLines": -84,
+      "netProdLines": -83,
       "cloudBundleBytes": 1001608,
-      "note": "Hand-written prod/script netProdLines=-84 (mp-buyer/utils/cloud.ts -89, mp-weaver/utils/cloud.ts -90, scripts/sync-shared-browser.mjs +95). Auto-generated sharedPrimitives.ts grew +92 each (+184 total). Cloud bundle unchanged at 1,001,608 B.",
+      "note": "Hand-written prod/script netProdLines=-83 (mp-buyer/utils/cloud.ts -89, mp-weaver/utils/cloud.ts -90, scripts/sync-shared-browser.mjs +96). Auto-generated sharedPrimitives.ts grew +92 each (+184 total). Cloud bundle unchanged at 1,001,608 B. Pre-existing runtime edge cases tracked in #274.",
       "dependsOn": [
         "BP14-B1"
       ],
