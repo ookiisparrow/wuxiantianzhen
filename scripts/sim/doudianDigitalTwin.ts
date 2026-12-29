@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { DOUDIAN_CAPTCHA_BIZ_CODE, DOUDIAN_WEB_AUTH_BIZ_CODES } from "@wxtz/shared";
 import { renderDigitalTwinPage } from "./digitalTwinHtml.ts";
 
 export interface DigitalTwinOptions {
@@ -674,7 +675,7 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
       const mode = chaosConfig.authFailureMode ?? "code_10008";
       if (mode === "redirect_302") { recordAudit(method, pathname, queryStr, 302, "auth_expired_302"); res.writeHead(302, { location: `/login/common?redirect=${encodeURIComponent(pathname)}`, "cache-control": "no-store" }); return res.end(); }
       if (mode === "html_200") { recordAudit(method, pathname, queryStr, 200, "auth_expired_html_200"); res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }); return res.end(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>商家登录 - 抖店</title></head><body><h1>请先登录抖店商家后台</h1><form action="/login/passport" method="post"></form></body></html>`); }
-      return mode === "http_401" ? reply({ code: 401, msg: "Unauthorized: session expired" }, "auth_expired_401", 401) : reply({ code: 10008, msg: "请先登录" }, "auth_expired");
+      return mode === "http_401" ? reply({ code: Number(DOUDIAN_WEB_AUTH_BIZ_CODES[0] satisfies "401"), msg: "Unauthorized: session expired" }, "auth_expired_401", 401) : reply({ code: Number(DOUDIAN_WEB_AUTH_BIZ_CODES[2] satisfies "10008"), msg: "请先登录" }, "auth_expired");
     };
 
     if (method === "HEAD") { res.writeHead(200, { "x-ware-csrf-token": csrfToken, "x-secsdk-csrf-token": csrfToken, "cache-control": "no-store" }); return res.end(); }
@@ -739,7 +740,7 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
     }
     const autoWaf = evaluateAutoWaf(pathname);
     if (autoWaf.action === "block") {
-      return reply({ code: 400012, st: 400012, msg: "操作过于频繁，请完成安全验证", verify_type: "slide", verify_data: { subtype: "slide", reason: autoWaf.reason } }, `${autoWaf.source}:${autoWaf.reason}`, 200,
+      return reply({ code: Number(DOUDIAN_CAPTCHA_BIZ_CODE), st: Number(DOUDIAN_CAPTCHA_BIZ_CODE), msg: "操作过于频繁，请完成安全验证", verify_type: "slide", verify_data: { subtype: "slide", reason: autoWaf.reason } }, `${autoWaf.source}:${autoWaf.reason}`, 200,
         { "bdturing-verify": JSON.stringify({ subtype: "slide", type: "verify", source: autoWaf.source }), "x-vc-bdturing-parameters": JSON.stringify({ subtype: "slide" }) });
     }
     if (chaosConfig.csrfRotateOnce && method !== "GET") {
@@ -923,7 +924,7 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
     }
     if (method === "POST" && (pathname === "/stock/manage/edit" || pathname === "/product/tproduct/updateStock")) {
       const body = await getJsonBody();
-      if (chaosConfig.stockBehavior === "rate_limit_400012") return reply({ code: 400012, msg: "操作过于频繁，请完成安全验证" }, "stock_rate_limit_400012");
+      if (chaosConfig.stockBehavior === "rate_limit_400012") return reply({ code: Number(DOUDIAN_CAPTCHA_BIZ_CODE), msg: "操作过于频繁，请完成安全验证" }, "stock_rate_limit_400012");
       const isManageEdit = pathname === "/stock/manage/edit";
       const rawItems = Array.isArray(isManageEdit ? body.stock_list : body.stock_items) ? ((isManageEdit ? body.stock_list : body.stock_items) as Array<Record<string, unknown>>) : [];
       if (!rawItems.length) return reply({ code: 10002, msg: `${isManageEdit ? "stock_list" : "stock_items"} 不能为空` }, "stock_items_empty");
