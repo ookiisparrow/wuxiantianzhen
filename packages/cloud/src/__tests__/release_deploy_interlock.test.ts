@@ -1136,3 +1136,189 @@ test("BP10-10: release-governor enforces anti-inflation <= 0.5% budget, 19->20 /
   assert.equal(JSON.parse(cliOk.stdout).ok, true);
   assert.throws(() => governorMod.parseGovernorCliArgs(["--unknown-flag"]));
 });
+
+test("BP12-A2: manage-daemons validates .wxtz-release-ready and prunes on rmSync fallback; release-rollback records rollback-partial and handles errors structurally", async () => {
+  const { daemonMod, rollbackMod } = await loadModules();
+  const extendedDaemon = daemonMod as DaemonModule & {
+    RELEASE_READY_MARKER: string;
+    isWorkstationReleaseReady: (dir: string) => boolean;
+  };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp12-a2-"));
+  try {
+    const repo = path.join(tmp, "repo");
+    const wsHome = path.join(tmp, "ws-home");
+    fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "packages/shared"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "packages/workstation"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "1.1.0" }), "utf8");
+    fs.copyFileSync(path.join(ROOT, "scripts/link-workspaces.mjs"), path.join(repo, "scripts/link-workspaces.mjs"));
+    fs.writeFileSync(path.join(repo, "packages/shared/package.json"), JSON.stringify({ name: "@wxtz/shared" }), "utf8");
+    fs.writeFileSync(path.join(repo, "packages/workstation/package.json"), JSON.stringify({ name: "@wxtz/workstation" }), "utf8");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v1"], { cwd: repo, stdio: "ignore" });
+    const sha1 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(repo, "packages/workstation/marker.txt"), "v2\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    const sha2 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    const idleFetch = async () => ({ ok: true, json: async () => ({ running: false, queue: { counts: { running: 0 } } }) });
+    const walPath = path.join(wsHome, "workstation-state.json.dispatch-wal.json");
+    fs.mkdirSync(wsHome, { recursive: true });
+    fs.writeFileSync(walPath, "[]", "utf8");
+
+    const d1 = await extendedDaemon.deployWorkstationRelease({
+      repoRoot: repo, workstationHome: wsHome, ref: sha1, walPath, fetchFn: idleFetch, skipRestart: true,
+    });
+    assert.equal(fs.existsSync(path.join(d1.releaseDir, extendedDaemon.RELEASE_READY_MARKER)), true);
+    assert.equal(extendedDaemon.isWorkstationReleaseReady(d1.releaseDir), true);
+
+    // Removing readiness marker forces rebuild on next deploy
+    fs.unlinkSync(path.join(d1.releaseDir, extendedDaemon.RELEASE_READY_MARKER));
+    assert.equal(extendedDaemon.isWorkstationReleaseReady(d1.releaseDir), false);
+    const d1Repaired = await extendedDaemon.deployWorkstationRelease({
+      repoRoot: repo, workstationHome: wsHome, ref: sha1, walPath, fetchFn: idleFetch, skipRestart: true,
+    });
+    assert.equal(fs.existsSync(path.join(d1Repaired.releaseDir, extendedDaemon.RELEASE_READY_MARKER)), true);
+    assert.equal(extendedDaemon.isWorkstationReleaseReady(d1Repaired.releaseDir), true);
+
+    // Prune fallback after rmSync invokes git worktree prune
+    fs.mkdirSync(path.join(wsHome, "releases/stale-old-1"), { recursive: true });
+    fs.mkdirSync(path.join(wsHome, "releases/stale-old-2"), { recursive: true });
+    const seenCmds: string[] = [];
+    await extendedDaemon.deployWorkstationRelease({
+      repoRoot: repo,
+      workstationHome: wsHome,
+      ref: sha2,
+      keep: 2,
+      walPath,
+      fetchFn: idleFetch,
+      skipRestart: true,
+      runCmd: (cmd: string, args: string[], cwd: string) => {
+        seenCmds.push([cmd, ...args].join(" "));
+        if (args[0] === "worktree" && args[1] === "remove") {
+          throw new Error("simulated remove failure");
+        }
+        if (args[0] === "worktree" && args[1] === "prune") {
+          return "";
+        }
+        return execFileSync(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      },
+    });
+    assert.ok(seenCmds.some((c) => c === "git worktree prune"), `expected git worktree prune fallback, got ${JSON.stringify(seenCmds)}`);
+
+    // Rollback tests: missing admin-entry/release.json, rollback-partial, thrown non-fn runCmd, and history error
+    const releasesRoot = path.join(tmp, "releases");
+    const cloudSrc = path.join(tmp, "cloud-src");
+    const adminDist = path.join(tmp, "admin-dist");
+    const liveCloud = path.join(tmp, "dist/cloud/wxtz-api");
+    fs.mkdirSync(cloudSrc, { recursive: true });
+    fs.writeFileSync(path.join(cloudSrc, "index.js"), "export const v = 'old';\n", "utf8");
+    fs.mkdirSync(path.join(adminDist, "releases/1.1.0-aaaa111"), { recursive: true });
+    fs.writeFileSync(path.join(adminDist, "releases/1.1.0-aaaa111/index.html"), "<html>old</html>\n", "utf8");
+    fs.writeFileSync(path.join(adminDist, "index.html"), "<script>1</script>\n", "utf8");
+    fs.writeFileSync(path.join(adminDist, "release.json"), JSON.stringify({ releaseId: "1.1.0-aaaa111" }), "utf8");
+
+    const { archiveDir } = rollbackMod.archiveReleaseArtifacts({
+      rootDir: tmp,
+      releaseMeta: { version: "1.1.0", gitSha: "aaaa1111111", releaseId: "1.1.0-aaaa111" },
+      targets: ["fn", "hosting", "workstation"],
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      workstationReleaseId: "1.1.0-aaaa111",
+      adminDistDir: adminDist,
+      cloudDistDir: cloudSrc,
+      releasesRoot,
+    });
+
+    // Multi-target failure after hosting succeeds writes kind: "rollback-partial" and returns structured executed array
+    const partialFail = rollbackMod.runReleaseRollback({
+      rootDir: tmp,
+      releasesRoot,
+      to: "1.1.0-aaaa111",
+      target: "all",
+      confirmRollback: true,
+      cloudDistDir: liveCloud,
+      adminDistDir: adminDist,
+      checkDeployConfigExists: () => true,
+      runCmd: makeFakeRunner({ "fn deploy": { status: 1, stderr: "fn down" } }).runCmd,
+    });
+    assert.equal(partialFail.ok, false);
+    assert.equal(partialFail.blockedAt, "rollback_fn");
+    assert.deepEqual(partialFail.executed.map((e) => e.name), ["rollback_hosting_entry", "rollback_fn"]);
+    const histLines = fs.readFileSync(path.join(releasesRoot, "history.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(histLines.length, 1);
+    assert.equal(histLines[0]?.kind, "rollback-partial");
+    assert.deepEqual(histLines[0]?.executedSteps, ["rollback_hosting_entry"]);
+    assert.equal(histLines[0]?.failedStep, "rollback_fn");
+    const extRollback = rollbackMod as RollbackModule & {
+      selectRollbackReleaseId: (opts: { releasesRoot: string; requestedTo?: string | null; history?: Array<Record<string, unknown>> }) => string | null;
+    };
+    assert.equal(
+      extRollback.selectRollbackReleaseId({
+        releasesRoot,
+        history: [
+          { kind: "promotion", releaseId: "1.1.0-aaaa111" },
+          { kind: "promotion", releaseId: "1.1.0-nojson", previousReleaseId: "1.1.0-aaaa111" },
+          ...histLines,
+        ],
+      }),
+      "1.1.0-aaaa111",
+    );
+
+    // Non-fn thrown runCmd returns structured failure instead of throwing
+    const nonFnThrow = rollbackMod.runReleaseRollback({
+      rootDir: tmp,
+      releasesRoot,
+      to: "1.1.0-aaaa111",
+      target: "hosting",
+      confirmRollback: true,
+      adminDistDir: adminDist,
+      runCmd: () => { throw new Error("tcb exploded"); },
+    });
+    assert.equal(nonFnThrow.ok, false);
+    assert.equal(nonFnThrow.blockedAt, "rollback_hosting_entry");
+    assert.match(nonFnThrow.error ?? "", /tcb exploded/);
+
+    // Missing admin-entry/release.json (with matching manifest) is rejected by precheck
+    const noRelJsonDir = path.join(releasesRoot, "1.1.0-nojson");
+    fs.cpSync(archiveDir, noRelJsonDir, { recursive: true });
+    fs.unlinkSync(path.join(noRelJsonDir, "admin-entry/release.json"));
+    const mPath = path.join(noRelJsonDir, "manifest.json");
+    const mJson = JSON.parse(fs.readFileSync(mPath, "utf8")) as { files: Record<string, string> };
+    delete mJson.files["admin-entry/release.json"];
+    fs.writeFileSync(mPath, JSON.stringify(mJson, null, 2), "utf8");
+    const missingRelJson = rollbackMod.runReleaseRollback({
+      rootDir: tmp,
+      releasesRoot,
+      to: "1.1.0-nojson",
+      target: "hosting",
+      confirmRollback: true,
+      adminDistDir: adminDist,
+      runCmd: makeFakeRunner().runCmd,
+    });
+    assert.equal(missingRelJson.ok, false);
+    assert.equal(missingRelJson.blockedAt, "archive_missing_target");
+
+    // appendReleaseHistory failure returns structured error instead of throwing
+    const histBlockRoot = path.join(tmp, "releases-hist-dir");
+    fs.mkdirSync(path.join(histBlockRoot, "history.jsonl"), { recursive: true });
+    fs.cpSync(archiveDir, path.join(histBlockRoot, "1.1.0-aaaa111"), { recursive: true });
+    const histFail = rollbackMod.runReleaseRollback({
+      rootDir: tmp,
+      releasesRoot: histBlockRoot,
+      to: "1.1.0-aaaa111",
+      target: "hosting",
+      confirmRollback: true,
+      adminDistDir: adminDist,
+      runCmd: makeFakeRunner().runCmd,
+    });
+    assert.equal(histFail.ok, false);
+    assert.equal(histFail.blockedAt, "append_release_history");
+    assert.equal(histFail.executed.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

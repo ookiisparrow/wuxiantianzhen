@@ -29,6 +29,7 @@ const openBatchConflictMsg = (id: string) => `尚有未确认打款的结款批�
 const BATCH_CHANGED_MSG = "结款批次状态已变更，请刷新核对";
 const CONFIRMING_BUSY_MSG = "结款批次正在并发核销执行中，请稍候勿重复提交";
 const LEASE_CONFLICT_MSG = "结款批次核销租约已变更或已作废，请刷新核对";
+const CLEAR_CONFIRM_LEASE = { confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined };
 type YarnQtyInput = ReadonlyArray<{ yarnCode: string; qty: number }>;
 type DecryptFailure = { weaverId: string; reason: string };
 interface BankPayoutCsvRow { realName: string; plainBankCard: string; amountFen: Fen; memo: string }
@@ -55,10 +56,8 @@ function buildWeekKeyVariants(rawTrimmed: string, normalizedWeekKey: string): st
 function compareYarnBatchIdDesc(a: string, b: string): number {
   const ma = YARN_BATCH_SUFFIX_RE.exec(a), mb = YARN_BATCH_SUFFIX_RE.exec(b);
   if (ma && mb) {
-    const ymdDiff = Number(mb[1]) - Number(ma[1]);
-    if (ymdDiff !== 0) return ymdDiff;
-    const seqDiff = Number(mb[2] ?? "1") - Number(ma[2] ?? "1");
-    if (seqDiff !== 0) return seqDiff;
+    const diff = (Number(mb[1]) - Number(ma[1])) || (Number(mb[2] ?? "1") - Number(ma[2] ?? "1"));
+    if (diff !== 0) return diff;
   }
   return b.localeCompare(a);
 }
@@ -84,13 +83,10 @@ function pickLatestMissingManifestBatchId(batchIds: readonly string[], claims: r
     return tsDiff !== 0 ? tsDiff : suffixCmp;
   })[0]!;
 }
-async function findTaggedWeekManifest(db: DbAdapter, normWeek: string): Promise<SystemConfigDoc | null> {
-  return pickLatestManifest(await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, { kind: YARN_EXPORT_MANIFEST_KIND }, (d) => isMatchingYarnManifestForWeek(d, normWeek)));
-}
-async function findWeekManifestFallback(db: DbAdapter, normWeek: string): Promise<SystemConfigDoc | null> {
-  return (await findTaggedWeekManifest(db, normWeek))
-    ?? pickLatestManifest(await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (d) => isMatchingYarnManifestForWeek(d, normWeek), { orderBy: { field: "updatedAt", direction: "desc" }, limit: 1 }));
-}
+const findWeekManifest = async (db: DbAdapter, normWeek: string, filter: Record<string, unknown>, limit?: number): Promise<SystemConfigDoc | null> =>
+  pickLatestManifest(await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, filter, (d) => isMatchingYarnManifestForWeek(d, normWeek), limit ? { orderBy: { field: "updatedAt", direction: "desc" }, limit } : undefined));
+const findWeekManifestFallback = async (db: DbAdapter, normWeek: string): Promise<SystemConfigDoc | null> =>
+  (await findWeekManifest(db, normWeek, { kind: YARN_EXPORT_MANIFEST_KIND })) ?? findWeekManifest(db, normWeek, {}, 1);
 const formatBankCardCell = (plainBankCard: string, excelSafe: boolean): string => {
   const clean = String(plainBankCard ?? "").trim();
   return excelSafe && /^\d{16,19}$/.test(clean) ? `\t${clean}` : escapeCsvCell(clean);
@@ -117,19 +113,15 @@ const buildBankCsvOutputs = (rows: readonly BankPayoutCsvRow[], excelSafe?: bool
   csvContent: buildBankPayoutCsvRows(rows, Boolean(excelSafe)),
   excelSafeCsvContent: buildBankPayoutCsvRows(rows, true),
 });
-const formatPayoutPeriodLabel = (ymd: string): string => {
-  const clean = /^\d{8}$/.test(ymd) ? ymd : formatCstCompactYmd(Date.now());
-  const day = Number(clean.slice(6, 8));
-  return `${clean.slice(0, 6)}${day <= 15 ? "上" : "下"}`;
+const formatPayoutPeriodLabel = (ymd: string, fallbackUtcMs?: number): string => {
+  const clean = /^\d{8}$/.test(ymd) ? ymd : formatCstCompactYmd(fallbackUtcMs ?? Date.now());
+  return `${clean.slice(0, 6)}${Number(clean.slice(6, 8)) <= 15 ? "上" : "下"}`;
 };
 const resolveWeaverShortCode = (weaverNo: string | undefined, weaverId: string): string =>
   weaverNo?.trim() ? weaverNo.trim().toUpperCase() : weaverId;
 function throwOnBankDecryptFailures(decryptFailedWeavers: readonly DecryptFailure[], skippedUnboundWeavers?: readonly string[]): void {
   if (decryptFailedWeavers.length === 0) return;
-  const failedSummary = decryptFailedWeavers
-    .slice(0, 5)
-    .map((f) => `${f.weaverId}(${f.reason})`)
-    .join("、");
+  const failedSummary = decryptFailedWeavers.slice(0, 5).map((f) => `${f.weaverId}(${f.reason})`).join("、");
   throw new AppError(
     ERROR_CODES.FORBIDDEN,
     `银行卡解密失败（共 ${decryptFailedWeavers.length} 人：${failedSummary}${decryptFailedWeavers.length > 5 ? " 等" : ""}），已中止生成结款批次，请检查 WXTZ_BANK_CRYPTO_KEY 或通知织女重新绑卡`,
@@ -137,25 +129,29 @@ function throwOnBankDecryptFailures(decryptFailedWeavers: readonly DecryptFailur
   );
 }
 function tryBuildBankPayoutRow(
-  p: { batchId: string; weaverId: string; weaverShortCode: string; periodLabel: string; realName: string; bankName?: string; bankCardEncrypted: string; pkgCount: number; amountFen: Fen; bankCryptoSecret?: string },
+  p: {
+    batchId: SettlementBatchId; weaverId: UserId; weaverNo?: string; periodLabel: string; realName: string; bankName?: string; bankCardEncrypted: string;
+    packageIds: readonly PackageId[]; includedPkgSumFen: number; amountFen: Fen; bankCryptoSecret?: string; returnStats: PayoutLedgerStats;
+  },
   decryptFailedWeavers: DecryptFailure[],
 ): BankPayoutCsvRow | null {
+  const returnStationPkgCount = countReturnStationPackagesForPayout(p.weaverId, Math.max(0, (p.amountFen as number) - p.includedPkgSumFen), p.packageIds, p.returnStats);
   try {
     return {
       realName: p.realName, plainBankCard: decryptBankCard(p.bankCardEncrypted, p.bankCryptoSecret), amountFen: p.amountFen,
-      memo: `${p.weaverShortCode}-${p.periodLabel}·无限天真委托加工费·${p.batchId}·共${p.pkgCount}包${p.bankName ? `·${p.bankName}` : ""}`,
+      memo: `${resolveWeaverShortCode(p.weaverNo, p.weaverId)}-${p.periodLabel}·无限天真委托加工费·${p.batchId}·共${p.packageIds.length + returnStationPkgCount}包${p.bankName ? `·${p.bankName}` : ""}`,
     };
   } catch (err: unknown) {
     decryptFailedWeavers.push({ weaverId: p.weaverId, reason: err instanceof Error ? err.message : "银行卡密文解密失败" });
     return null;
   }
 }
-async function allocateSameDayBatchId(baseBatchId: string, isAvailable: (candidate: string) => Promise<boolean>): Promise<string> {
+async function allocateSameDayBatchId(baseBatchId: string, tryClaim: (candidate: string) => Promise<boolean>): Promise<string | undefined> {
   for (let seq = 1; seq <= 100; seq++) {
     const candidate = seq === 1 ? baseBatchId : `${baseBatchId}_${seq}`;
-    if (await isAvailable(candidate)) return candidate;
+    if (await tryClaim(candidate)) return candidate;
   }
-  return baseBatchId;
+  return undefined;
 }
 const loadClaimAddressAndWeaverMaps = (db: DbAdapter, claims: readonly YarnClaimDoc[]) => Promise.all([
   getManyByIds<AddressDoc>(db, COLLECTIONS.ADDRESSES, claims.map((c) => c.sendAddrId)),
@@ -341,33 +337,27 @@ export async function exportSupplierCsvAndMarkDispatched(
   const eligibleClaims: YarnClaimDoc[] = [], skippedMissingAddressClaimIds: string[] = [];
   for (const c of claims) (addrMap.has(c.sendAddrId) ? eligibleClaims.push(c) : skippedMissingAddressClaimIds.push(c._id));
   if (eligibleClaims.length === 0) return { ...buildSupplierYarnCsv(baseBatchId, [], addrMap, weaverMap), skippedMissingAddressClaimIds };
-  let exportBatchId: string | undefined;
-  for (let seq = 1; seq <= 100; seq++) {
-    const candidate = seq === 1 ? baseBatchId : `${baseBatchId}_${seq}`;
-    const initPayload = { exportBatchId: candidate, weekKey: normalizedWeekKey, claimIds: [] as string[], skippedMissingAddressClaimIds, createdAt: now };
-    if ((await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-      _id: yarnExportManifestId(candidate), kind: YARN_EXPORT_MANIFEST_KIND, ...initPayload, value: initPayload, updatedAt: now,
-    })).inserted) { exportBatchId = candidate; break; }
-  }
+  const toManifestDoc = (bid: string, claimIds: string[]): SystemConfigDoc => {
+    const payload = { exportBatchId: bid, weekKey: normalizedWeekKey, claimIds, skippedMissingAddressClaimIds, createdAt: now };
+    return { _id: yarnExportManifestId(bid), kind: YARN_EXPORT_MANIFEST_KIND, ...payload, value: payload, updatedAt: now };
+  };
+  const exportBatchId = await allocateSameDayBatchId(baseBatchId, async (candidate) => (await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(candidate, []))).inserted);
   if (!exportBatchId) throw new AppError(ERROR_CODES.CAS_CONFLICT, `同日线材导出批次号冲突过多：${baseBatchId}`);
   const movedFlags = await runBounded(eligibleClaims, BATCH_CONCURRENCY, async (claim) => (await transitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "dispatched", { exportBatchId }, now)).moved);
   const movedClaims = eligibleClaims.filter((_, idx) => movedFlags[idx]);
-  if (movedClaims.length > 0) {
-    const manifestPayload = { exportBatchId, weekKey: normalizedWeekKey, claimIds: movedClaims.map((c) => c._id), skippedMissingAddressClaimIds, createdAt: now };
-    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: yarnExportManifestId(exportBatchId), kind: YARN_EXPORT_MANIFEST_KIND, ...manifestPayload, value: manifestPayload, updatedAt: now });
-  } else {
-    await db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId));
-  }
+  if (movedClaims.length > 0) await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(exportBatchId, movedClaims.map((c) => c._id)));
+  else await db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId));
   return { ...buildSupplierYarnCsv(exportBatchId, movedClaims, addrMap, weaverMap), skippedMissingAddressClaimIds };
 }
+const loadYarnClaimsByBatchId = async (db: DbAdapter, bid: string): Promise<YarnClaimDoc[]> =>
+  (await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: bid })).sort((a, b) => a._id.localeCompare(b._id));
 export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: string): Promise<SupplierYarnCsvResult> {
   const cleanInput = exportBatchId.trim();
   if (!cleanInput) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "exportBatchId 不能为空");
   let resolvedBatchId = cleanInput, manifest = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(cleanInput));
   let preloadedClaims: YarnClaimDoc[] | null = null;
   if (!manifest) {
-    const normWeek = normalizeWeekKey(cleanInput);
-    const weekVariants = buildWeekKeyVariants(cleanInput, normWeek);
+    const normWeek = normalizeWeekKey(cleanInput), weekVariants = buildWeekKeyVariants(cleanInput, normWeek);
     if (weekVariants) {
       const weekClaims = await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
         status: { $in: [...EXPORTED_YARN_CLAIM_STATUSES] },
@@ -376,26 +366,20 @@ export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: st
       const candidateBatchIds = [...new Set(weekClaims.map((c) => c.exportBatchId?.trim() ?? "").filter(Boolean))];
       if (candidateBatchIds.length > 0) {
         const manifestMap = await getManyByIds<SystemConfigDoc>(db, COLLECTIONS.CONFIG, candidateBatchIds.map(yarnExportManifestId));
-        manifest = pickLatestManifest([...manifestMap.values()]);
-        if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
-        else {
-          manifest = await findTaggedWeekManifest(db, normWeek);
-          resolvedBatchId = manifest ? resolveManifestBatchId(manifest) : pickLatestMissingManifestBatchId(candidateBatchIds, weekClaims);
-        }
+        manifest = pickLatestManifest([...manifestMap.values()]) ?? await findWeekManifest(db, normWeek, { kind: YARN_EXPORT_MANIFEST_KIND });
+        if (!manifest) resolvedBatchId = pickLatestMissingManifestBatchId(candidateBatchIds, weekClaims);
       } else {
         manifest = await findWeekManifestFallback(db, normWeek);
-        if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
       }
     } else {
-      const directClaims = await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: cleanInput });
-      if (directClaims.length > 0) {
-        preloadedClaims = directClaims.sort((a, b) => a._id.localeCompare(b._id));
-      } else {
+      const directClaims = await loadYarnClaimsByBatchId(db, cleanInput);
+      if (directClaims.length > 0) preloadedClaims = directClaims;
+      else {
         manifest = await findWeekManifestFallback(db, normWeek);
-        if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
-        else preloadedClaims = [];
+        if (!manifest) preloadedClaims = [];
       }
     }
+    if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
   }
   const manifestClaimIds = readConfigValue<unknown>(manifest, "claimIds", undefined);
   let orderedClaims: YarnClaimDoc[];
@@ -403,10 +387,8 @@ export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: st
     const idList = manifestClaimIds.filter((id): id is string => typeof id === "string" && id.length > 0);
     const claimMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, idList.map((id) => asYarnClaimId(id)));
     orderedClaims = idList.map((id) => claimMap.get(id)).filter((c): c is YarnClaimDoc => Boolean(c));
-  } else if (preloadedClaims !== null) {
-    orderedClaims = preloadedClaims;
   } else {
-    orderedClaims = (await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: resolvedBatchId })).sort((a, b) => a._id.localeCompare(b._id));
+    orderedClaims = preloadedClaims ?? await loadYarnClaimsByBatchId(db, resolvedBatchId);
   }
   if (!manifest && orderedClaims.length === 0) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到线材导出批次：${cleanInput}`);
   const [addrMap, weaverMap] = await loadClaimAddressAndWeaverMaps(db, orderedClaims);
@@ -538,12 +520,12 @@ export async function createSettlementBatchAndExportBankCsv(
     scopeEntity ? db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "returned" }) : Promise.resolve([] as OrderPackageDoc[]),
   ]);
   if (openBatches.length > 0) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(openBatches[0]!._id));
-  const batchId = asSettlementBatchId(await allocateSameDayBatchId(`batch_${ymd}`, async (candidate) => {
+  const batchId = asSettlementBatchId((await allocateSameDayBatchId(`batch_${ymd}`, async (candidate) => {
     const existing = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(candidate));
     if (!existing) return true;
     if (isOpenSettlementStatus(existing.status)) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(existing._id));
     return false;
-  }));
+  })) ?? `batch_${ymd}`);
   const { userMap, ledgerMap, dedupLedgers } = await loadPayoutUsersAndLedgers(db, accounts.map((a) => a.userId), allReadyPkgs.map((p) => p._id));
   const returnStats = collectPayoutLedgerStats(dedupLedgers, scopeEntity, { includeEntities: true });
   const { entityLedgerNetByWeaver, hasPayableLedgerByWeaver, entityNetsByWeaver } = returnStats;
@@ -576,11 +558,9 @@ export async function createSettlementBatchAndExportBankCsv(
       ? (hasPayableLedgerByWeaver.has(acc.userId) ? ledgerScopedCapFen : otherEntityWeavers.has(acc.userId) ? includedPkgSum : acc.payableBalanceFen)
       : acc.payableBalanceFen;
     if (payoutAmountFen <= 0) continue;
-    const returnStationPkgCount = countReturnStationPackagesForPayout(acc.userId, Math.max(0, (payoutAmountFen as number) - (includedPkgSum as number)), includedPkgIds, returnStats);
     const row = tryBuildBankPayoutRow({
-      batchId, weaverId: acc.userId, weaverShortCode: resolveWeaverShortCode(user.weaverNo, acc.userId), periodLabel,
-      realName: user.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted,
-      pkgCount: includedPkgIds.length + returnStationPkgCount, amountFen: payoutAmountFen, bankCryptoSecret,
+      batchId, weaverId: acc.userId, weaverNo: user.weaverNo, periodLabel, realName: user.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted,
+      packageIds: includedPkgIds, includedPkgSumFen: includedPkgSum as number, amountFen: payoutAmountFen, bankCryptoSecret, returnStats,
     }, decryptFailedWeavers);
     if (!row) continue;
     totalFen = addFen(totalFen, payoutAmountFen);
@@ -588,12 +568,9 @@ export async function createSettlementBatchAndExportBankCsv(
     let entityAmounts: Record<string, Fen> | undefined;
     let soleEntity: string | undefined;
     if (!scopeEntity) {
-      const posEnts = [...(entityNetsByWeaver.get(acc.userId)?.entries() ?? [])]
-        .filter(([, net]) => net > 0)
-        .sort(([a], [b]) => a.localeCompare(b));
-      if (posEnts.length === 1) {
-        soleEntity = posEnts[0]![0];
-      } else if (posEnts.length > 1) {
+      const posEnts = [...(entityNetsByWeaver.get(acc.userId)?.entries() ?? [])].filter(([, net]) => net > 0).sort(([a], [b]) => a.localeCompare(b));
+      if (posEnts.length === 1) soleEntity = posEnts[0]![0];
+      else if (posEnts.length > 1) {
         let remaining = payoutAmountFen as number;
         const alloc: Record<string, Fen> = {};
         for (const [ent, net] of posEnts) {
@@ -601,9 +578,7 @@ export async function createSettlementBatchAndExportBankCsv(
           const take = Math.min(net, remaining);
           if (take > 0) { alloc[ent] = asPositiveFen(take); remaining -= take; }
         }
-        if (remaining > 0) {
-          alloc.sole_prop = asPositiveFen((alloc.sole_prop ? (alloc.sole_prop as number) : 0) + remaining);
-        }
+        if (remaining > 0) alloc.sole_prop = asPositiveFen(((alloc.sole_prop ?? 0) as number) + remaining);
         const allocKeys = Object.keys(alloc);
         if (allocKeys.length > 1) entityAmounts = alloc;
         else if (allocKeys.length === 1) soleEntity = allocKeys[0];
@@ -638,7 +613,7 @@ export async function redownloadBankPayoutCsv(
   db: DbAdapter, params: { batchId: SettlementBatchId; bankCryptoSecret?: string; excelSafeBankCard?: boolean },
 ): Promise<BankPayoutCsvBase & { status: SettlementBatchDoc["status"] }> {
   const batch = await loadSettlementBatch(db, params.batchId, "结款批次已作废，不可重新下载");
-  const periodLabel = formatPayoutPeriodLabel(/^\d{8}$/.test(batch.batchDate) ? batch.batchDate : formatCstCompactYmd(batch.createdAt));
+  const periodLabel = formatPayoutPeriodLabel(batch.batchDate, batch.createdAt);
   const { userMap, ledgerMap: pkgLedgerMap, dedupLedgers } = await loadPayoutUsersAndLedgers(db, batch.items.map((i) => i.weaverId), batch.items.flatMap((i) => i.packageIds));
   const returnStats = collectPayoutLedgerStats(dedupLedgers, batch.legalEntityId, { asOfUtcMs: batch.createdAt, excludeBatchId: batch._id });
   const csvRows: BankPayoutCsvRow[] = [], decryptFailedWeavers: DecryptFailure[] = [];
@@ -648,11 +623,9 @@ export async function redownloadBankPayoutCsv(
     if (!user?.bankCardEncrypted) { decryptFailedWeavers.push({ weaverId: item.weaverId, reason: "收款人未找到或未绑定银行卡" }); continue; }
     let includedPkgSum = 0;
     for (const pid of item.packageIds) includedPkgSum += (getPackageAccruedPayableFen(pid, item.weaverId, pkgLedgerMap) as number | null) ?? 0;
-    const returnStationPkgCount = countReturnStationPackagesForPayout(item.weaverId, Math.max(0, (item.amountFen as number) - includedPkgSum), item.packageIds, returnStats);
     const row = tryBuildBankPayoutRow({
-      batchId: batch._id, weaverId: item.weaverId, weaverShortCode: resolveWeaverShortCode(item.weaverNo ?? user.weaverNo, item.weaverId), periodLabel,
-      realName: item.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted,
-      pkgCount: item.packageIds.length + returnStationPkgCount, amountFen: item.amountFen, bankCryptoSecret: params.bankCryptoSecret,
+      batchId: batch._id, weaverId: item.weaverId, weaverNo: item.weaverNo ?? user.weaverNo, periodLabel, realName: item.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted,
+      packageIds: item.packageIds, includedPkgSumFen: includedPkgSum, amountFen: item.amountFen, bankCryptoSecret: params.bankCryptoSecret, returnStats,
     }, decryptFailedWeavers);
     if (!row) continue;
     csvRows.push(row); includedTotalFen = addFen(includedTotalFen, item.amountFen);
@@ -685,7 +658,7 @@ export async function voidSettlementBatch(db: DbAdapter, params: { batchId: Sett
     const tr = await transitionSettlementBatchStatus(
       tx, batch._id, "voided",
       (cur) => cur.status === batch.status && cur.confirmLeaseOwner === batch.confirmLeaseOwner && cur.confirmLeaseExpiresAt === batch.confirmLeaseExpiresAt,
-      () => ({ confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined, voidedAt: now, voidReason: reason }),
+      () => ({ ...CLEAR_CONFIRM_LEASE, voidedAt: now, voidReason: reason }),
     );
     if (!tr.updated || !tr.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, BATCH_CHANGED_MSG);
     await releaseSettlementLockTx(tx, batch._id, now);
@@ -741,6 +714,7 @@ export async function confirmSettlementBatchPaid(
   const batch = claimed.batch;
   let paidPayees = 0, failedPayees = 0, settledPackages = 0;
   const updatedItems: SettlementBatchItem[] = new Array(batch.items.length);
+  const leaseGuard = (b: SettlementBatchDoc) => b.status === "confirming" && b.confirmLeaseOwner === leaseOwner;
   try {
     await runBounded(batch.items, BATCH_CONCURRENCY, async (item, idx) => {
       if (item.status === "failed") { failedPayees++; updatedItems[idx] = item; return; }
@@ -793,9 +767,8 @@ export async function confirmSettlementBatchPaid(
       updatedItems[idx] = itemRes.nextItem;
     });
     await db.transaction(async (tx) => {
-      const leaseGuard = (b: SettlementBatchDoc) => b.status === "confirming" && b.confirmLeaseOwner === leaseOwner;
       const allTerminal = updatedItems.every((it) => it.status === "paid" || it.status === "failed");
-      const basePatch = { items: updatedItems, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined };
+      const basePatch = { items: updatedItems, ...CLEAR_CONFIRM_LEASE };
       const res = allTerminal
         ? await transitionSettlementBatchStatus(tx, cleanBatchId, "paid", leaseGuard, () => ({ ...basePatch, paidAt: nowUtcMs }))
         : await atomicPatchStateDoc(tx, COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, leaseGuard, () => basePatch);
@@ -804,14 +777,13 @@ export async function confirmSettlementBatchPaid(
     });
     return { paidPayees, failedPayees, settledPackages };
   } catch (err) {
-    let rel: { updated: boolean; doc: SettlementBatchDoc | null } = { updated: false, doc: null };
-    let releaseErr: string | undefined;
+    let released = false, releaseErr: string | undefined;
     try {
-      rel = await atomicPatchStateDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, () => ({ confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }));
+      released = (await atomicPatchStateDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, leaseGuard, () => CLEAR_CONFIRM_LEASE)).updated;
     } catch (relErr: unknown) {
       releaseErr = relErr instanceof Error ? relErr.message : String(relErr);
     }
-    if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "confirmSettlementBatch.releaseLeaseMissed", batchId: cleanBatchId, leaseOwner, ...(releaseErr ? { error: releaseErr } : {}) }));
+    if (!released) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "confirmSettlementBatch.releaseLeaseMissed", batchId: cleanBatchId, leaseOwner, ...(releaseErr ? { error: releaseErr } : {}) }));
     throw err;
   }
 }

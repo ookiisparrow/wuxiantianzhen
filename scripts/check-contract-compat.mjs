@@ -167,25 +167,41 @@ function collectStringArray(node, env) {
   return out;
 }
 
-function getObjectProp(objNode, propName, env) {
+function collectObjectEntries(objNode, env, out = new Map(), seen = new Set()) {
   const u = unwrapExpr(objNode);
-  if (!u) return undefined;
+  if (!u) return out;
   if (u.type === "Identifier") {
+    if (seen.has(u.name)) return out;
     const ref = env.get(u.name);
-    return ref ? getObjectProp(ref, propName, env) : undefined;
+    if (!ref) return out;
+    seen.add(u.name);
+    collectObjectEntries(ref, env, out, seen);
+    seen.delete(u.name);
+    return out;
   }
-  if (u.type !== "ObjectExpression") return undefined;
-  let found;
+  if (u.type === "CallExpression" && u.callee?.type === "MemberExpression") {
+    const obj = u.callee.object;
+    const prop = u.callee.property;
+    if (obj?.type === "Identifier" && obj.name === "Object" && prop?.type === "Identifier" && prop.name === "freeze") {
+      if (u.arguments?.[0]) collectObjectEntries(u.arguments[0], env, out, seen);
+      return out;
+    }
+  }
+  if (u.type !== "ObjectExpression") return out;
   for (const prop of u.properties ?? []) {
     if (prop.type === "SpreadElement") {
-      const inherited = getObjectProp(prop.argument, propName, env);
-      if (inherited !== undefined) found = inherited;
+      collectObjectEntries(prop.argument, env, out, seen);
       continue;
     }
     if (prop.type !== "Property" && prop.type !== "ObjectProperty") continue;
-    if (propKeyName(prop.key) === propName) found = prop.value;
+    const key = propKeyName(prop.key);
+    if (key) out.set(key, prop.value);
   }
-  return found;
+  return out;
+}
+
+function getObjectProp(objNode, propName, env) {
+  return collectObjectEntries(objNode, env).get(propName);
 }
 
 function extractStringKeysFromType(typeNode) {
@@ -200,6 +216,92 @@ function extractStringKeysFromType(typeNode) {
     }
   }
   return keys;
+}
+
+function resolveContractEntryReqRes(typeNode, typeMap, seen = new Set()) {
+  if (!typeNode) return null;
+  if (typeNode.type === "TSParenthesizedType") {
+    return resolveContractEntryReqRes(typeNode.typeAnnotation, typeMap, seen);
+  }
+  if (typeNode.type === "TSTypeLiteral") {
+    let reqNode = null;
+    let resNode = null;
+    for (const sub of typeNode.members ?? []) {
+      if (sub.type !== "TSPropertySignature") continue;
+      const k = propKeyName(sub.key);
+      if (k === "req") reqNode = sub.typeAnnotation?.typeAnnotation ?? null;
+      else if (k === "res") resNode = sub.typeAnnotation?.typeAnnotation ?? null;
+    }
+    return { reqNode, resNode };
+  }
+  if (typeNode.type === "TSIntersectionType") {
+    let reqNode = null;
+    let resNode = null;
+    for (const member of typeNode.types ?? []) {
+      const resolved = resolveContractEntryReqRes(member, typeMap, seen);
+      if (!resolved) continue;
+      if (resolved.reqNode) reqNode = reqNode ? { type: "TSIntersectionType", types: [reqNode, resolved.reqNode] } : resolved.reqNode;
+      if (resolved.resNode) resNode = resNode ? { type: "TSIntersectionType", types: [resNode, resolved.resNode] } : resolved.resNode;
+    }
+    return reqNode || resNode ? { reqNode, resNode } : null;
+  }
+  if (typeNode.type === "TSTypeReference") {
+    const name = typeNode.typeName?.type === "Identifier" ? typeNode.typeName.name : null;
+    if (!name || seen.has(name)) return null;
+    const typeArgs = typeNode.typeArguments?.params ?? typeNode.typeParameters?.params ?? [];
+    if (name === "Readonly" && typeArgs.length >= 1) {
+      return resolveContractEntryReqRes(typeArgs[0], typeMap, seen);
+    }
+    const decl = typeMap.get(name);
+    if (!decl) return null;
+    const nextSeen = new Set(seen);
+    nextSeen.add(name);
+    if (decl.kind === "type") {
+      return resolveContractEntryReqRes(decl.node.typeAnnotation, typeMap, nextSeen);
+    }
+    if (decl.kind === "interface") {
+      let reqNode = null;
+      let resNode = null;
+      for (const ext of decl.node.extends ?? []) {
+        const extName = ext.expression?.type === "Identifier" ? ext.expression.name : null;
+        if (!extName) continue;
+        const resolved = resolveContractEntryReqRes({ type: "TSTypeReference", typeName: { type: "Identifier", name: extName } }, typeMap, nextSeen);
+        if (!resolved) continue;
+        if (resolved.reqNode) reqNode = reqNode ? { type: "TSIntersectionType", types: [reqNode, resolved.reqNode] } : resolved.reqNode;
+        if (resolved.resNode) resNode = resNode ? { type: "TSIntersectionType", types: [resNode, resolved.resNode] } : resolved.resNode;
+      }
+      for (const sub of decl.node.body?.body ?? []) {
+        if (sub.type !== "TSPropertySignature") continue;
+        const k = propKeyName(sub.key);
+        if (k === "req") reqNode = sub.typeAnnotation?.typeAnnotation ?? null;
+        else if (k === "res") resNode = sub.typeAnnotation?.typeAnnotation ?? null;
+      }
+      return reqNode || resNode ? { reqNode, resNode } : null;
+    }
+  }
+  return null;
+}
+
+function extractContractMapMembers(typeNode, typeMap, seen = new Set()) {
+  if (!typeNode) return [];
+  if (typeNode.type === "TSParenthesizedType") {
+    return extractContractMapMembers(typeNode.typeAnnotation, typeMap, seen);
+  }
+  if (typeNode.type === "TSTypeLiteral") return typeNode.members ?? [];
+  if (typeNode.type === "TSIntersectionType") {
+    return (typeNode.types ?? []).flatMap((m) => extractContractMapMembers(m, typeMap, seen));
+  }
+  if (typeNode.type === "TSTypeReference") {
+    const name = typeNode.typeName?.type === "Identifier" ? typeNode.typeName.name : null;
+    if (!name || seen.has(name)) return [];
+    const decl = typeMap.get(name);
+    if (!decl) return [];
+    const nextSeen = new Set(seen);
+    nextSeen.add(name);
+    if (decl.kind === "type") return extractContractMapMembers(decl.node.typeAnnotation, typeMap, nextSeen);
+    if (decl.kind === "interface") return decl.node.body?.body ?? [];
+  }
+  return [];
 }
 
 function extractObjectFieldsFromTypeNode(typeNode, typeMap, seen = new Set()) {
@@ -233,6 +335,9 @@ function extractObjectFieldsFromTypeNode(typeNode, typeMap, seen = new Set()) {
     const name = typeNode.typeName?.type === "Identifier" ? typeNode.typeName.name : null;
     if (!name) return fields;
     const typeArgs = typeNode.typeArguments?.params ?? typeNode.typeParameters?.params ?? [];
+    if (name === "Readonly" && typeArgs.length >= 1) {
+      return extractObjectFieldsFromTypeNode(typeArgs[0], typeMap, seen);
+    }
     if (name === "Pick" && typeArgs.length >= 2) {
       const baseFields = extractObjectFieldsFromTypeNode(typeArgs[0], typeMap, seen);
       for (const k of extractStringKeysFromType(typeArgs[1])) {
@@ -319,34 +424,29 @@ export function extractContractSnapshot(filesMap) {
     }
   }
 
-  const metaNode = sharedEnv.get("CLOUD_ACTION_META");
-  const metaObj = unwrapExpr(metaNode);
-  if (metaObj?.type === "ObjectExpression") {
-    for (const prop of metaObj.properties ?? []) {
-      if (prop.type !== "Property" && prop.type !== "ObjectProperty") continue;
-      const key = propKeyName(prop.key);
-      if (key) metaActions.add(key);
-    }
+  for (const key of collectObjectEntries(sharedEnv.get("CLOUD_ACTION_META"), sharedEnv).keys()) {
+    metaActions.add(key);
   }
 
   for (const { stmts } of contractFileEntries) {
     for (const s of stmts) {
-      if (s.type !== "TSInterfaceDeclaration" || !s.id?.name?.endsWith("ContractMap")) continue;
-      for (const member of s.body?.body ?? []) {
+      if (!s.id?.name?.endsWith("ContractMap")) continue;
+      let members = [];
+      if (s.type === "TSInterfaceDeclaration") {
+        members = s.body?.body ?? [];
+      } else if (s.type === "TSTypeAliasDeclaration") {
+        members = extractContractMapMembers(s.typeAnnotation, typeMap);
+      } else {
+        continue;
+      }
+      for (const member of members) {
         if (member.type !== "TSPropertySignature") continue;
         const action = propKeyName(member.key);
-        const lit = member.typeAnnotation?.typeAnnotation;
-        if (!action || lit?.type !== "TSTypeLiteral") continue;
-        let reqNode = null;
-        let resNode = null;
-        for (const sub of lit.members ?? []) {
-          if (sub.type !== "TSPropertySignature") continue;
-          const k = propKeyName(sub.key);
-          if (k === "req") reqNode = sub.typeAnnotation?.typeAnnotation ?? null;
-          else if (k === "res") resNode = sub.typeAnnotation?.typeAnnotation ?? null;
-        }
-        const reqFields = extractObjectFieldsFromTypeNode(reqNode, typeMap);
-        const resFields = extractObjectFieldsFromTypeNode(resNode, typeMap);
+        if (!action) continue;
+        const entry = resolveContractEntryReqRes(member.typeAnnotation?.typeAnnotation, typeMap);
+        if (!entry) continue;
+        const reqFields = extractObjectFieldsFromTypeNode(entry.reqNode, typeMap);
+        const resFields = extractObjectFieldsFromTypeNode(entry.resNode, typeMap);
         contractMaps.set(action, { reqFields, resFields });
       }
     }
@@ -364,24 +464,14 @@ export function extractContractSnapshot(filesMap) {
     }
   }
   for (const specConstName of ["CLIENT_ACTION_PAYLOAD_SPECS", "ADMIN_ACTION_PAYLOAD_SPECS"]) {
-    const obj = unwrapExpr(validatorEnv.get(specConstName));
-    if (obj?.type !== "ObjectExpression") continue;
-    for (const prop of obj.properties ?? []) {
-      if (prop.type !== "Property" && prop.type !== "ObjectProperty") continue;
-      const action = propKeyName(prop.key);
-      if (!action) continue;
-      const specNode = prop.value;
+    for (const [action, specNode] of collectObjectEntries(validatorEnv.get(specConstName), validatorEnv)) {
       const reqArr = collectStringArray(getObjectProp(specNode, "required", validatorEnv), validatorEnv) ?? [];
       const depArr = collectStringArray(getObjectProp(specNode, "deprecatedFields", validatorEnv), validatorEnv) ?? [];
-      const enumsNode = unwrapExpr(getObjectProp(specNode, "enums", validatorEnv));
+      const enumsNode = getObjectProp(specNode, "enums", validatorEnv);
       const enums = new Map();
-      if (enumsNode?.type === "ObjectExpression") {
-        for (const ep of enumsNode.properties ?? []) {
-          if (ep.type !== "Property" && ep.type !== "ObjectProperty") continue;
-          const field = propKeyName(ep.key);
-          const vals = collectStringArray(ep.value, validatorEnv);
-          if (field && vals) enums.set(field, new Set(vals));
-        }
+      for (const [field, enumExpr] of collectObjectEntries(enumsNode, validatorEnv)) {
+        const vals = collectStringArray(enumExpr, validatorEnv);
+        if (field && vals) enums.set(field, new Set(vals));
       }
       validatorSpecs.set(action, {
         required: new Set(reqArr),
@@ -478,6 +568,23 @@ export function diffContractSnapshots(baseline, head) {
   return { ok: violations.length === 0, violations };
 }
 
+function isCiEnv() {
+  return Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+}
+
+function isShallowGitRepo(rootDir) {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--is-shallow-repository"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 export function checkContractCompat(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const startedAt = performance.now();
@@ -490,18 +597,33 @@ export function checkContractCompat(opts = {}) {
   } else {
     const tag = opts.baseTag ?? resolveLatestSemverTag(rootDir);
     if (!tag) {
-      if (opts.strictNoTag) {
+      const shallow = isShallowGitRepo(rootDir);
+      const strictNoTag = opts.strictNoTag ?? isCiEnv();
+      if (strictNoTag) {
         return {
           ok: false,
           skipped: false,
+          shallow,
           baseTag: null,
           durationMs: Math.round(performance.now() - startedAt),
-          violations: [{ kind: "missing_tag", action: "*", message: "No SemVer release tag (vX.Y.Z) found" }],
+          violations: [
+            {
+              kind: "missing_tag",
+              action: "*",
+              message: shallow
+                ? "No SemVer release tag (vX.Y.Z) found in shallow git clone; fetch tags (git fetch --tags) or use fetch-depth: 0"
+                : "No SemVer release tag (vX.Y.Z) found",
+            },
+          ],
         };
       }
       return {
         ok: true,
         skipped: true,
+        shallow,
+        warning: shallow
+          ? "Shallow git clone has no SemVer release tag (vX.Y.Z); run git fetch --tags to enable contract compat checks"
+          : "No SemVer release tag (vX.Y.Z) found; contract compat check skipped",
         baseTag: null,
         durationMs: Math.round(performance.now() - startedAt),
         violations: [],
@@ -551,7 +673,7 @@ function main() {
       "baseline-dir": { type: "string" },
       "head-dir": { type: "string" },
       json: { type: "boolean", default: false },
-      "strict-no-tag": { type: "boolean", default: false },
+      "strict-no-tag": { type: "boolean" },
     },
     strict: true,
   });
@@ -567,7 +689,7 @@ function main() {
   if (values.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else if (report.skipped) {
-    console.log(`[check:contract-compat] SKIP — no SemVer release tag found (${report.durationMs}ms)`);
+    console.warn(`[check:contract-compat] WARN/SKIP — ${report.warning} (${report.durationMs}ms)`);
   } else if (report.ok) {
     console.log(
       `[check:contract-compat] OK — base=${report.baseTag} (${report.baselineActionCount}->${report.headActionCount} actions, 0 breaking changes, ${report.durationMs}ms)`,

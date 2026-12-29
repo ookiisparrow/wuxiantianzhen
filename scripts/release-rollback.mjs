@@ -215,9 +215,10 @@ function readDefaultEnvId(rootDir) {
   return DEFAULT_PROD_ENV_ID;
 }
 
-export function selectRollbackReleaseId({ releasesRoot, requestedTo, history = readReleaseHistory(releasesRoot) }) {
+export function selectRollbackReleaseId({ releasesRoot, requestedTo, history }) {
   if (requestedTo) return sanitizeReleaseId(requestedTo);
-  const deployEntries = history.filter((h) => h && h.kind !== "rollback" && typeof h.releaseId === "string");
+  const resolvedHistory = history ?? readReleaseHistory(releasesRoot);
+  const deployEntries = resolvedHistory.filter((h) => h && h.kind !== "rollback" && h.kind !== "rollback-partial" && typeof h.releaseId === "string");
   if (deployEntries.length > 0) {
     const latest = deployEntries[deployEntries.length - 1];
     if (latest.previousReleaseId && fs.existsSync(path.join(releasesRoot, latest.previousReleaseId, "manifest.json"))) {
@@ -370,8 +371,8 @@ export function runReleaseRollback(opts = {}) {
     if (part === "fn" && !fs.existsSync(path.join(archiveDir, "cloud"))) {
       return { ok: false, blockedAt: "archive_missing_target", releaseId, target, envId, dryRun, confirmed, steps, plan: [], executed: [], error: `归档 ${releaseId} 不包含 cloud 云包` };
     }
-    if (part === "hosting" && !fs.existsSync(path.join(archiveDir, "admin-entry/index.html"))) {
-      return { ok: false, blockedAt: "archive_missing_target", releaseId, target, envId, dryRun, confirmed, steps, plan: [], executed: [], error: `归档 ${releaseId} 不包含 admin-entry 静态入口` };
+    if (part === "hosting" && (!fs.existsSync(path.join(archiveDir, "admin-entry/index.html")) || !fs.existsSync(path.join(archiveDir, "admin-entry/release.json")))) {
+      return { ok: false, blockedAt: "archive_missing_target", releaseId, target, envId, dryRun, confirmed, steps, plan: [], executed: [], error: `归档 ${releaseId} 不包含完整的 admin-entry 静态入口（index.html / release.json）` };
     }
     if (part === "hosting" && reuploadRelease && !fs.existsSync(path.join(archiveDir, "admin-release"))) {
       return { ok: false, blockedAt: "archive_missing_target", releaseId, target, envId, dryRun, confirmed, steps, plan: [], executed: [], error: `归档 ${releaseId} 不包含 admin-release 子目录` };
@@ -399,6 +400,47 @@ export function runReleaseRollback(opts = {}) {
   }
 
   const executed = [];
+  const recordPartialRollback = (failedStep, reason) => {
+    const succeededSteps = executed.filter((e) => e.status === 0).map((e) => e.name);
+    if (succeededSteps.length === 0) return null;
+    try {
+      appendReleaseHistory(releasesRoot, {
+        kind: "rollback-partial",
+        releaseId,
+        target,
+        envId,
+        workstationReleaseId: wsReleaseId,
+        failedStep,
+        executedSteps: succeededSteps,
+        error: reason,
+        durationMs: Date.now() - startedAtMs,
+        recordedAt: new Date().toISOString(),
+      });
+      return null;
+    } catch (histErr) {
+      return histErr instanceof Error ? histErr.message : String(histErr);
+    }
+  };
+  const failStep = (stepName, errorMsg, extraStep = {}) => {
+    steps.push({ name: stepName, status: "failed", ...extraStep });
+    const historyError = recordPartialRollback(stepName, errorMsg);
+    return {
+      ok: false,
+      blockedAt: stepName,
+      releaseId,
+      archiveDir,
+      target,
+      envId,
+      dryRun: false,
+      confirmed: true,
+      steps,
+      plan,
+      executed,
+      error: errorMsg,
+      ...(historyError ? { historyError } : {}),
+    };
+  };
+
   for (const item of plan) {
     let res;
     if (item.name === "rollback_fn") {
@@ -413,43 +455,71 @@ export function runReleaseRollback(opts = {}) {
         copyDirDereference(path.join(archiveDir, "cloud"), cloudDistDir);
         res = runCmd(item.cmd, item.args, { cwd: rootDir });
       } catch (err) {
-        fs.rmSync(cloudDistDir, { recursive: true, force: true });
-        if (cloudBackupDir && fs.existsSync(cloudBackupDir)) fs.renameSync(cloudBackupDir, cloudDistDir);
-        steps.push({ name: item.name, status: "failed" });
-        return { ok: false, blockedAt: item.name, releaseId, archiveDir, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `回滚云包切换异常：${err instanceof Error ? err.message : String(err)}` };
+        try {
+          fs.rmSync(cloudDistDir, { recursive: true, force: true });
+          if (cloudBackupDir && fs.existsSync(cloudBackupDir)) fs.renameSync(cloudBackupDir, cloudDistDir);
+        } catch {}
+        return failStep(item.name, `回滚云包切换异常：${err instanceof Error ? err.message : String(err)}`);
       }
       if (res.status !== 0) {
-        fs.rmSync(cloudDistDir, { recursive: true, force: true });
-        if (cloudBackupDir && fs.existsSync(cloudBackupDir)) fs.renameSync(cloudBackupDir, cloudDistDir);
+        try {
+          fs.rmSync(cloudDistDir, { recursive: true, force: true });
+          if (cloudBackupDir && fs.existsSync(cloudBackupDir)) fs.renameSync(cloudBackupDir, cloudDistDir);
+        } catch {}
       } else if (cloudBackupDir) {
-        fs.rmSync(cloudBackupDir, { recursive: true, force: true });
+        try { fs.rmSync(cloudBackupDir, { recursive: true, force: true }); } catch {}
       }
     } else {
-      res = runCmd(item.cmd, item.args, { cwd: rootDir });
+      try {
+        res = runCmd(item.cmd, item.args, { cwd: rootDir });
+      } catch (err) {
+        return failStep(item.name, `回滚步骤 ${item.name} 异常：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     executed.push({ name: item.name, cmd: item.cmd, args: item.args, status: res.status });
     if (item.name === "rollback_hosting_entry" && res.status === 0 && fs.existsSync(adminDistDir)) {
-      fs.copyFileSync(path.join(archiveDir, "admin-entry/index.html"), path.join(adminDistDir, "index.html"));
-      fs.copyFileSync(path.join(archiveDir, "admin-entry/release.json"), path.join(adminDistDir, "release.json"));
+      try {
+        fs.copyFileSync(path.join(archiveDir, "admin-entry/index.html"), path.join(adminDistDir, "index.html"));
+        fs.copyFileSync(path.join(archiveDir, "admin-entry/release.json"), path.join(adminDistDir, "release.json"));
+      } catch (err) {
+        return failStep(item.name, `回滚同步本地 admin-entry 失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
 
     if (res.status !== 0) {
-      steps.push({ name: item.name, status: "failed", exitCode: res.status });
-      return { ok: false, blockedAt: item.name, releaseId, archiveDir, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `回滚步骤 ${item.name} 失败：${formatFailure(res)}` };
+      return failStep(item.name, `回滚步骤 ${item.name} 失败：${formatFailure(res)}`, { exitCode: res.status });
     }
     steps.push({ name: item.name, status: "passed" });
   }
 
   const rolledBackAt = new Date().toISOString();
-  appendReleaseHistory(releasesRoot, {
-    kind: "rollback",
-    releaseId,
-    target,
-    envId,
-    workstationReleaseId: wsReleaseId,
-    durationMs: Date.now() - startedAtMs,
-    rolledBackAt,
-  });
+  try {
+    appendReleaseHistory(releasesRoot, {
+      kind: "rollback",
+      releaseId,
+      target,
+      envId,
+      workstationReleaseId: wsReleaseId,
+      durationMs: Date.now() - startedAtMs,
+      rolledBackAt,
+    });
+  } catch (err) {
+    steps.push({ name: "append_release_history", status: "failed" });
+    return {
+      ok: false,
+      blockedAt: "append_release_history",
+      releaseId,
+      archiveDir,
+      target,
+      envId,
+      dryRun: false,
+      confirmed: true,
+      steps,
+      plan,
+      executed,
+      error: `写入回滚历史失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
   if (opts.recordLedger !== false) {
     const ledgerEntry = {
       kind: "rollback",
@@ -459,11 +529,29 @@ export function runReleaseRollback(opts = {}) {
       source: opts.rollbackSource ?? "release-rollback",
       timestamp: rolledBackAt,
     };
-    if (typeof opts.recordLedgerFn === "function") {
-      opts.recordLedgerFn(releasesRoot, ledgerEntry);
-    } else {
-      fs.mkdirSync(releasesRoot, { recursive: true });
-      fs.appendFileSync(path.join(releasesRoot, "release-ledger.jsonl"), `${JSON.stringify(ledgerEntry)}\n`, "utf8");
+    try {
+      if (typeof opts.recordLedgerFn === "function") {
+        opts.recordLedgerFn(releasesRoot, ledgerEntry);
+      } else {
+        fs.mkdirSync(releasesRoot, { recursive: true });
+        fs.appendFileSync(path.join(releasesRoot, "release-ledger.jsonl"), `${JSON.stringify(ledgerEntry)}\n`, "utf8");
+      }
+    } catch (err) {
+      steps.push({ name: "append_release_ledger", status: "failed" });
+      return {
+        ok: false,
+        blockedAt: "append_release_ledger",
+        releaseId,
+        archiveDir,
+        target,
+        envId,
+        dryRun: false,
+        confirmed: true,
+        steps,
+        plan,
+        executed,
+        error: `写入发布账本失败：${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 

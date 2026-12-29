@@ -447,8 +447,81 @@ test("clean-merged-branches recognizes *-fork-* branches, blocks live PID locks,
     assert.equal(fs.existsSync(detachedWt), false);
     assert.match(runGit(dir, ["branch", "--list", "fix/reused-with-new-commit"]), /fix\/reused-with-new-commit/);
     assert.match(runGit(dir, ["branch", "--list", "wip/never-delete"]), /wip\/never-delete/);
+
+    // Detached worktrees with active BISECT_LOG or gitignored local files must be protected
+    const bisectWt = path.join(wtRoot, "detached-bisect");
+    runGit(dir, ["worktree", "add", "--detach", bisectWt, "main"]);
+    const rawBisectGitDir = runGit(bisectWt, ["rev-parse", "--git-dir"]);
+    const bisectGitDir = path.isAbsolute(rawBisectGitDir) ? rawBisectGitDir : path.resolve(bisectWt, rawBisectGitDir);
+    fs.writeFileSync(path.join(bisectGitDir, "BISECT_LOG"), "git bisect start\n", "utf8");
+
+    const ignoredWt = path.join(wtRoot, "detached-ignored");
+    runGit(dir, ["worktree", "add", "--detach", ignoredWt, "main"]);
+    fs.mkdirSync(path.join(ignoredWt, ".local-dev"), { recursive: true });
+    fs.writeFileSync(path.join(ignoredWt, ".local-dev", "keep.db"), "secret\n", "utf8");
+
+    const guardedPlan = planBranchCleanup(dir);
+    assert.equal(guardedPlan.detachedWorktreeClean.length, 0);
+    const bisectSkip = guardedPlan.skippedDirtyWorktree.find((d) => d.worktreePath === bisectWt || fs.realpathSync(d.worktreePath) === fs.realpathSync(bisectWt));
+    const ignoredSkip = guardedPlan.skippedDirtyWorktree.find((d) => d.worktreePath === ignoredWt || fs.realpathSync(d.worktreePath) === fs.realpathSync(ignoredWt));
+    assert.ok(bisectSkip, JSON.stringify(guardedPlan.skippedDirtyWorktree));
+    assert.match(bisectSkip.reason, /BISECT_LOG/);
+    assert.ok(ignoredSkip, JSON.stringify(guardedPlan.skippedDirtyWorktree));
+    assert.match(ignoredSkip.reason, /被忽略/);
+
+    const guardedApply = executeBranchCleanup(dir, { apply: true, withWorktrees: true });
+    assert.equal(guardedApply.removedWorktrees.length, 0);
+    assert.equal(fs.existsSync(bisectWt), true);
+    assert.equal(fs.existsSync(ignoredWt), true);
   } finally {
     fs.rmSync(wtRoot, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("control-bizflow cleanup triggers closeDedicatedEgoSpace fallback when useTaskSpace throws", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bizflow-cleanup-"));
+  const countFile = path.join(tmpDir, "calls.jsonl");
+  const fakeEgoJs = path.join(tmpDir, "fake-ego.mjs");
+  const fakeEgoBin = path.join(tmpDir, "fake-ego");
+  const scriptPath = path.join(REPO_ROOT, ".agents/skills/verify-wxtz-bizflow/scripts/control-bizflow.ts");
+  try {
+    fs.writeFileSync(
+      fakeEgoJs,
+      `import fs from "node:fs";
+const args = process.argv.slice(2);
+const body = args[args.length - 1] === "-e" ? "" : (args.includes("-e") ? args[args.indexOf("-e") + 1] : fs.readFileSync(0, "utf8"));
+const isUseTaskSpace = body.includes("useTaskSpace(");
+fs.appendFileSync(${JSON.stringify(countFile)}, JSON.stringify({ isUseTaskSpace, bodyPreview: body.slice(0, 120) }) + "\\n");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const fn = new AsyncFunction("useTaskSpace", "listTaskSpaces", "closeTaskSpace", "finishTaskSpace", body);
+await fn(
+  async () => { throw new Error("task space gone"); },
+  async () => [],
+  async () => ({ closed: true }),
+  async () => ({ closed: true }),
+);
+`,
+      "utf8",
+    );
+    fs.writeFileSync(fakeEgoBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeEgoJs)} "$@"\n`, { mode: 0o755 });
+    const runId = `testcleanup${process.pid}`;
+    const res = execFileSync(
+      process.execPath,
+      [scriptPath, "cleanup", "--run-id", runId],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: { ...process.env, WXTZ_EGO_BROWSER_BIN: fakeEgoBin },
+      },
+    );
+    const parsed = JSON.parse(res);
+    assert.equal(parsed.ok, true);
+    assert.doesNotMatch(parsed.egoCleanup.admin.detail ?? "", /via useTaskSpace/);
+    const calls = fs.readFileSync(countFile, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(calls[0]?.isUseTaskSpace, true);
+    assert.ok(calls.length >= 2, `expected closeDedicatedEgoSpace fallback call after useTaskSpace error, got ${calls.length}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

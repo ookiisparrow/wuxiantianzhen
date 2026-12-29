@@ -980,8 +980,8 @@ class TestBlueprintCloudCli(unittest.TestCase):
             )
             self.assertEqual(single["action"], "execute_card")
 
-            # Wall budget floor (< 120s remaining stops safely)
-            wall_stop = cli.plan_next_step(
+            # Fresh run (elapsed == 0) clamps floor to max_wall so intentional small budgets can start
+            small_fresh = cli.plan_next_step(
                 repo_root=root,
                 manifest_rel="docs/blueprints/test.manifest.json",
                 new_run=True,
@@ -989,8 +989,73 @@ class TestBlueprintCloudCli(unittest.TestCase):
                 runner=runner,
                 is_cloud_devbox=True,
             )
+            self.assertEqual(small_fresh["action"], "execute_card")
+
+            # Simulated elapsed time mid-run enforces the full 120s floor
+            from datetime import datetime, timedelta, timezone
+
+            sess_file = cli._session_path(root, "bp-cloud-test")
+            sess = json.loads(sess_file.read_text(encoding="utf-8"))
+            sess["startedAt"] = (datetime.now(timezone.utc) - timedelta(seconds=20)).isoformat(timespec="milliseconds")
+            sess_file.write_text(json.dumps(sess, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            wall_stop = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                new_run=False,
+                max_wall_seconds=100,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
             self.assertEqual(wall_stop["action"], "stop")
             self.assertEqual(wall_stop["brake"]["code"], "RUN_BUDGET_REACHED")
+            self.assertEqual(wall_stop["brake"]["details"]["minWaveWallSeconds"], cli.MIN_WAVE_WALL_SECONDS)
+
+            # Workflow _check_run_budget clamps floors on fresh zero-elapsed/zero-spent runs and enforces them mid-run
+            wf_src = (SCRIPT_DIR / "run_blueprint_workflow.py").read_text(encoding="utf-8")
+            wf_cut = wf_src.index("\nresult = await main()")
+
+            fake_now = {"val": 1000.0}
+            fake_spent = {"total": 0}
+            wf_ns: dict[str, Any] = {
+                "__name__": "wf_budget_test",
+                "args": {},
+                "WORKSPACES": [str(root)],
+                "agent": lambda *a, **kw: None,
+                "parallel": lambda *a, **kw: None,
+                "phase": lambda *a, **kw: None,
+                "log": lambda *a, **kw: None,
+                "tokens_used": lambda: {"total_tokens": fake_spent["total"]},
+                "with_budget": lambda fn, **kw: fn(),
+                "BudgetExceeded": RuntimeError,
+            }
+            exec(compile(wf_src[:wf_cut], str(SCRIPT_DIR / "run_blueprint_workflow.py"), "exec"), wf_ns)
+            orig_monotonic = wf_ns["time"].monotonic
+            wf_ns["time"].monotonic = lambda: fake_now["val"]
+            try:
+                ok_fresh, rem_w, rem_t = wf_ns["_check_run_budget"](1000.0, 60, 500_000)
+                self.assertIsNone(ok_fresh)
+                self.assertEqual(rem_w, 60)
+                self.assertEqual(rem_t, 500_000)
+
+                # Sub-second elapsed still has elapsed_int == 0 and allows fresh small budget
+                fake_now["val"] = 1000.2
+                ok_subsec, _, _ = wf_ns["_check_run_budget"](1000.0, 60, 500_000)
+                self.assertIsNone(ok_subsec)
+
+                # Mid-run (elapsed >= 1s) enforces full MIN_WAVE_WALL_SECONDS=120
+                fake_now["val"] = 1001.0
+                stop_wall, _, _ = wf_ns["_check_run_budget"](1000.0, 60, 500_000)
+                self.assertIsNotNone(stop_wall)
+                self.assertEqual(stop_wall["code"], "RUN_BUDGET_REACHED")
+
+                # Mid-run (spent > 0) enforces full MIN_WAVE_TOKENS=1_000_000
+                fake_now["val"] = 1000.0
+                fake_spent["total"] = 1
+                stop_tok, _, _ = wf_ns["_check_run_budget"](1000.0, 60, 500_000)
+                self.assertIsNotNone(stop_tok)
+                self.assertEqual(stop_tok["code"], "RUN_BUDGET_REACHED")
+            finally:
+                wf_ns["time"].monotonic = orig_monotonic
 
 
 if __name__ == "__main__":

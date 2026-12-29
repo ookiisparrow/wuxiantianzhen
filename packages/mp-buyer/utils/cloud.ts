@@ -33,35 +33,71 @@ export type BuyerCloudRuntimeHost = Pick<BuyerGlobalData, "cloudEnvId" | "cloudR
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 
 export const CLIENT_CONTRACT_EPOCH = 3;
-const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
+export const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
+export const UPGRADE_FALLBACK_COPY = "小程序有新功能啦，请稍后重新打开小程序";
+const UPDATE_NOT_READY_COPY = "更新还没准备好，请稍后再试";
 let upgradeModalShowing = false;
 let updateManagerBound = false;
+let updateReady = false;
+let pendingApplyOnReady = false;
+let boundUpdateManager: WxUpdateManager | undefined;
+
+function ensureBuyerUpdateManager(existingUm?: WxUpdateManager): WxUpdateManager | undefined {
+  const um = existingUm ?? boundUpdateManager ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
+  if (!um) return undefined;
+  if (!updateManagerBound) {
+    updateManagerBound = true;
+    boundUpdateManager = um;
+    um.onUpdateReady(() => {
+      updateReady = true;
+      if (pendingApplyOnReady) {
+        pendingApplyOnReady = false;
+        um.applyUpdate();
+        return;
+      }
+      promptBuyerMiniProgramUpgrade(um);
+    });
+    um.onUpdateFailed(() => {
+      updateReady = false;
+      pendingApplyOnReady = false;
+      wx?.showToast?.({ title: UPDATE_NOT_READY_COPY, icon: "none", duration: 2600 });
+    });
+  }
+  return um;
+}
 
 export function registerBuyerUpdateManager(): void {
-  if (updateManagerBound || typeof wx?.getUpdateManager !== "function") return;
-  updateManagerBound = true;
-  const um = wx.getUpdateManager();
-  um.onUpdateReady(() => promptBuyerMiniProgramUpgrade(um));
-  um.onUpdateFailed(() => wx?.showToast?.({ title: "更新还没准备好，请稍后再试", icon: "none", duration: 2600 }));
+  ensureBuyerUpdateManager();
 }
 
 function promptBuyerMiniProgramUpgrade(existingUm?: WxUpdateManager): void {
   if (upgradeModalShowing) return;
-  const um = existingUm ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
-  if (!um) { wx?.showToast?.({ title: UPGRADE_PROMPT_COPY, icon: "none", duration: 2600 }); return; }
-  upgradeModalShowing = true;
+  const um = ensureBuyerUpdateManager(existingUm);
+  if (!um) {
+    wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
+    return;
+  }
+  if (!updateReady) {
+    if (!wx?.showModal) pendingApplyOnReady = true;
+    wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
+    return;
+  }
   if (wx?.showModal) {
+    upgradeModalShowing = true;
     wx.showModal({
       title: "发现新版本",
       content: UPGRADE_PROMPT_COPY,
       showCancel: false,
       confirmText: "立即更新",
-      success: (res) => { if (res?.confirm) um.applyUpdate(); },
+      success: (res) => {
+        upgradeModalShowing = false;
+        if (res?.confirm && updateReady) um.applyUpdate();
+      },
       fail: () => { upgradeModalShowing = false; },
     });
     return;
   }
-  um.onUpdateReady(() => { upgradeModalShowing = false; um.applyUpdate(); });
+  um.applyUpdate();
 }
 
 export const getAppGlobal = (): BuyerGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
@@ -122,7 +158,7 @@ export async function callBuyerCloud<A extends BuyerCloudAction>(
   if (!body.ok) {
     if (body.code === "UPGRADE_REQUIRED") {
       promptBuyerMiniProgramUpgrade();
-      throw apiErr(UPGRADE_PROMPT_COPY, "UPGRADE_REQUIRED");
+      throw apiErr(UPGRADE_FALLBACK_COPY, "UPGRADE_REQUIRED");
     }
     return fail(body.message || "请求失败，请稍后重试", body.code);
   }

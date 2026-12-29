@@ -133,7 +133,7 @@
       "id": "BP12-A2",
       "title": "守护进程就绪标记、回滚部分进度账单、审查器清理与跨工作树锁原子回收",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -164,13 +164,16 @@
       "branch": "fix/bp12-a2-daemons-rollback-review-and-bizflow",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A2",
-      "acceptanceSummary": "Closes #166, Closes #165, Closes #75, Closes #55, Closes #131, Closes #209：在 manage-daemons.mjs 写入/校验 .wxtz-release-ready 与 node_modules/@wxtz 并在 rmSync 后兜底 git worktree prune；在 release-rollback.mjs 预检 admin-entry/release.json、结构化 try/catch 返回 { ok: false, blockedAt, executed } 并记录 rollback-partial；在 ai-review-runner.mjs 剥离 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL 并统一 parseDurationMs 单位；在 audit-prepaid-yarn.ts 空 stdout Fail-Closed 并在 clean-merged-branches.mjs 防护 BISECT_LOG/ignored；在 control-bizflow.ts cmdCleanup 失败返回 closed: false（订阅模板 ID 待微信审核留空并注明）；在 run-verify.mjs/pr-merge.mjs/cli.py/run_blueprint_workflow.py 完成 #209 原子 linkSync + renameSync 回收、结构化锁超时返回、checksWatchTimeoutMs 超时与小预算地板裁剪（更新 test_cli.py）。"
+      "acceptanceSummary": "Closes #166, Closes #165, Closes #75, Closes #55, Closes #131, Closes #209：在 manage-daemons.mjs 写入/校验 .wxtz-release-ready 与 node_modules/@wxtz 并在 rmSync 后兜底 git worktree prune；在 release-rollback.mjs 预检 admin-entry/release.json、结构化 try/catch 返回 { ok: false, blockedAt, executed } 并记录 rollback-partial；在 ai-review-runner.mjs 剥离 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL 并统一 parseDurationMs 单位；在 audit-prepaid-yarn.ts 空 stdout Fail-Closed 并在 clean-merged-branches.mjs 防护 BISECT_LOG/ignored；在 control-bizflow.ts cmdCleanup 失败返回 closed: false（订阅模板 ID 待微信审核留空并注明）；在 run-verify.mjs/pr-merge.mjs/cli.py/run_blueprint_workflow.py 完成 #209 原子 linkSync + renameSync 回收、结构化锁超时返回、checksWatchTimeoutMs 超时与小预算地板裁剪（更新 test_cli.py）。",
+      "netProdLines": 244,
+      "cloudBundleBytes": 1009005,
+      "note": "10 touchPaths +400/-156 (+244 net); dist/cloud/wxtz-api unchanged from origin/main (1,009,005 B / 985.36 KiB, smoke:cloud coldStartMs=0.43ms); check-fix-feedback 6/6 red-then-green; #55 item 2 already landed in PR #208; #131 item 2 WeChat subscribe template IDs remain empty strings pending external WeChat approval."
     },
     {
       "id": "BP12-B2",
       "title": "小程序更新弹窗防闩锁文案与契约兼容门禁边角加固",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -189,15 +192,20 @@
       "branch": "fix/bp12-b2-mp-upgrade-latch-and-contract-compat",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B2",
-      "acceptanceSummary": "Closes #160, Closes #159：在 packages/mp-weaver/utils/cloud.ts 与 packages/mp-buyer/utils/cloud.ts 跟踪 onUpdateReady 就绪态后再调 applyUpdate()、在 showModal.success 复位 upgradeModalShowing、避免回调内重复注册 onUpdateReady、分离可点击弹窗 CTA 与非交互 toast/error 文案并通过 check-weaver-ux；在 scripts/check-contract-compat.mjs 处理 SpreadElement、解析 *ContractMap 具名类型别名并在浅克隆缺失 SemVer tag 时显式告警/Fail-Closed；在 bp10_05_protocol_epoch_and_contract_gate.test.ts 按 CI 分档 < 3000ms 断言（严禁修改 Territory S 下的 packages/mp-*/__tests__/*；#159 第 4 项 Gate #13 已在 PR #182 合入）。"
+      "acceptanceSummary": "Closes #160, Closes #159：在 packages/mp-weaver/utils/cloud.ts 与 packages/mp-buyer/utils/cloud.ts 跟踪 onUpdateReady 就绪态后再调 applyUpdate()、在 showModal.success 复位 upgradeModalShowing、避免回调内重复注册 onUpdateReady、分离可点击弹窗 CTA 与非交互 toast/error 文案并通过 check-weaver-ux；在 scripts/check-contract-compat.mjs 处理 SpreadElement、解析 *ContractMap 具名类型别名并在浅克隆缺失 SemVer tag 时显式告警/Fail-Closed；在 bp10_05_protocol_epoch_and_contract_gate.test.ts 按 CI 分档 < 3000ms 断言（严禁修改 Territory S 下的 packages/mp-*/__tests__/*；#159 第 4 项 Gate #13 已在 PR #182 合入）。",
+      "netProdLines": 191,
+      "cloudBundleBytes": 1009005,
+      "note": "mp-buyer/utils/cloud.ts +36, mp-weaver/utils/cloud.ts +33, scripts/check-contract-compat.mjs +122. Cloud/shared production code untouched; cloud bundle 1,009,005 B matches origin/main b857195. #159 item 4 (Gate #13) already merged in PR #182; bp10_05 wall-clock CI gating already merged in PR #176 (93b52a4)."
     },
     {
       "id": "BP12-C2",
       "title": "结款流程与招新编排解耦收口（PR-18b + PR-19a，净减 <= -25 行）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -30,
+      "cloudBundleBytes": 1008297,
       "dependsOn": [
         "BP12-C1"
       ],
@@ -219,7 +227,8 @@
       "branch": "refactor/bp12-c2-payout-and-funnel-decoupling",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C2",
-      "acceptanceSummary": "实现 docs/08 PR-18b（supplyAndPayout.ts 分离/清理日计提、毛线 CSV 导出与 14 天银行核销重复样板并复用 kit/ledger.ts，核验同批次重跑一致、跨日边界与退票不重计、脱敏样本逐列一致）与 PR-19a（funnel.ts 收敛试样取消恢复与招新编排，保持旧阶段可读、权限/状态/审计一致）；硬降熵目标 netProdLines <= -25（严禁压单行），严禁修改 systemOpsService.ts 与 docs/08（由 BP12-B3 统一勾选）；实跑 formal:payout-settlement 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+      "acceptanceSummary": "实现 docs/08 PR-18b（supplyAndPayout.ts 分离/清理日计提、毛线 CSV 导出与 14 天银行核销重复样板并复用 kit/ledger.ts，核验同批次重跑一致、跨日边界与退票不重计、脱敏样本逐列一致）与 PR-19a（funnel.ts 收敛试样取消恢复与招新编排，保持旧阶段可读、权限/状态/审计一致）；硬降熵目标 netProdLines <= -25（严禁压单行），严禁修改 systemOpsService.ts 与 docs/08（由 BP12-B3 统一勾选）；实跑 formal:payout-settlement 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。",
+      "note": "Commit 91243e8: supplyAndPayout.ts -28 (+55/-83), funnel.ts -2 (+18/-20), total netProdLines=-30. dist/cloud/wxtz-api: 1,008,297 B (984.67 KiB, -66 B vs 1,008,363 B), smoke:cloud OK (coldStartMs 0.64ms). Formal TLC payout-settlement: 37,585 generated / 13,819 distinct, 5/5 invariants, 0 deadlocks, 5/5 mutants caught, SYNC_COMMIT=91243e8, sha256=b49958f13837."
     },
     {
       "id": "BP12-D2",

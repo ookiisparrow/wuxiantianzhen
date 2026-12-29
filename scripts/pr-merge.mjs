@@ -20,7 +20,7 @@ import {
   isTerritorySAllowedPath,
   loadStitchTerritoryConfig,
 } from "./check-stitch-territory.mjs";
-import { resolveGitCommonLockPath, withCrossWorktreeLock } from "./run-verify.mjs";
+import { CrossWorktreeLockTimeoutError, resolveGitCommonLockPath, withCrossWorktreeLock } from "./run-verify.mjs";
 import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-receipt.mjs";
 
 export const DEEPSEEK_CHECK_RUN_NAME = "AI PR 自动审查（Advisory）";
@@ -243,12 +243,14 @@ function defaultSleepSyncMs(ms) {
   if (ms > 0) Atomics.wait(MERGE_SLEEP_BUF, 0, 0, ms);
 }
 
-function defaultExec(cmd, args, cwd) {
+function defaultExec(cmd, args, cwd, execOpts = {}) {
+  const timeoutMs = Number(execOpts?.timeoutMs);
   return execFileSync(cmd, args, {
     cwd,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
+    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
   }).trim();
 }
 
@@ -355,13 +357,17 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
   }
 
   const ghBin = resolveGhBinary(opts.env ?? process.env);
-  const execGh = opts.execGh ?? ((args) => defaultExec(ghBin, args, rootDir));
+  const execGh = opts.execGh ?? ((args, execOpts) => defaultExec(ghBin, args, rootDir, execOpts));
   const execGit = opts.execGit ?? ((args) => defaultExec("git", ["-c", "core.quotepath=false", ...args], rootDir));
   const sleepFn = opts.sleepFn ?? defaultSleepSyncMs;
   const pollIntervalMs = Number(opts.pollIntervalMs ?? 3_000);
   const headPollTimeoutMs = Number(opts.headPollTimeoutMs ?? 60_000);
   const reviewPollMs = Number(opts.reviewPollMs ?? 10_000);
   const reviewTimeoutMs = Number(opts.reviewTimeoutMs ?? 180_000);
+  const rawChecksWatchTimeoutMs = Number(opts.checksWatchTimeoutMs ?? 15 * 60 * 1_000);
+  const checksWatchTimeoutMs = Number.isFinite(rawChecksWatchTimeoutMs) && rawChecksWatchTimeoutMs > 0
+    ? rawChecksWatchTimeoutMs
+    : 15 * 60 * 1_000;
   const autoUpdateBehind = Boolean(!opts.dryRun && opts.autoUpdateBehind);
   const maxBehindUpdates = autoUpdateBehind ? 2 : 0;
 
@@ -379,7 +385,10 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
 
   const waitForChecksFn = opts.waitForChecksFn ?? ((prNum) => {
     try {
-      execGh(["pr", "checks", String(prNum), "--watch", "--interval", "15", "--repo", ownerRepo]);
+      execGh(
+        ["pr", "checks", String(prNum), "--watch", "--interval", "15", "--repo", ownerRepo],
+        { timeoutMs: checksWatchTimeoutMs },
+      );
     } catch {
       // Re-evaluation via check-runs API below reports the authoritative failure reason.
     }
@@ -695,9 +704,24 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
 }
 
 export function runPrMerge(rootDir, opts = {}) {
-  const shouldLock = !opts.dryRun && !opts.execGh;
-  const lockPath = shouldLock ? resolveGitCommonLockPath(rootDir, MERGE_LOCK_FILENAME) : null;
-  return withCrossWorktreeLock(lockPath, () => runPrMergeUnlocked(rootDir, opts), { label: "pr-merge-lock" });
+  const shouldLock = !opts.dryRun && (opts.lockPath !== undefined || !opts.execGh);
+  const lockPath = shouldLock ? (opts.lockPath ?? resolveGitCommonLockPath(rootDir, MERGE_LOCK_FILENAME)) : null;
+  try {
+    return withCrossWorktreeLock(
+      lockPath,
+      () => runPrMergeUnlocked(rootDir, opts),
+      { label: "pr-merge-lock", ...(opts.lockOpts ?? {}) },
+    );
+  } catch (err) {
+    if (err instanceof CrossWorktreeLockTimeoutError || (err && typeof err === "object" && "code" in err && err.code === "LOCK_TIMEOUT")) {
+      return {
+        ok: false,
+        stage: "merge-lock",
+        summary: err instanceof Error ? err.message : String(err),
+      };
+    }
+    throw err;
+  }
 }
 
 export function maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBranch = "main", execGh }) {
