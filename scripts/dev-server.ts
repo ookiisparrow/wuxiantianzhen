@@ -18,7 +18,7 @@ import {
   createWxPayV3PaymentPort, dispatchCloudAction, extractConfigPayload, formatKuaidi100Ack, formatWxPayV3Ack, isConfigLeaseKey,
   loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
   loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, recordCronWatchdogStatus, releaseConfigLease,
-  requireAdminSession, signAdminJwt,
+  requireAdminSession, REQUIRED_SCF_TIMER_TRIGGERS, signAdminJwt, TIMER_TRIGGER_TO_ACTION,
   type ApiResponse, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type PuttableCollectionName,
   type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
 } from "@wxtz/cloud";
@@ -478,11 +478,6 @@ function resetToSeed(): Promise<Record<string, number>> {
   return (persistChain = persistChain.then(run, run));
 }
 
-const CRON_ACTIONS = [
-  "cron.dispatchTick", "cron.fiveMinuteWatchdog", "cron.dailySettleAndReconcile",
-  "cron.dailyDueAndStockAlert", "cron.weeklyGovernance",
-] as const;
-
 const runCron = (action: string): Promise<ApiResponse> =>
   dispatchCloudAction({ ...baseCtx(), invocationSource: "timer" }, action, {});
 
@@ -595,7 +590,7 @@ async function requireLocalAdminGuard(
 function renderDevPanelHtml(lanIp: string | null): string {
   const lanHint = lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : "未检测到局域网 IP";
   const modes = Object.entries(portModes()).map(([k, v]) => `<span><code>${escapeHtml(k)}</code> ${escapeHtml(v)}</span>`).join("");
-  const cronBtns = CRON_ACTIONS.map((a) => `<button onclick="runCron('${a}')">${escapeHtml(a.replace("cron.", ""))}</button>`).join("");
+  const cronBtns = [...new Set(REQUIRED_SCF_TIMER_TRIGGERS.flatMap((t) => { const a = TIMER_TRIGGER_TO_ACTION[t]; return a ? [a] : []; }))].map((a) => `<button onclick="runCron('${a}')">${escapeHtml(a.replace("cron.", ""))}</button>`).join("");
   const dbRel = escapeHtml(path.relative(REPO_ROOT, DB_FILE) || DB_FILE);
   return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
