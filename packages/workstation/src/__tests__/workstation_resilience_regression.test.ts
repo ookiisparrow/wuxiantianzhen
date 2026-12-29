@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { RiskForensicsStore } from "../ego/riskForensics.ts";
 import { createEgoCliTransport, isBrowserNetworkHangError } from "../egoDriver.ts";
-import { loadWorkstationState, saveWorkstationState } from "../stateStore.ts";
-import { createFakeEgoBin, makeDeltaProbe, makeMockAdapter, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
+import { DEFAULT_PROD_CLOUD_ENDPOINT_URL, loadWorkstationState, saveWorkstationState } from "../stateStore.ts";
+import { createFakeEgoBin, makeDeltaProbe, makeMockAdapter, makeMockCloud, makeTransport, withTempDir, withTestBrowserLock, withWorkstationServer } from "./_helpers.ts";
 
 test("Sleep-wake resilience: read-only delta probe retries once after OS sleep jump; write stock update never retries", async () => {
   await withTempDir("wxtz-sleep-resilience-", async (tmpDir) => {
@@ -358,4 +360,151 @@ test("Digital Twin /stock/manage/edit honors per-item product_id, empty-base fal
   } finally {
     await twin.close();
   }
+});
+
+test("PR-22b: dirty-checked .ext.json, single-generation switch-env writes, WS snapshot parity, and ENOSPC rollback/recovery", async () => {
+  await withTempDir("wxtz-pr22b-", async (tmpDir) => {
+    const statePath = path.join(tmpDir, "workstation-state.json");
+    const extPath = `${statePath}.ext.json`;
+    const prodUrl = DEFAULT_PROD_CLOUD_ENDPOINT_URL;
+    const localUrl = "http://127.0.0.1:3880/wxtz-api";
+    let failWithEnospc = false;
+    const writes: Array<{ target: "state" | "ext"; endpoint?: string }> = [];
+    const origOpenSync = fs.openSync;
+    const origRenameSync = fs.renameSync;
+    fs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+      if (failWithEnospc && String(filePath).includes("workstation-state.json")) {
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      return origOpenSync(filePath, flags, mode);
+    }) as typeof fs.openSync;
+    fs.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+      const targetStr = String(newPath);
+      origRenameSync(oldPath, newPath);
+      if (targetStr === statePath) {
+        const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as { config?: { cloudEndpointUrl?: string } };
+        writes.push({ target: "state", endpoint: parsed.config?.cloudEndpointUrl });
+      } else if (targetStr === extPath) {
+        writes.push({ target: "ext" });
+      }
+    }) as typeof fs.renameSync;
+
+    const readWsSnapshot = (baseUrl: string, token: string) =>
+      new Promise<{ type: string; data: Record<string, unknown> }>((resolve, reject) => {
+        const parsed = new URL(baseUrl);
+        const key = crypto.randomBytes(16).toString("base64");
+        const req = http.request({
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: `/?token=${encodeURIComponent(token)}`,
+          headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13" },
+        });
+        req.on("error", reject);
+        req.on("upgrade", (_res, socket, head) => {
+          let buf = head;
+          const tryParse = () => {
+            if (buf.length < 2) return;
+            let len = buf[1]! & 0x7f;
+            let off = 2;
+            if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+            else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+            if (buf.length < off + len) return;
+            const msg = JSON.parse(buf.subarray(off, off + len).toString("utf8")) as { type: string; data: Record<string, unknown> };
+            socket.destroy();
+            resolve(msg);
+          };
+          socket.on("data", (chunk: Buffer) => { buf = Buffer.concat([buf, chunk]); tryParse(); });
+          tryParse();
+        });
+        req.end();
+      });
+
+    try {
+      const cloud = makeMockCloud({
+        "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp" }, alertWebhook: { hasUrl: true } }),
+        "admin.workstationHeartbeat": () => ({ ok: true }),
+      });
+      await withWorkstationServer(
+        {
+          statePath,
+          queuePath: null,
+          dispatchCheckpointPath: null,
+          cloudClient: cloud,
+          transport: makeTransport(),
+          initialConfig: { cloudEndpointUrl: prodUrl, cloudAdminToken: "tok_prod", autopilotEnabled: false, enableFrontierPush: false, enableAutoStockCruise: false },
+        },
+        async ({ baseUrl, ws, req }) => {
+          assert.equal(writes.filter((w) => w.target === "state").length, 1);
+          assert.equal(writes.filter((w) => w.target === "ext").length, 1);
+
+          // Non-ext config change writes state once and skips unchanged .ext.json
+          writes.splice(0);
+          const cfgRes = await req("/api/workstation/config", { method: "POST", body: { syncIntervalMin: 25 } });
+          assert.equal(cfgRes.status, 200);
+          assert.deepEqual(writes, [{ target: "state", endpoint: prodUrl }]);
+
+          // No-op config POST performs zero writes
+          writes.splice(0);
+          const noopRes = await req("/api/workstation/config", { method: "POST", body: { syncIntervalMin: 25 } });
+          assert.equal(noopRes.status, 200);
+          assert.equal(writes.length, 0);
+
+          // Seed env-scoped ext slot (learnedProductIdBySku) and verify dirty .ext.json write
+          writes.splice(0);
+          ws.egoDriver.setLearnedProductIds({ "TZ-PROD-22B": "39990022" });
+          (ws.engine as unknown as { opts: { onDeltaProbePersist?: (s: unknown) => void } }).opts.onDeltaProbePersist?.(makeDeltaProbe({ ok: true }));
+          assert.equal(writes.filter((w) => w.target === "state").length, 1);
+          assert.equal(writes.filter((w) => w.target === "ext").length, 0, "delta probe must not rewrite unchanged .ext.json");
+
+          // switch-env prod -> local writes state exactly once (no half-committed torn generation)
+          writes.splice(0);
+          const swLocal = await req("/api/workstation/switch-env", {
+            method: "POST",
+            body: { target: "local", cloudEndpointUrl: localUrl, cloudAdminToken: "tok_local", runSelfCheck: false },
+          });
+          assert.equal(swLocal.status, 200);
+          assert.equal(writes.filter((w) => w.target === "state").length, 1, "switch-env(local) must emit exactly 1 atomic state generation");
+          assert.equal(writes.find((w) => w.target === "state")?.endpoint, localUrl);
+          assert.equal(writes.filter((w) => w.target === "ext").length, 1, "envExtSlots changed so .ext.json updates once");
+
+          // WS initial snapshot format remains intact after 0-client ticks
+          const wsMsg = await readWsSnapshot(baseUrl, ws.workstationToken);
+          assert.equal(wsMsg.type, "workstation_state");
+          assert.equal(wsMsg.data.cloudEnvStage, "local");
+          assert.ok(wsMsg.data.prodSwitchStatus && wsMsg.data.envSlots && wsMsg.data.shopProfiles && wsMsg.data.shopBindings);
+
+          // ENOSPC on switch-env leaves prior generation intact (including dirty .ext.json) and surfaces state_save failure
+          ws.egoDriver.setLearnedProductIds({ "TZ-LOCAL-22B": "38880022" });
+          const prevStateRaw = fs.readFileSync(statePath, "utf8");
+          const prevExtRaw = fs.readFileSync(extPath, "utf8");
+          writes.splice(0);
+          failWithEnospc = true;
+          const swProdEnospc = await req("/api/workstation/switch-env", {
+            method: "POST",
+            body: { target: "prod", cloudEndpointUrl: prodUrl, cloudAdminToken: "tok_prod", runSelfCheck: false },
+          });
+          assert.equal(swProdEnospc.status, 200);
+          assert.equal(writes.length, 0, "ENOSPC must not commit state.json or advance .ext.json");
+          assert.equal(fs.readFileSync(statePath, "utf8"), prevStateRaw);
+          assert.equal(fs.readFileSync(extPath, "utf8"), prevExtRaw);
+          assert.ok(
+            ws.engine.getSnapshot().exceptions.some((e) => e.title.includes("持久化") || e.detail.includes("写入失败")),
+            "ENOSPC must surface persistence failure card",
+          );
+
+          // Clearing ENOSPC allows subsequent persistence to recover cleanly and flush deferred .ext.json
+          failWithEnospc = false;
+          const recoverRes = await req("/api/workstation/config", { method: "POST", body: { syncIntervalMin: 30 } });
+          assert.equal(recoverRes.status, 200);
+          assert.equal(loadWorkstationState(statePath).config?.cloudEndpointUrl, prodUrl);
+          assert.equal(loadWorkstationState(statePath).config?.syncIntervalMin, 30);
+          assert.equal(writes.filter((w) => w.target === "ext").length, 1, "previously deferred ext write must flush on recovery");
+          assert.match(fs.readFileSync(extPath, "utf8"), /TZ-LOCAL-22B/);
+        },
+      );
+    } finally {
+      fs.openSync = origOpenSync;
+      fs.renameSync = origRenameSync;
+    }
+  });
 });

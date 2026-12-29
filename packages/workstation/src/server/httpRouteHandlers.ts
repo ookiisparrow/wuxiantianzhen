@@ -21,7 +21,10 @@ import { isBlockedProdCredentialWipe } from "../engine/livenessGuard.ts";
 import { errMsg, isRecord } from "../fsUtils.ts";
 import {
   DEFAULT_PROD_CLOUD_ENDPOINT_URL,
+  PERSISTED_BOOL_CONFIG_KEYS,
+  PERSISTED_POS_INT_CONFIG_KEYS,
   PERSISTED_STRING_CONFIG_KEYS,
+  PERSISTED_TIME_CONFIG_KEYS,
   clearSubmittedAuditCheckpoints,
   loadPendingDispatchCheckpoints,
   removeDispatchCheckpoint,
@@ -39,22 +42,14 @@ import {
 } from "./cloudHttpClient.ts";
 import { buildProdProfile } from "./stateMigrationAndLock.ts";
 
-const BOOL_CONFIG_KEYS = [
-  "autopilotEnabled", "enableAutoStockCruise",
-  "onlinePostDirectRpc", "enableFrontierPush", "autoCancelUnpickedRefunds",
-  "autoSkipBadAddress", "autoResumeAfterVerify", "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled",
-  "prodEndpointLocked",
-] as const;
-const TIME_CST_CONFIG_KEYS = ["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"] as const;
 const TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const NUMERIC_DOUDIAN_ID_RE = /^[1-9]\d{0,31}$/;
-const POS_INT_CONFIG_KEYS = ["syncIntervalMin", "maxFreightFen"] as const;
 const VALID_AUTOPILOT_MODES = new Set<string>(["assist_fill", "confirm_once", "full_auto"]);
 const VALID_TASK_KINDS: readonly WorkstationTaskKind[] = ["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"];
 const VALID_EXPORT_KINDS: readonly DoudianExportReportKind[] = ["orders", "aftersales", "parcels", "shipping_bills"];
 const KNOWN_CONFIG_KEYS = new Set<string>([
   "channelDriver", "autopilotMode", "syncMode",
-  ...BOOL_CONFIG_KEYS, ...TIME_CST_CONFIG_KEYS, ...POS_INT_CONFIG_KEYS, ...PERSISTED_STRING_CONFIG_KEYS,
+  ...PERSISTED_BOOL_CONFIG_KEYS, ...PERSISTED_TIME_CONFIG_KEYS, ...PERSISTED_POS_INT_CONFIG_KEYS, ...PERSISTED_STRING_CONFIG_KEYS,
 ]);
 
 export type RouteHandler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<void> | void;
@@ -182,6 +177,7 @@ export interface WorkstationHttpRoutesDeps {
   setPreserveProdProfileCreds: (val: boolean) => void;
   swapEnvRuntimeSlot: (fromStage: EnvRuntimeSlotKey, toStage: EnvRuntimeSlotKey) => void;
   persistNow: (cfgOverride?: WorkstationConfig) => boolean;
+  withDeferredPersist: <T>(fn: () => T) => T;
   buildStatePayload: () => Record<string, unknown>;
   runSharedRefreshSession: RunSharedRefreshSessionFn;
   syncLocalWebhookToCloudIfMissing: (prefetchedSettings?: unknown) => Promise<void>;
@@ -207,6 +203,41 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     sendJson(res, 400, { ok: false, code, message });
   const errJson = (res: http.ServerResponse, status: number, code: string, message: string) =>
     sendJson(res, status, { ok: false, code, message });
+  const rejectIfScopeSwitchBlocked = (
+    res: http.ServerResponse,
+    scopeLabel: "抖店店铺" | "云端环境",
+    checkCrossScope: boolean,
+    walContext: string,
+  ): boolean => {
+    const queueCounts = taskQueue.getSnapshot().counts;
+    if (engine.isRunning() || queueCounts.running > 0) {
+      errJson(res, 409, "WORKSTATION_BUSY", `工作站正在执行任务，请等待当前任务完成后再切换${scopeLabel}`);
+      return true;
+    }
+    if (!checkCrossScope) return false;
+    const pendingCount = countCrossScopeBlockingTasks(queueCounts);
+    if (pendingCount > 0) {
+      errJson(res, 409, "WORKSTATION_BUSY", `当前${scopeLabel === "抖店店铺" ? "店铺" : "环境"}队列仍有 ${pendingCount} 条未清空任务（含待处理/暂停/死信），请先执行完或清空队列后再切换${scopeLabel}`);
+      return true;
+    }
+    if (deps.resolvedDispatchWalPath) {
+      let hasUnresolvedWal = false;
+      try {
+        hasUnresolvedWal = loadPendingDispatchCheckpoints(deps.resolvedDispatchWalPath).length > 0;
+      } catch (err) {
+        console.warn(`[workstation] loadPendingDispatchCheckpoints failed during ${walContext}:`, errMsg(err));
+        hasUnresolvedWal = true;
+      }
+      if (hasUnresolvedWal) {
+        const msg = scopeLabel === "抖店店铺"
+          ? "当前店铺存在未核销、损坏或不可读的发件 WAL 检查点，请先在原店铺查证恢复后再切换店铺"
+          : "当前环境存在未核销的发件 WAL 检查点，请先在当前环境核实并解除后再切换云端环境";
+        errJson(res, 409, "DISPATCH_WAL_STUCK", msg);
+        return true;
+      }
+    }
+    return false;
+  };
 
   const handleConfig: RouteHandler = async (req, res) => {
     const body = await readJsonBody(req);
@@ -232,10 +263,10 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       if (trimmed && !isAllowedExternalEndpointUrl(trimmed)) return badReq(res, "Webhook 地址仅允许 https:// 或本机 localhost");
       body.alertWebhookUrl = trimmed;
     }
-    for (const k of BOOL_CONFIG_KEYS) {
+    for (const k of PERSISTED_BOOL_CONFIG_KEYS) {
       if (body[k] !== undefined && typeof body[k] !== "boolean") return badReq(res, `${k} 必须为布尔值`);
     }
-    for (const k of TIME_CST_CONFIG_KEYS) {
+    for (const k of PERSISTED_TIME_CONFIG_KEYS) {
       if (body[k] !== undefined) {
         if (typeof body[k] !== "string" || !TIME_CST_RE.test(body[k].trim())) {
           return badReq(res, `${k} 必须为 HH:MM（24 小时制）`);
@@ -243,7 +274,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         body[k] = body[k].trim();
       }
     }
-    for (const k of POS_INT_CONFIG_KEYS) {
+    for (const k of PERSISTED_POS_INT_CONFIG_KEYS) {
       if (body[k] !== undefined) {
         const v = body[k];
         if (typeof v !== "number" || !Number.isInteger(v) || !Number.isFinite(v) || v <= 0) {
@@ -324,26 +355,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       if (switchEnvInFlight) {
         return errJson(res, 409, "SWITCH_ENV_IN_PROGRESS", "正在切换云端环境，请稍候完成后再切换抖店店铺");
       }
-      const queueCounts = taskQueue.getSnapshot().counts;
-      if (engine.isRunning() || queueCounts.running > 0) {
-        return errJson(res, 409, "WORKSTATION_BUSY", "工作站正在执行任务，请等待当前任务完成后再切换抖店店铺");
-      }
-      const pendingCrossShopCount = countCrossScopeBlockingTasks(queueCounts);
-      if (pendingCrossShopCount > 0) {
-        return errJson(res, 409, "WORKSTATION_BUSY", `当前店铺队列仍有 ${pendingCrossShopCount} 条未清空任务（含待处理/暂停/死信），请先执行完或清空队列后再切换抖店店铺`);
-      }
-      if (deps.resolvedDispatchWalPath) {
-        let hasUnresolvedWal = false;
-        try {
-          hasUnresolvedWal = loadPendingDispatchCheckpoints(deps.resolvedDispatchWalPath).length > 0;
-        } catch (err) {
-          console.warn("[workstation] loadPendingDispatchCheckpoints failed during shop switch:", errMsg(err));
-          hasUnresolvedWal = true;
-        }
-        if (hasUnresolvedWal) {
-          return errJson(res, 409, "DISPATCH_WAL_STUCK", "当前店铺存在未核销、损坏或不可读的发件 WAL 检查点，请先在原店铺查证恢复后再切换店铺");
-        }
-      }
+      if (rejectIfScopeSwitchBlocked(res, "抖店店铺", true, "shop switch")) return;
     }
     const preserveProdProfileCreds = body.cloudAdminToken === undefined && body.deviceRefreshToken === undefined && body.deviceId === undefined;
     let snap: ReturnType<WorkstationAutopilotEngine["updateConfig"]>;
@@ -364,10 +376,6 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       deviceId: (liveAfter.deviceId ?? "").trim(),
       deviceRefreshToken: (liveAfter.deviceRefreshToken ?? "").trim(),
     });
-    if (inferStage(nextEndpoint) === "prod" && engine.getCloudEnvStage() === "prod") {
-      deps.syncProdProfileFromLiveConfig(liveAfter, { preserveRotatedCreds: preserveProdProfileCreds });
-      deps.persistNow(liveAfter);
-    }
     if (body.autopilotEnabled === true) {
       const qBreaker = taskQueue.getSnapshot().breakerState;
       if (qBreaker === "paused_manual" || ((qBreaker === "paused_auth" || qBreaker === "paused_captcha") && !engine.getSnapshot().riskPaused)) {
@@ -456,34 +464,8 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     }
     if (switchEnvInFlight) return errJson(res, 409, "SWITCH_ENV_IN_PROGRESS", "正在切换云端环境，请稍候完成后再试");
     const prevStage = engine.getCloudEnvStage();
-    const rejectIfSwitchEnvBlocked = (): boolean => {
-      const queueCounts = taskQueue.getSnapshot().counts;
-      if (engine.isRunning() || queueCounts.running > 0) {
-        errJson(res, 409, "WORKSTATION_BUSY", "工作站正在执行任务，请等待当前任务完成后再切换云端环境");
-        return true;
-      }
-      if (target !== prevStage) {
-        const pendingCrossEnvCount = countCrossScopeBlockingTasks(queueCounts);
-        if (pendingCrossEnvCount > 0) {
-          errJson(res, 409, "WORKSTATION_BUSY", `当前环境队列仍有 ${pendingCrossEnvCount} 条未清空任务（含待处理/暂停/死信），请先执行完或清空队列后再切换云端环境`);
-          return true;
-        }
-        if (deps.resolvedDispatchWalPath) {
-          let hasUnresolvedWal = false;
-          try {
-            hasUnresolvedWal = loadPendingDispatchCheckpoints(deps.resolvedDispatchWalPath).length > 0;
-          } catch (err) {
-            console.warn("[workstation] loadPendingDispatchCheckpoints failed during switch-env:", errMsg(err));
-            hasUnresolvedWal = true;
-          }
-          if (hasUnresolvedWal) {
-            errJson(res, 409, "DISPATCH_WAL_STUCK", "当前环境存在未核销的发件 WAL 检查点，请先在当前环境核实并解除后再切换云端环境");
-            return true;
-          }
-        }
-      }
-      return false;
-    };
+    const rejectIfSwitchEnvBlocked = () =>
+      rejectIfScopeSwitchBlocked(res, "云端环境", target !== prevStage, "switch-env");
     if (rejectIfSwitchEnvBlocked()) return;
     switchEnvInFlight = true;
     try {
@@ -573,16 +555,18 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
           validToken = refreshed.token;
           validDeviceId = refreshed.deviceId;
           validRefreshToken = refreshed.refreshToken;
-          const latestProfile = deps.getProdProfile();
-          deps.setProdProfile(buildProdProfile({
-            cloudEndpointUrl: targetEndpoint, cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken,
-            autopilotEnabled: latestProfile?.autopilotEnabled, autopilotMode: latestProfile?.autopilotMode,
-          }));
-          if (prevStage === "prod" && inferStage(engine.getConfig().cloudEndpointUrl) === "prod") {
-            deps.setLiveCreds({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
-            engine.applyRefreshedCloudToken({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
-          }
-          deps.persistNow();
+          deps.withDeferredPersist(() => {
+            const latestProfile = deps.getProdProfile();
+            deps.setProdProfile(buildProdProfile({
+              cloudEndpointUrl: targetEndpoint, cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken,
+              autopilotEnabled: latestProfile?.autopilotEnabled, autopilotMode: latestProfile?.autopilotMode,
+            }));
+            if (prevStage === "prod" && inferStage(engine.getConfig().cloudEndpointUrl) === "prod") {
+              deps.setLiveCreds({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
+              engine.applyRefreshedCloudToken({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
+            }
+            deps.persistNow();
+          });
 
           const verifyProbe = await probeSwitchCloud({ endpoint: targetEndpoint, token: validToken, action: "admin.getSettingsSnapshot", payload: {}, cloudClientOverride: deps.optsCloudClient });
           if (!verifyProbe.ok) {
@@ -606,30 +590,32 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
               : isFreshProdBind ? false : undefined;
         const desiredMode = explicitAutopilotMode ?? profileNow?.autopilotMode ?? (isFreshProdBind ? ("confirm_once" as const) : undefined);
         if (desiredAutopilot === true) engine.clearManualStop();
-        deps.setLiveCreds({
-          cloudEndpointUrl: targetEndpoint,
-          cloudAdminToken: validToken,
-          deviceId: validDeviceId,
-          deviceRefreshToken: validRefreshToken,
+        deps.withDeferredPersist(() => {
+          deps.setLiveCreds({
+            cloudEndpointUrl: targetEndpoint,
+            cloudAdminToken: validToken,
+            deviceId: validDeviceId,
+            deviceRefreshToken: validRefreshToken,
+          });
+          engine.updateConfig({
+            cloudEndpointUrl: targetEndpoint, cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken,
+            prodEndpointLocked: body.lockProdEndpoint !== false,
+            ...(typeof desiredAutopilot === "boolean" ? { autopilotEnabled: desiredAutopilot } : {}),
+            ...(desiredMode ? { autopilotMode: desiredMode } : {}),
+          }, { deferSideEffects: true });
+          const liveAfterBind = engine.getConfig();
+          deps.setProdProfile(buildProdProfile({
+            cloudEndpointUrl: targetEndpoint,
+            cloudAdminToken: validToken,
+            deviceId: validDeviceId,
+            deviceRefreshToken: validRefreshToken,
+            autopilotEnabled: liveAfterBind.autopilotEnabled,
+            autopilotMode: liveAfterBind.autopilotMode,
+          }));
+          deps.swapEnvRuntimeSlot(prevStage, "prod");
+          if (prevStage !== "prod") clearAuditCheckpointsSafe("prod");
+          deps.persistNow();
         });
-        engine.updateConfig({
-          cloudEndpointUrl: targetEndpoint, cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken,
-          prodEndpointLocked: body.lockProdEndpoint !== false,
-          ...(typeof desiredAutopilot === "boolean" ? { autopilotEnabled: desiredAutopilot } : {}),
-          ...(desiredMode ? { autopilotMode: desiredMode } : {}),
-        }, { deferSideEffects: true });
-        const liveAfterBind = engine.getConfig();
-        deps.setProdProfile(buildProdProfile({
-          cloudEndpointUrl: targetEndpoint,
-          cloudAdminToken: validToken,
-          deviceId: validDeviceId,
-          deviceRefreshToken: validRefreshToken,
-          autopilotEnabled: liveAfterBind.autopilotEnabled,
-          autopilotMode: liveAfterBind.autopilotMode,
-        }));
-        deps.swapEnvRuntimeSlot(prevStage, "prod");
-        if (prevStage !== "prod") clearAuditCheckpointsSafe("prod");
-        deps.persistNow();
         steps.push({ id: "bind_and_lock", label: "绑定正式网关并开启防劫持锁", ok: true, durationMs: Date.now() - s2Start });
 
         const s3Start = Date.now();
@@ -690,27 +676,27 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       await deps.httpCloudClient?.waitForIdle(2_000);
       if (rejectIfSwitchEnvBlocked()) return;
       const liveBefore = engine.getConfig();
-      if (prevStage === "prod") {
-        deps.syncProdProfileFromLiveConfig(liveBefore);
-      }
       const pauseLiveAutopilot = deps.isLiveDoudianTarget && liveBefore.autopilotEnabled && body.keepAutopilot !== true;
       const localToken = typeof body.cloudAdminToken === "string" ? body.cloudAdminToken.trim() : "";
-      deps.setLiveCreds({
-        cloudEndpointUrl: localUrl,
-        cloudAdminToken: localToken,
-        deviceId: "",
-        deviceRefreshToken: "",
+      deps.withDeferredPersist(() => {
+        if (prevStage === "prod") deps.syncProdProfileFromLiveConfig(liveBefore);
+        deps.setLiveCreds({
+          cloudEndpointUrl: localUrl,
+          cloudAdminToken: localToken,
+          deviceId: "",
+          deviceRefreshToken: "",
+        });
+        engine.updateConfig({
+          cloudEndpointUrl: localUrl,
+          cloudAdminToken: localToken,
+          deviceId: "",
+          deviceRefreshToken: "",
+          ...(pauseLiveAutopilot ? { autopilotEnabled: false } : {}),
+        }, { deferSideEffects: true });
+        deps.swapEnvRuntimeSlot(prevStage, "local");
+        if (prevStage !== "local") clearAuditCheckpointsSafe("local");
+        deps.persistNow();
       });
-      engine.updateConfig({
-        cloudEndpointUrl: localUrl,
-        cloudAdminToken: localToken,
-        deviceId: "",
-        deviceRefreshToken: "",
-        ...(pauseLiveAutopilot ? { autopilotEnabled: false } : {}),
-      }, { deferSideEffects: true });
-      deps.swapEnvRuntimeSlot(prevStage, "local");
-      if (prevStage !== "local") clearAuditCheckpointsSafe("local");
-      deps.persistNow();
       steps.push({ id: "bind_local", label: "切换至本地演练网关（保留正式凭证）", ok: true, durationMs: Date.now() - s1Start });
 
       const s2Start = Date.now();
