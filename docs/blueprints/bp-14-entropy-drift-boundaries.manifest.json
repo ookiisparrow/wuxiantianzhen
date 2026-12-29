@@ -1,0 +1,954 @@
+{
+  "schemaVersion": 1,
+  "blueprintId": "bp-14-entropy-drift-boundaries",
+  "docPath": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 33,
+    "maxWallSeconds": 57600,
+    "maxTotalTokens": 1200000000
+  },
+  "cards": [
+    {
+      "id": "BP14-A1",
+      "title": "审计门禁去重（8x checkRatchet / 2x checkTestHygiene 记忆化）与 ratchet opts.packages 透传",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/workstation/src/__tests__/architecture-guards.test.ts",
+        "scripts/audit/ratchet.mjs",
+        "scripts/audit/suppression-guard.mjs"
+      ],
+      "referenceFiles": [
+        "scripts/audit/test-hygiene.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/workstation/src/__tests__/architecture-guards.test.ts",
+        "scripts/audit/__tests__/ratchet_monotonic.test.mjs",
+        "packages/shared/src/__tests__/suppression_guard.test.ts"
+      ],
+      "branch": "perf/bp14-a1-memoize-arch-ratchet",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-A1",
+      "acceptanceSummary": "对应 D1-02：在 cloud 与 workstation 的 architecture-guards.test.ts 内按文件级记忆化 1 次 live checkRatchet({ checkR6: true })（消除 8x 重复全仓扫描，并保留合成负向断言），将全仓 live checkTestHygiene 交由第 6 道 check:test-hygiene 门禁承担（消除 2x 全仓扫描），在 ratchet.mjs:822 将 opts.packages 透传给 checkSuppressionGuard()；实测节约 ~36.8s，且注入 catch {} 突变必须被拦停（exit=1）。"
+    },
+    {
+      "id": "BP14-A2",
+      "title": "test-hygiene.mjs 惰性行号闭包消除 O(N) 急切扫描（实测省 ~10.4s）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "scripts/audit/test-hygiene.mjs"
+      ],
+      "referenceFiles": [
+        "scripts/audit/js-lexer.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/test_hygiene_trivial_assert.test.mjs",
+        "packages/shared/src/__tests__/wave1_t08_audit_and_hygiene_guards.test.ts"
+      ],
+      "branch": "perf/bp14-a2-lazy-line-number",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-A2",
+      "acceptanceSummary": "对应 D1-03：在 scripts/audit/test-hygiene.mjs:614,691 将对每个 CallExpression 急切调用 lineNumberAtOffset(rawSrc, node.start) 改为仅在产生违规记录时计算的惰性闭包 getCallLine()/getLine()（洁净路径零数组分配，+2 净行）；实测 check:test-hygiene 由 14.2s 降至 ~3.8s（-10.4s），突变注入 test.skip() 仍须精确报错行号。"
+    },
+    {
+      "id": "BP14-B1",
+      "title": "sync-shared-browser.mjs 升级为 oxc-parser AST 自动推导导出与依赖",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "scripts/sync-shared-browser.mjs"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/doudian/rulesCore.ts",
+        "packages/shared/src/doudian/csvParsers.ts",
+        "packages/shared/src/doudian/extractors.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/wave0_t02_contracts_ssot.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts"
+      ],
+      "branch": "fix/bp14-b1-sync-shared-browser-ast",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-B1",
+      "acceptanceSummary": "对应 D2-08：将 scripts/sync-shared-browser.mjs:25-29,68-71,80-95,117-120 的手写 9 项 csvHeader 导入清单与正则切片替换为 oxc-parser AST 提取，覆盖 ./rulesCore.ts、../cst.ts 与 ./extractors.ts（排除内联 mergeLogisticsIntoMap），并补生成后未绑定标识符检查，杜绝浏览器端 ReferenceError 逃过 check:shared-browser / tsc / oxlint；实跑 check:shared-browser 全绿。"
+    },
+    {
+      "id": "BP14-C1",
+      "title": "统一 linkSync 文件锁 .reap.lock 互斥防 TOCTOU 竞态与幂等释放闩（Closes #224）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "scripts/run-verify.mjs",
+        "scripts/dev-server.ts",
+        "packages/workstation/src/server/stateMigrationAndLock.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/dev_server_lock.test.mjs",
+        "scripts/audit/__tests__/worktree_isolation_cleanup.test.mjs",
+        "packages/workstation/src/__tests__/pr21a_wal_mutex_and_isolation.test.ts"
+      ],
+      "branch": "fix/bp14-c1-file-lock-reap-mutex",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C1",
+      "acceptanceSummary": "对应 D3B-07（Closes #224）：在 scripts/run-verify.mjs 与 scripts/dev-server.ts 共享陈旧锁回收辅助逻辑（以 .reap.lock 互斥执行 stale reap 并在 restore 失败时保留 reapPath，严禁调用 OS flock），在 packages/workstation/src/server/stateMigrationAndLock.ts:450 补齐 let released = false 幂等释放闩与同类 .reap.lock 保护（保持工作站生产零外部 npm 依赖）。"
+    },
+    {
+      "id": "BP14-B2",
+      "title": "双端小程序 cloud.ts 运行时原语收口至 sync-shared-browser.mjs 单一真源",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-B1"
+      ],
+      "touchPaths": [
+        "scripts/sync-shared-browser.mjs",
+        "packages/mp-buyer/utils/sharedPrimitives.ts",
+        "packages/mp-weaver/utils/sharedPrimitives.ts",
+        "packages/mp-buyer/utils/cloud.ts",
+        "packages/mp-weaver/utils/cloud.ts"
+      ],
+      "referenceFiles": [
+        "packages/mp-buyer/app.ts",
+        "packages/mp-weaver/app.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/wave0_t02_contracts_ssot.test.ts",
+        "packages/cloud/src/__tests__/bp10_05_protocol_epoch_and_contract_gate.test.ts",
+        "scripts/audit/__tests__/verify_mp_strict_auth.test.mjs"
+      ],
+      "branch": "refactor/bp14-b2-mp-cloud-ssot",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-B2",
+      "acceptanceSummary": "对应 D2-01：扩展 scripts/sync-shared-browser.mjs 向双端 mp-*/utils/sharedPrimitives.ts 生成 UPGRADE_*_COPY、UpdateManager 工厂、含 url not in domain list 提示的 postLocalJson 及 initCloudRuntime，双方 utils/cloud.ts 仅保留薄应用包装并对齐分叉提示；预计净减 ~100 行，check:shared-browser 与全量 typecheck 全绿（严禁改动 Territory S 下的 mp-*/__tests__）。"
+    },
+    {
+      "id": "BP14-B3",
+      "title": "消除 dev-server.ts / doctor.mjs / doudianDigitalTwin.ts 定时器与风控码双写",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-C1"
+      ],
+      "touchPaths": [
+        "scripts/dev-server.ts",
+        "scripts/doctor.mjs",
+        "scripts/sim/doudianDigitalTwin.ts"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/main.ts",
+        "packages/shared/src/doudian/bizCode.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr01_scf_timer_wxpay_entity.test.ts",
+        "packages/shared/src/__tests__/wave0_t04_ssot_and_env_guard.test.ts"
+      ],
+      "branch": "refactor/bp14-b3-timer-and-bizcode-ssot",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-B3",
+      "acceptanceSummary": "对应 D2-12：在 doctor.mjs 与 dev-server.ts 直接 ESM 导入 packages/cloud/src/main.ts 的 REQUIRED_SCF_TIMER_TRIGGERS / TIMER_TRIGGER_TO_ACTION（已实测无副作用 391.2ms），在 doudianDigitalTwin.ts 导入 @wxtz/shared 的 DOUDIAN_CAPTCHA_BIZ_CODE / DOUDIAN_WEB_AUTH_BIZ_CODES；净减生产/脚本行，云包零变化。"
+    },
+    {
+      "id": "BP14-C2",
+      "title": "修复 workstation persistNow 隐藏 ext.json 写失败与 withDeferredPersist 缺陷（Closes #233）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-C1"
+      ],
+      "touchPaths": [
+        "packages/workstation/src/server.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/p0_wal_boundary_and_switch_env.test.ts",
+        "packages/workstation/src/__tests__/workstation_resilience_regression.test.ts"
+      ],
+      "branch": "fix/bp14-c2-persist-now-deferred-cfg",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C2",
+      "acceptanceSummary": "对应 D3B-08（Closes #233）：在 packages/workstation/src/server.ts:332-387 跟踪 deferredCfgOverride，在 withDeferredPersist 内记录 fn() 是否抛错并于 finally 抛错时清理而不 flush，且 persistNow 返回 ok && extOk（不再吞掉 saveWorkstationExtState 失败假报 ok=true）；补齐单测覆盖。"
+    },
+    {
+      "id": "BP14-D1",
+      "title": "WAL 严格反序列化 Fail-Closed 与对账器 expectedTrackingNo / 防吞 500 / 并发防丢",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-A1"
+      ],
+      "touchPaths": [
+        "packages/workstation/src/stateStore.ts",
+        "packages/workstation/src/drivers/dispatchWalReconciler.ts",
+        "packages/workstation/src/kernel/dispatchReship.kernel.ts"
+      ],
+      "formalModels": [
+        "dispatch-reship"
+      ],
+      "localTests": [
+        "packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts",
+        "packages/workstation/src/__tests__/pr22a_wal_recovery_boundary.test.ts",
+        "packages/workstation/src/__tests__/dispatch_reship_kernel.test.ts",
+        "packages/workstation/src/__tests__/wave2_wal_and_reship.test.ts"
+      ],
+      "branch": "fix/bp14-d1-wal-fail-closed-reconciler",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D1",
+      "acceptanceSummary": "对应 D3A-02 与 D3B-03 工作站代码侧（暂不改 scripts/formal/check-dispatch-reship.mjs，留待 BP13-02 后由 BP14-F4 补入 COVERED_FILES）：以严格 parseDispatchCheckpoint 校验 weaverNo/有限正 updatedAt/waybills/trackingNos 等字段，损坏记录抛 DispatchWalStuckError Fail-Closed；向 admin.recordAutoReshipCancelOnly 必传 expectedTrackingNo，非 CAS 错误（如 500）严禁返回 cancelled 或删 WAL；向 decidePostReconcileWalState 传入 initialPendingKeys 快照保留并发追加 checkpoint；因触及 dispatchReship.kernel.ts 须同步执行 formal:dispatch-reship （SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-C3",
+      "title": "云端 ports 桶解环（SCC-1）与 value 级依赖倒置/桶绕过收口（实测 -61 B）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-A1"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/ports/types.ts",
+        "packages/cloud/src/ports/index.ts",
+        "packages/cloud/src/ports/http.ts",
+        "packages/cloud/src/ports/webhooks.ts",
+        "packages/cloud/src/ports/kuaidi100.ts",
+        "packages/cloud/src/ports/wechat.ts",
+        "packages/cloud/src/ports/wxpay.ts",
+        "packages/cloud/src/kit/crypto.ts",
+        "packages/cloud/src/services/funnel.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/cloud/src/__tests__/modularity.test.ts",
+        "packages/cloud/src/__tests__/core.test.ts"
+      ],
+      "branch": "refactor/bp14-c3-cloud-ports-acyclic",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C3",
+      "acceptanceSummary": "对应 D3A-04（云端 4 节点 SCC-1 子集）与 D3A-05（云端值级反转子集）：新建纯叶类型文件 packages/cloud/src/ports/types.ts 消除 ports barrel 环，将 timingSafeHexEqual 迁入 ports/http.ts 并由 kit/crypto.ts 重导出以零破坏兼容，services/funnel.ts:20 改经 ports/index.ts 导入 KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS；Spike 实测 +5 行、dist/cloud/wxtz-api -61 B、tsc 0 错（严禁触碰 ports/http.ts:69 keepAlive）。"
+    },
+    {
+      "id": "BP14-C4",
+      "title": "统一 envStage 与 riskForensics 回环主机集合并修复 prodTestShopError 空串分支（Closes #240）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-B2"
+      ],
+      "touchPaths": [
+        "packages/shared/src/envStage.ts",
+        "packages/workstation/src/ego/riskForensics.ts"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/doudian/autonomy.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/envStage.test.ts",
+        "packages/workstation/src/__tests__/health_audit_1213_regression.test.ts",
+        "packages/workstation/src/__tests__/p0_browser_mutex_and_risk_guard.test.ts"
+      ],
+      "branch": "fix/bp14-c4-loopback-ssot-and-label",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C4",
+      "acceptanceSummary": "对应 D2-04 与 Issue #240：在 envStage.ts EXACT_LOOPBACK_HOSTS 补齐 4 种展开 IPv6（0:0:0:0:0:0:0:1、0:0:0:0:0:0:0:0、::ffff:0.0.0.0、::ffff:0:0），riskForensics.ts 复用 isLoopbackHostname 并删除重复实现（严禁放宽 autonomy.ts:6 出站 webhook 白名单！）；同时修复 riskForensics.ts:377,383 将 truthy 检查改为 guardContextLabel !== undefined 并补 contextLabel: '' 单测。"
+    },
+    {
+      "id": "BP14-A3",
+      "title": "退休 alertExit.ts 旧 CONFIG 迁移路径（实测 -3,723 B）并补构建遥测",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-B2"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/kit/alertExit.ts",
+        "scripts/build-cloud.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr00_role_baseline_and_build.test.ts",
+        "packages/cloud/src/__tests__/wave1_keepalive_and_alerts.test.ts",
+        "packages/cloud/src/__tests__/pr31_build_cloud_scanner.test.ts"
+      ],
+      "branch": "refactor/bp14-a3-retire-alert-exit-migration",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-A3",
+      "acceptanceSummary": "对应 D1-07（HD-D1-02 / HD-D3-04 已拍板：当前业务未实际运行，直接退休旧迁移）：删除 reconcileLegacyDoc + migrateLegacyConfigAlertOutbox 与调用点（实测 -102 行、云包 1,001,608 B -> 997,885 B，回收 3,723 B，距 990 KiB 余量升至 15.50 KiB），在 build-cloud.mjs 补 eagerColdStartBytes/glueBytes 遥测；严禁采用 splitting: false（已证伪仅省 1,267 B 且破 7-chunk 契约）。"
+    },
+    {
+      "id": "BP14-D2",
+      "title": "supplyAndPayout 同日批次 ID 防撞/快速失败与领线导出部分失败留痕（Closes #215, #226）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D1"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/supplyAndPayout.ts"
+      ],
+      "formalModels": [
+        "payout-settlement"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr11_payout_decrypt_dlq_replay_statewatch.test.ts",
+        "packages/cloud/src/__tests__/wave8_settle_drain_and_statewatch.test.ts",
+        "packages/cloud/src/__tests__/services_hardening.test.ts"
+      ],
+      "branch": "fix/bp14-d2-batch-id-and-yarn-export",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D2",
+      "acceptanceSummary": "对应 D3B-09（Closes #215, #226）：eligibleClaims 为空时仍分配无碰撞 exportBatchId（#215）；allocateSameDayBatchId 耗尽 100 槽时快速抛 AppError(CAS_CONFLICT) 替代回退 batch_${ymd}（#226）；exportSupplierCsvAndMarkDispatched:346-349 以 try/finally 持久化已迁移 claimIds；因属 payout-settlement 须跑 formal:payout-settlement （SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-C6",
+      "title": "外部 HTTP / Webhook / WS / RPC 边界运行时信封与载荷校验收口",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-C2",
+        "BP14-C3"
+      ],
+      "touchPaths": [
+        "packages/workstation/src/drivers/openApiDriver.ts",
+        "packages/workstation/src/server/cloudHttpClient.ts",
+        "packages/cloud/src/ports/webhooks.ts",
+        "packages/cloud/src/ports/kuaidi100.ts",
+        "packages/cloud/src/main.ts",
+        "packages/admin/src/workstationClient.js",
+        "packages/workstation/src/server/httpRouteHandlers.ts",
+        "packages/workstation/src/server.ts",
+        "packages/workstation/src/ego/egoScriptRunner.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/p0_external_data_contracts.test.ts",
+        "packages/workstation/src/__tests__/wave6_address_sync_and_openapi.test.ts",
+        "packages/cloud/src/__tests__/kuaidi100_stale_generation.test.ts",
+        "packages/cloud/src/__tests__/router_and_security.test.ts"
+      ],
+      "branch": "fix/bp14-c6-external-boundary-validation",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C6",
+      "acceptanceSummary": "对应 D3A-06（workstationClient.js 在 deniedExactPaths 属 Territory C）：在 openApiDriver.ts:108 拒绝缺少 data 字段的信封，在 cloudHttpClient.ts:88 拒绝缺少 boolean ok 的 HTTP 200 JSON，在 webhooks/kuaidi100/httpRouteHandlers/server/egoScriptRunner/workstationClient 补齐窄化前运行时校验，并放宽 main.ts:227 CloudMainHandler 联合；严禁全局禁 as 强转。"
+    },
+    {
+      "id": "BP14-C7",
+      "title": "工作站 21 节点类型环解耦（SCC-2）、engine→drivers 反转清理与启用 includeTypeOnly",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-A1",
+        "BP14-C3",
+        "BP14-D1"
+      ],
+      "touchPaths": [
+        "packages/workstation/src/engine/autopilotTypes.ts",
+        "packages/workstation/src/engine/livenessGuard.ts",
+        "packages/workstation/src/stateStore.ts",
+        "packages/workstation/src/engine/cruiseAndStockOps.ts",
+        "packages/workstation/src/engine/scheduleAndDispatchOps.ts",
+        "packages/workstation/src/drivers/dispatchWalReconciler.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/workstation/src/__tests__/architecture-guards.test.ts",
+        "packages/workstation/src/__tests__/auto_ship_swarm_r3_engine.test.ts"
+      ],
+      "branch": "refactor/bp14-c7-ws-scc2-and-type-cycle-gate",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C7",
+      "acceptanceSummary": "对应 D3A-04（工作站 21 节点 SCC-2 子集）与 D3A-05（engine->drivers 值级依赖反转子集）：消除 stateStore.ts:15 / livenessGuard.ts:11 -> autopilotEngine.ts 与 autopilotTypes.ts:19-29 -> 6 模块的回边，从 drivers/dispatchWalReconciler.ts 抽出纯函数 buildWalStuckExceptionPayloads，随后在 architecture-guards.test.ts:529 翻开 includeTypeOnly: true 并实测 6 包零运行时与零类型环。"
+    },
+    {
+      "id": "BP14-E1",
+      "title": "编辑 #shopProfilesCard 时延迟推进 lastWsOnline（Closes #238）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/admin/src/controllers/workstationBridgeController.js"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs",
+        "packages/workstation/src/__tests__/pr04_collision_confirm_and_queue_resume.test.ts"
+      ],
+      "branch": "fix/bp14-e1-defer-last-ws-online",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-E1",
+      "acceptanceSummary": "对应 Open Issue #238（已从 1045/1068 漂移至 packages/admin/src/controllers/workstationBridgeController.js:924-932，文件位于 deniedExactPaths 属 Territory C）：将 lastWsOnline = onlineNow 门控为 (needFullRender || !onWatchTab || !editingShopCard)，避免编辑店铺卡片期间吞掉在线态转换渲染（并通过全量 npm test 回归 packages/admin/src/__tests__）。"
+    },
+    {
+      "id": "BP14-D3",
+      "title": "packages/shared/src/outcome.ts 新增单一真源 isOutcome 并收口 bookingOutcome",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D1",
+        "BP14-D2"
+      ],
+      "touchPaths": [
+        "packages/shared/src/outcome.ts",
+        "packages/workstation/src/ego/bookingOutcome.ts"
+      ],
+      "formalModels": [
+        "dispatch-reship",
+        "order-split-stock"
+      ],
+      "localTests": [
+        "packages/shared/src/__tests__/rootcause_a1.test.ts",
+        "packages/workstation/src/__tests__/rootcause_b1.test.ts",
+        "packages/cloud/src/__tests__/wave2a_t10a_dispatch_dual_tier.test.ts"
+      ],
+      "branch": "fix/bp14-d3-outcome-ssot-guard",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D3",
+      "acceptanceSummary": "对应 D3A-03：在 packages/shared/src/outcome.ts 新增单一真源 isOutcome(v, isValue?) 并由 bookingOutcome.ts:464 复用，拒绝畸形 { status: 'ok'|'unknown' } 并映射为 failedOutcome('发件执行未通过', { retryable: false })；Spike 实测 +9 净行、云包 0 B；同步运行 formal:dispatch-reship 与 formal:order-split-stock （SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-E2",
+      "title": "收口独立低危存量 Issue（Closes #211, #214, #219）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-C7"
+      ],
+      "touchPaths": [
+        "packages/workstation/src/ego/in-page/listingAndAddressDom.ts",
+        "packages/workstation/src/__tests__/wave2b_t11b_inpage_dom_types.test.ts",
+        "packages/workstation/src/autopilotEngine.ts",
+        "scripts/dev-flever.mjs",
+        "packages/cloud/src/__tests__/buyer_waterfall_perf.test.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/wave2b_t11b_inpage_dom_types.test.ts",
+        "packages/workstation/src/__tests__/bp10_06_edge_pack_and_sentinel.test.ts",
+        "packages/cloud/src/__tests__/buyer_waterfall_perf.test.ts"
+      ],
+      "branch": "fix/bp14-e2-standalone-issues-211-214-219",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-E2",
+      "acceptanceSummary": "收口与 BP-13 无关的 3 个存量 Issue：#211（listingAndAddressDom.ts:60 预售前置参数化或安全序列化并收紧 T11b.5 转义换行正则）、#214（autopilotEngine.ts:932-951 收窄 XLSX fallback try/catch，dev-flever.mjs:542-558 按槽位追踪漂移模块）、#219（buyer_waterfall_perf.test.ts 补断言 fresh-order PRODUCTS.get DB 错误显式上抛）。"
+    },
+    {
+      "id": "BP14-D4",
+      "title": "共享包裹状态集导出、Law6 紧缩、CLEAR_AFTERSALE_PATCH 扩充与 FATAL_WARN 结构化",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-B2",
+        "BP14-D2",
+        "BP14-D3"
+      ],
+      "touchPaths": [
+        "packages/shared/src/packageInvariants.ts",
+        "packages/cloud/src/kit/txInvariantCage.ts",
+        "packages/cloud/src/services/douyinCsv.ts",
+        "packages/workstation/src/csvHotFolder.ts",
+        "packages/shared/src/doudian/csvParsers.ts",
+        "packages/workstation/src/ego/in-page/domHelpers.ts",
+        "scripts/sync-shared-browser.mjs",
+        "packages/workstation/src/ego/sharedRulesSnippet.ts",
+        "packages/cloud/src/services/adminConsoleService.ts",
+        "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
+        "packages/admin/src/sharedDoudianCsvParse.js",
+        "packages/admin/src/sharedDoudianCsvParse.d.ts"
+      ],
+      "formalModels": [
+        "dispatch-reship",
+        "order-split-stock"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr07_double_blind_emergency_bag_antiself_resale.test.ts",
+        "packages/cloud/src/__tests__/correct_aftersale_reversal_invariants.test.ts",
+        "packages/cloud/src/__tests__/bp10_03_tx_invariant_cage.test.ts",
+        "packages/shared/src/__tests__/wave1_properties.test.ts",
+        "packages/workstation/src/__tests__/wave3_poison_and_hotfolder.test.ts"
+      ],
+      "branch": "fix/bp14-d4-aftersale-law6-and-shared-sets",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D4",
+      "acceptanceSummary": "合并 D2-11（-1 行/-151 B）与 D3A-01（+5 行/+405 B，净云包约 +254 B）：导出 POST_PICKUP_PACKAGE_STATUSES 与 TERMINAL_CANCELLED_OR_RETURNED_STATUSES 删除 txInvariantCage/douyinCsv 副本；csvParsers 返回结构化 fatalWarnings/codes 解除 csvHotFolder 中文正则耦合；sharedRulesSnippet 暴露 VALID_PROVINCE_SHORT_CODES；adminConsoleService.ts:281 扩充 CLEAR_AFTERSALE_PATCH、douyinAftersaleOps.ts:277 由 orderAftersaleMap 派生、紧缩 Law6 checkOrderPackageDisjointAftersaleSets（禁止把 OrderPackageDoc 5 字段改成全量判别联合）。需重跑 3 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-C5",
+      "title": "删除零调用死导出 upcastPayload（payloadValidator.ts:95-102）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-C6"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/runtime/payloadValidator.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/wave1_t06_payload_validator_security.test.ts",
+        "packages/cloud/src/__tests__/bp10_05_protocol_epoch_and_contract_gate.test.ts"
+      ],
+      "branch": "chore/bp14-c5-drop-dead-upcast-payload",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C5",
+      "acceptanceSummary": "对应 D1-08：删除 packages/cloud/src/runtime/payloadValidator.ts:95-102 零调用导出 upcastPayload（调用方统一走 validateCloudActionPayload/applyPayloadUpcast）；不拆分 shared/cloud 公共根桶，Spike 实测 -9 净行、云包 0 B 变化、tsc 0 错。"
+    },
+    {
+      "id": "BP14-B4",
+      "title": "post-deploy-probe.mjs 复用 envStage.ts 默认域名并显式传入 apiUrl",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-C6"
+      ],
+      "touchPaths": [
+        "scripts/post-deploy-probe.mjs",
+        "scripts/release-deploy.mjs"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/envStage.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/bp10_08_probe_and_morning_digest.test.ts",
+        "packages/cloud/src/__tests__/release_deploy_interlock.test.ts"
+      ],
+      "branch": "fix/bp14-b4-probe-domain-ssot",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-B4",
+      "acceptanceSummary": "对应 D2-02（HD-D2-01 已拍板统一至 envStage.ts）：post-deploy-probe.mjs 直接从 packages/shared/src/envStage.ts 导入 DEFAULT_PROD_ENV_ID 与 DEFAULT_PROD_API_URL，并在 release-deploy.mjs:556 显式传 apiUrl；Spike 实测 +2 行、两项单测全绿。"
+    },
+    {
+      "id": "BP14-D5",
+      "title": "sweepOffers 与 sweepPhotoReviewSla 单实体毒丸隔离与同事务 SLA 告警票据",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D4"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/dispatch.ts",
+        "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
+        "packages/cloud/src/services/fulfillment.ts"
+      ],
+      "formalModels": [
+        "blind-qc-sla"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/bp10_04_quarantine_and_blast_breaker.test.ts",
+        "packages/cloud/src/__tests__/pr08_qc_ladder_sla_arbitration_multi_sku.test.ts",
+        "packages/cloud/src/__tests__/stateful_conformance.test.ts"
+      ],
+      "branch": "fix/bp14-d5-sweep-poison-quarantine",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D5",
+      "acceptanceSummary": "对应 D3B-02：将 dispatch.ts:857-895 expiredOffers 与 photoReviewOps.ts:263-284 overdue reviews 包入 runQuarantinedEntityStep + BatchSystemicFaultTracker，在设置 slaAlertedAt 的同一事务内写入幂等 SLA 告警票据（杜绝 CAS 后崩溃丢告警），并可选为已具备单条 try/catch 的 fulfillment.ts:301 补 BatchSystemicFaultTracker；同步重跑 4 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-D6",
+      "title": "跨集合非原子写收口 Part A（预读库存锁同事务释放、exiting/inFlight TTL 与退金入事务）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D5"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/dispatch.ts",
+        "packages/cloud/src/kit/stockLock.ts",
+        "packages/cloud/src/services/governance.ts",
+        "packages/cloud/src/services/catalogAdmin.ts",
+        "packages/cloud/src/services/adminConsoleService.ts"
+      ],
+      "formalModels": [
+        "order-split-stock"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/transaction_races.test.ts",
+        "packages/cloud/src/__tests__/wave4a_pre_stocklock_atomicity.test.ts",
+        "packages/cloud/src/__tests__/stateful_conformance.test.ts",
+        "packages/cloud/src/__tests__/pr07_double_blind_emergency_bag_antiself_resale.test.ts"
+      ],
+      "branch": "fix/bp14-d6-cross-collection-atomicity-a",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D6",
+      "acceptanceSummary": "对应 D3B-04 Part A（不含受 HD-D3-01 约束的 buyerMall.ts:405-436 退单撤件顺序）：dispatch.ts:254,278 严禁直传 tx 给 findWhere 辅助函数，改用预读 ID + releaseStockReservationByIdsTx(tx, ...) 同事务释放；governance.ts:221-271 退金事务内同步更新漏斗 depositStatus 并为 exitStatus='exiting' 增加 exitingAt TTL 租约；catalogAdmin.ts:498 增加 inFlight TTL 接管与确定性贴纸 ID；adminConsoleService.ts:262 保证索引/解冻重试幂等。需重跑 4 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-D7",
+      "title": "reserveUniqueKeyTx 跨实体唯一性预留与 HARD_PREFIX_CATEGORY 补齐（Closes #228, Closes #227）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D6"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/kit/config.ts",
+        "packages/cloud/src/kit/auth.ts",
+        "packages/cloud/src/services/buyerMall.ts",
+        "packages/cloud/src/services/catalogAdmin.ts"
+      ],
+      "formalModels": [
+        "order-split-stock",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/transaction_races.test.ts",
+        "packages/cloud/src/__tests__/wave4a_cloud_security.test.ts",
+        "packages/cloud/src/__tests__/wave4c_cloud_invariants_security.test.ts"
+      ],
+      "branch": "fix/bp14-d7-unique-key-reservations",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D7",
+      "acceptanceSummary": "对应 D3B-05（Closes #228，Closes #227（HD-D3-03 已拍板：dirty_addr_changed 维持仅自动同步，补齐项 2 weaverPhone_ 后可直接关闭 #227） 项 2；项 1 留归 HD-D3-03）：在 kit/config.ts 抽出 reserveUniqueKeyTx(tx, prefix, value, ownerId) 并注册 HARD_PREFIX_CATEGORY（weaverPhone_、wxTx_、buyerOpenid_、weaverOpenid_），于 buyerMall.ts:288 handleWxPaySuccessWebhook 与 auth.ts:136-195 强制唯一预留并清理 catalogAdmin.ts:537,541 特判；禁止编写全仓裸 *_ 正则扫描（仅限 COLLECTIONS.CONFIG 键）。同步重跑 4 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-D8",
+      "title": "ExternalOrderIndexDoc 写侧判别联合与旧文档读侧兼容",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D7"
+      ],
+      "touchPaths": [
+        "packages/shared/src/schemas.ts",
+        "packages/cloud/src/kit/orderLifecycle.ts"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "order-split-stock",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr07_double_blind_emergency_bag_antiself_resale.test.ts",
+        "packages/cloud/src/__tests__/typed_db_compile_guards.test.ts",
+        "packages/cloud/src/__tests__/correct_aftersale_reversal_invariants.test.ts"
+      ],
+      "branch": "refactor/bp14-d8-external-order-index-union",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D8",
+      "acceptanceSummary": "对应 D3A-07：新增写侧判别联合 FulfillmentExternalOrderIndex | ResaleDedupExternalOrderIndex 约束插入路径，在 classifyExternalOrderIndex 保留旧文档读侧兼容（严禁立即无兼容硬替换引发 38 处 tsc 报错）；同步重跑 3 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-D9",
+      "title": "requestMpBuyerRefund 先同事务建单冻结再外呼快递100 撤件（D3B-04 Part B）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D8"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/buyerMall.ts",
+        "packages/cloud/src/services/buyerMall/helpers.ts"
+      ],
+      "formalModels": [
+        "order-split-stock",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/transaction_races.test.ts",
+        "packages/cloud/src/__tests__/wave4_mp_healing_and_qc.test.ts"
+      ],
+      "branch": "fix/bp14-d9-refund-lock-before-cancel",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D9",
+      "acceptanceSummary": "对应 D3B-04 Part B（HD-D3-01 已拍板方案 a 先锁后撤）：在 requestMpBuyerRefund（buyerMall.ts:405-436）先同事务写入 pending_review RefundDoc 并冻结包裹，再发起外部快递100 cancelPickup（外部失败交给重试巡检），彻底消除事务中止却已撤件的幻影取消；重跑 order-split-stock 与 webhook-out-of-order （SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-D10",
+      "title": "收窄 sendDedupAdminUrgentSms 为 DbAdapter 并原子化 DLQ retryCount（Refs #155）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D8"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/kit/alerts.ts",
+        "packages/cloud/src/kit/config.ts",
+        "packages/cloud/src/__tests__/bp10_04_quarantine_and_blast_breaker.test.ts"
+      ],
+      "formalModels": [
+        "blind-qc-sla"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/bp10_04_quarantine_and_blast_breaker.test.ts",
+        "packages/cloud/src/__tests__/p0_cron_and_alert_chain.test.ts"
+      ],
+      "branch": "fix/bp14-d10-sms-blast-and-dlq-atomic",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D10",
+      "acceptanceSummary": "对应 D3B-06（Refs #155 项 3，HD-D3-02 已拍板）：将 kit/alerts.ts:77 sendDedupAdminUrgentSms 参数收窄为 DbAdapter（0 生产调用方受影响，更新 bp10_04 测试 333/343 行），并将 kit/config.ts:411-418 recordBlastDeadLetterAndAlert 改为 atomicUpdate/insert 重试循环防止 retryCount 丢失更新；重跑 3 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-D11",
+      "title": "补齐 (field, _id) 复合索引并治理全链路游标确定性排序与队头饥饿（Closes #239）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D9",
+        "BP14-D10"
+      ],
+      "touchPaths": [
+        "packages/shared/src/indexes.ts",
+        "packages/cloud/src/runtime/wxCloudAdapter.ts",
+        "packages/cloud/src/services/buyerMall/sweeps.ts",
+        "packages/cloud/src/services/fulfillment/sweeps.ts",
+        "packages/cloud/src/services/fulfillment.ts",
+        "packages/cloud/src/services/governance.ts",
+        "packages/cloud/src/services/douyinCsv.ts",
+        "packages/cloud/src/services/fulfillment/pickupOps.ts",
+        "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "cron-lease-watchdog",
+        "dispatch-reship",
+        "order-split-stock",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/pagination_hardening.test.ts",
+        "packages/cloud/src/__tests__/kuaidi100_stale_generation.test.ts",
+        "packages/cloud/src/__tests__/stateful_conformance.test.ts"
+      ],
+      "branch": "fix/bp14-d11-sweep-cursor-determinism",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D11",
+      "acceptanceSummary": "对应 D3B-01（Closes #239，HD-D3-06 已拍板）：在 packages/shared/src/indexes.ts 补齐所需 (field, _id) 复合索引并通过 npm run check:indexes（发版时由 ensure-indexes.mjs 同步至 CloudBase）；wxCloudAdapter.paginateWhere 在 orderBy.field !== '_id' 时追加 .orderBy('_id', 'asc')，全量游标扫表切 keyset helper 修复同时间戳跳过/早停，sweepOverdueSelfShipAutoConfirm 增加循环破除队头饥饿，并移除死 hint skipRetryIncrementOnError；重跑全部 6 项形式化模型（SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+    },
+    {
+      "id": "BP14-F1",
+      "title": "移除 typecheck 冗余 workstation tsconfig 与修复 FC_NUM_RUNS（Closes #246）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-D1"
+      ],
+      "touchPaths": [
+        "package.json",
+        "packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts"
+      ],
+      "referenceFiles": [
+        "tsconfig.json",
+        "packages/workstation/tsconfig.json"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/cli_verify_workflow.test.ts",
+        "packages/workstation/src/__tests__/wave4c_ws_contracts_security.test.ts",
+        "packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts"
+      ],
+      "branch": "perf/bp14-f1-dedup-typecheck-and-fuzz-env",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F1",
+      "acceptanceSummary": "对应 D1-04（省 ~4.4–6.4s）与 Issue #246，等待 BP13-04（package.json）合入后启用：移除 package.json:34 冗余 && tsc -p packages/workstation/tsconfig.json --noEmit（保留该文件供 bypass-range 与 wave4c 使用），将 package.json:51 FC_NUM_RUNS 改为 ${FC_NUM_RUNS:-500}，并在 stateful_wal_crash_conformance.test.ts:1093-1100 清理未消费的 world.nextParcelFault。"
+    },
+    {
+      "id": "BP14-F2",
+      "title": "suppression-guard 与 oxlint 规则单一真源及 AGENTS.md §5 阈值同步",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-C7"
+      ],
+      "touchPaths": [
+        "scripts/audit/suppression-guard.mjs",
+        "scripts/lint/wxtz-oxlint-plugin.mjs",
+        "scripts/audit/ratchet.mjs",
+        "scripts/check-fix-feedback.mjs",
+        "scripts/link-workspaces.mjs",
+        "AGENTS.md"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/lint/__tests__/wxtz-oxlint-plugin.test.mjs",
+        "packages/shared/src/__tests__/suppression_guard.test.ts",
+        "scripts/audit/__tests__/check_fix_feedback.test.mjs"
+      ],
+      "branch": "refactor/bp14-f2-suppression-plugin-ssot",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F2",
+      "acceptanceSummary": "对应 D1-05（已合并 D2-07），等待 BP13-04（wxtz-oxlint-plugin.mjs / AGENTS.md）合入后启用：从 suppression-guard.mjs / guard-constants.mjs 导出 WORKAROUND_MARKER_RE、抑制校验器及 WORKSPACE_PACKAGES 常量供 wxtz-oxlint-plugin.mjs 等 4 脚本共用（消除 oxlint 漏检 workaround 漂移），并将 AGENTS.md §5 的 <= 1200 / <= 39 同步为基线实值 1050 / 31。"
+    },
+    {
+      "id": "BP14-F3",
+      "title": "stitch-intake-insights 与 planner.py 形式化覆盖映射单一真源",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-E1"
+      ],
+      "touchPaths": [
+        "scripts/stitch-intake-insights.mjs",
+        "scripts/blueprint/planner.py",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs",
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "refactor/bp14-f3-formal-coverage-ssot",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F3",
+      "acceptanceSummary": "对应 D2-03（BP13-02a 已合入并移除 TIER1_ALLOWED_SUPPORT_IMPORTS）：暴露 planner.py --dump-formal-coverage --json 作为唯一真源并让 stitch-intake-insights.mjs 委托调用，在 stitch_territory_hard_wall.test.mjs 补跨语言 6/6 模型零差异奇偶断言；并核查/收口 #245 默认 brakes.maxCardsPerRun 上限 5。"
+    },
+    {
+      "id": "BP14-F4",
+      "title": "将 dispatchWalReconciler.ts 纳入 DispatchReship COVERED_FILES",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP14-D1"
+      ],
+      "touchPaths": [
+        "scripts/formal/check-dispatch-reship.mjs"
+      ],
+      "formalModels": [
+        "dispatch-reship"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/wave2a_t10a_dispatch_dual_tier.test.ts",
+        "packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts"
+      ],
+      "branch": "chore/bp14-f4-cover-wal-reconciler-formal",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F4",
+      "acceptanceSummary": "对应 D3B-03 形式化纳管侧（BP13-02a 已退役 SYNC_COMMIT）：将 packages/workstation/src/drivers/dispatchWalReconciler.ts 加入 scripts/formal/check-dispatch-reship.mjs COVERED_FILES 并实跑 npm run formal:dispatch-reship 全绿。"
+    },
+    {
+      "id": "BP14-F5",
+      "title": "收窄 10 处裸 string 状态字段为既有字面量联合",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-C6"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/ports/kuaidi100.ts",
+        "packages/shared/src/doudian/types.ts",
+        "packages/shared/src/contracts/adminContracts.ts",
+        "packages/shared/src/channelPort.ts",
+        "packages/cloud/src/services/workstationPulseService.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/bp10_05_protocol_epoch_and_contract_gate.test.ts",
+        "packages/shared/src/__tests__/channelPort.test.ts",
+        "packages/cloud/src/__tests__/workstation_heartbeat.test.ts"
+      ],
+      "branch": "refactor/bp14-f5-narrow-wide-status-strings",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F5",
+      "acceptanceSummary": "对应 D3A-08，等待 BP13-04 TS7 契约兼容门禁合入后启用：将 10 处裸 string / | string 状态字段收窄为既有字面量联合（如 CANONICAL_WEBHOOK_STATES as const、DoudianAddrSyncState、OrderPackageStatus、ShipmentStatus），并通过 check:contract-compat 零破坏校验；严禁开启 exactOptionalPropertyTypes: true（实测触发 797 条全仓报错）。"
+    },
+    {
+      "id": "BP14-F6",
+      "title": "统一云产物硬顶口径至 990 KiB 单一真源",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP14-A3",
+        "BP14-F3"
+      ],
+      "touchPaths": [
+        "scripts/build-cloud.mjs",
+        "scripts/blueprint/planner.py",
+        "scripts/blueprint/test_planner.py",
+        "packages/cloud/src/__tests__/pr00_role_baseline_and_build.test.ts",
+        "docs/blueprints/README.md"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr00_role_baseline_and_build.test.ts",
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "fix/bp14-f6-unify-cloud-bundle-cap",
+      "requiresHumanGate": false,
+      "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F6",
+      "acceptanceSummary": "对应 D1-01（HD-D1-01 已拍板统一 990 KiB，BP13-02a/02b 已合入）：在 BP14-A3（-3,723 B 将余量恢复至 15.50 KiB）完成后，由 scripts/build-cloud.mjs 导出单一真源 CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024 并同步 pr00:747、planner.py:11,1355,1363 文案及 docs/blueprints/README.md；禁止长期保留 1536 KiB 盲区。"
+    }
+  ]
+}
