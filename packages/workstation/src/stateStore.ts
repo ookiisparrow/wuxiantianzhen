@@ -142,6 +142,7 @@ export interface DispatchWeaverCheckpoint {
   packageId?: string;
   failedCarrierCode?: string;
   previousTrackingNo?: string;
+  cancelOnlyPendingSync?: boolean;
   updatedAt: number;
 }
 
@@ -601,26 +602,39 @@ export function assertPersistentDispatchWalPath(
 const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const isUnsafeRecordKey = (k: string): boolean => k === "__proto__" || k === "constructor" || k === "prototype";
 
+function parseTrimmedStringArray(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!(i in raw)) return null;
+    const item: unknown = raw[i];
+    if (!isNonEmptyStr(item)) return null;
+    out.push(item.trim());
+  }
+  return out;
+}
+
 export function parseDispatchCheckpoint(raw: unknown): DispatchWeaverCheckpoint | null {
-  if (!isRecord(raw)) return null;
+  if (!isRecord(raw) || raw instanceof Date || raw instanceof RegExp) return null;
   if (!isNonEmptyStr(raw.weaverId) || !isNonEmptyStr(raw.weaverNo)) return null;
-  if (!Array.isArray(raw.targetOrderIds) || !raw.targetOrderIds.every(isNonEmptyStr)) return null;
+  const targetOrderIds = parseTrimmedStringArray(raw.targetOrderIds);
+  if (!targetOrderIds) return null;
   if (raw.status !== "submitting" && raw.status !== "pending_waybill_upload" && raw.status !== "submitted") return null;
-  if ((raw.status === "submitting" || raw.status === "pending_waybill_upload") && raw.targetOrderIds.length === 0) {
+  if ((raw.status === "submitting" || raw.status === "pending_waybill_upload") && targetOrderIds.length === 0) {
     return null;
   }
-  if (typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt) || raw.updatedAt <= 0) return null;
+  if (typeof raw.updatedAt !== "number" || !Number.isSafeInteger(raw.updatedAt) || raw.updatedAt <= 0) return null;
 
   const out: DispatchWeaverCheckpoint = {
-    weaverId: raw.weaverId,
-    weaverNo: raw.weaverNo,
-    targetOrderIds: [...raw.targetOrderIds],
+    weaverId: raw.weaverId.trim(),
+    weaverNo: raw.weaverNo.trim(),
+    targetOrderIds,
     status: raw.status,
     updatedAt: raw.updatedAt,
   };
   if (raw.checkpointKey !== undefined) {
     const cleanKey = optTrimmed(raw.checkpointKey, 256);
-    if (!cleanKey) return null;
+    if (!cleanKey || cleanKey === "reship:") return null;
     out.checkpointKey = cleanKey;
   }
   if (raw.doudianShopId !== undefined) {
@@ -633,43 +647,53 @@ export function parseDispatchCheckpoint(raw: unknown): DispatchWeaverCheckpoint 
     out.cloudEnvStage = cleanStage;
   }
   if (raw.parentOrderIdByTarget !== undefined) {
-    if (!isRecord(raw.parentOrderIdByTarget)) return null;
+    if (!isRecord(raw.parentOrderIdByTarget) || raw.parentOrderIdByTarget instanceof Date || raw.parentOrderIdByTarget instanceof RegExp) {
+      return null;
+    }
     const parentEntries: Array<[string, string]> = [];
     for (const [k, v] of Object.entries(raw.parentOrderIdByTarget)) {
-      if (k.trim().length === 0 || isUnsafeRecordKey(k) || !isNonEmptyStr(v)) return null;
-      parentEntries.push([k, v]);
+      const ck = k.trim();
+      if (!ck || isUnsafeRecordKey(ck) || !isNonEmptyStr(v)) return null;
+      parentEntries.push([ck, v.trim()]);
     }
     out.parentOrderIdByTarget = Object.fromEntries(parentEntries);
   }
   if (raw.trackingNos !== undefined) {
-    if (!Array.isArray(raw.trackingNos) || !raw.trackingNos.every(isNonEmptyStr)) return null;
-    out.trackingNos = [...raw.trackingNos];
+    const trackingNos = parseTrimmedStringArray(raw.trackingNos);
+    if (!trackingNos) return null;
+    out.trackingNos = trackingNos;
   }
   if (raw.waybills !== undefined) {
     if (!Array.isArray(raw.waybills)) return null;
     const parsedWaybills: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }> = [];
-    for (const w of raw.waybills) {
+    for (let i = 0; i < raw.waybills.length; i++) {
+      if (!(i in raw.waybills)) return null;
+      const w: unknown = raw.waybills[i];
       if (!isRecord(w) || !isNonEmptyStr(w.externalOrderId) || !isNonEmptyStr(w.trackingNo)) return null;
       if (w.carrierCode !== undefined && !isNonEmptyStr(w.carrierCode)) return null;
       parsedWaybills.push({
-        externalOrderId: w.externalOrderId,
-        trackingNo: w.trackingNo,
-        ...(w.carrierCode !== undefined ? { carrierCode: w.carrierCode } : {}),
+        externalOrderId: w.externalOrderId.trim(),
+        trackingNo: w.trackingNo.trim(),
+        ...(w.carrierCode !== undefined ? { carrierCode: w.carrierCode.trim() } : {}),
       });
     }
     out.waybills = parsedWaybills;
   }
   if (raw.packageId !== undefined) {
     if (!isNonEmptyStr(raw.packageId)) return null;
-    out.packageId = raw.packageId;
+    out.packageId = raw.packageId.trim();
   }
   if (raw.failedCarrierCode !== undefined) {
     if (!isNonEmptyStr(raw.failedCarrierCode)) return null;
-    out.failedCarrierCode = raw.failedCarrierCode;
+    out.failedCarrierCode = raw.failedCarrierCode.trim();
   }
   if (raw.previousTrackingNo !== undefined) {
     if (!isNonEmptyStr(raw.previousTrackingNo)) return null;
-    out.previousTrackingNo = raw.previousTrackingNo;
+    out.previousTrackingNo = raw.previousTrackingNo.trim();
+  }
+  if (raw.cancelOnlyPendingSync !== undefined) {
+    if (raw.cancelOnlyPendingSync !== true) return null;
+    out.cancelOnlyPendingSync = true;
   }
   return out;
 }
@@ -888,7 +912,14 @@ export function upsertDispatchCheckpoint(
   walPath: string | null | undefined,
   entry: DispatchWeaverCheckpoint,
 ): DispatchWeaverCheckpoint[] {
-  const normalizedEntry = normalizeCheckpointEntryKey(entry);
+  const normalizedKeyEntry = normalizeCheckpointEntryKey(entry);
+  const normalizedEntry = parseDispatchCheckpoint(normalizedKeyEntry);
+  if (!normalizedEntry) {
+    throw new DispatchWalStuckError(
+      [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
+      "尝试写入格式损坏的发件 WAL 检查点，已按 Fail-Closed 拒绝落盘防污染",
+    );
+  }
   const cleanKey = normalizedEntry.checkpointKey;
   const shouldReplace = (e: DispatchWeaverCheckpoint): boolean => {
     if (cleanKey) {

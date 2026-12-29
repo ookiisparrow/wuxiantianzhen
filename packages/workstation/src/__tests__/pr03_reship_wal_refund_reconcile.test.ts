@@ -885,3 +885,248 @@ test("BP14-D1 (D3B-03): recordAutoReshipCancelOnly keeps WAL on 500/version-CAS 
     );
   });
 });
+
+test("BP14-D1 (/interrogate regressions): cancelOnlyPendingSync blocks Phase B/cross-run re-import, cancel throw fails closed, same-key replace & dup orderId stay protected, embedded 500/missing-action NOT_FOUND stay fail-closed", async () => {
+  await withTempDir("wxtz-bp14-d1-interrogate-", async (tmpDir) => {
+    // 1. Phase A1 cancel_only_failed persists cancelOnlyPendingSync, skips Phase B stale T2/T1, and Run 2 retries cancelOnly directly
+    const retryWal = path.join(tmpDir, "cancel-sync-retry.json");
+    upsertDispatchCheckpoint(retryWal, {
+      checkpointKey: "reship:pkg_retry",
+      packageId: "pkg_retry",
+      weaverId: "usr_w_1",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["695300001001"],
+      status: "pending_waybill_upload",
+      previousTrackingNo: "T1_OLD_LIVE",
+      trackingNos: ["T2_CANCELLED"],
+      waybills: [{ externalOrderId: "695300001001", trackingNo: "T2_CANCELLED", carrierCode: "zto" }],
+      updatedAt: T0,
+    });
+    let cancelCalls = 0;
+    let reshipCalls = 0;
+    let importCalls = 0;
+    let cancelOnlyCalls = 0;
+    let failCancelOnly = true;
+    const retryCloud = makeMockCloud({
+      "admin.recordAutoReship": () => {
+        reshipCalls++;
+        throw new Error("[INVALID_STATE_TRANSITION] 存在进行中售后");
+      },
+      "admin.recordAutoReshipCancelOnly": (p) => {
+        cancelOnlyCalls++;
+        assert.equal(p.expectedTrackingNo, "T1_OLD_LIVE");
+        if (failCancelOnly) throw new Error("[INTERNAL_SERVER_ERROR] 500 暂不可用");
+        return { ok: true };
+      },
+      "admin.importDouyinLogistics": () => {
+        importCalls++;
+        return { pickupScheduledUpdated: 1 };
+      },
+    });
+    await assert.rejects(
+      () =>
+        reconcilePendingDispatchWalCore({
+          walPath: retryWal,
+          forceReconcile: false,
+          nowFn: () => T0 + 5_000,
+          cloud: retryCloud,
+          captureParcelCenter: async () =>
+            makeParcelCapture([{ orderId: "695300001001", trackingNo: "T2_CANCELLED" }]),
+          assertMatchedParcelJson: (cap) => cap.responses,
+          cancelScheduledPickup: async () => {
+            cancelCalls++;
+            return cancelCalls === 1
+              ? { outcome: "cancelled", detail: "已取消" }
+              : { outcome: "cancel_failed", detail: "运单已取消" };
+          },
+        }),
+      DispatchWalStuckError,
+    );
+    assert.equal(cancelCalls, 1, "Phase B must not re-cancel after cancel_only_failed");
+    assert.equal(importCalls, 0, "Phase B must not import cancelled T2");
+    assert.equal(loadDispatchCheckpoints(retryWal)[0]?.cancelOnlyPendingSync, true);
+
+    failCancelOnly = false;
+    await reconcilePendingDispatchWalCore({
+      walPath: retryWal,
+      forceReconcile: false,
+      nowFn: () => T0 + 10_000,
+      cloud: retryCloud,
+      captureParcelCenter: async () =>
+        makeParcelCapture([{ orderId: "695300001001", trackingNo: "T2_CANCELLED" }]),
+      assertMatchedParcelJson: (cap) => cap.responses,
+      cancelScheduledPickup: async () => {
+        cancelCalls++;
+        return { outcome: "cancel_failed", detail: "should never run" };
+      },
+    });
+    assert.equal(reshipCalls, 1, "Run 2 must skip recordAutoReship when cancelOnlyPendingSync is true");
+    assert.equal(cancelCalls, 1, "Run 2 must skip cancelScheduledPickup when cancelOnlyPendingSync is true");
+    assert.equal(cancelOnlyCalls, 2);
+    assert.equal(importCalls, 0);
+    assert.equal(loadDispatchCheckpoints(retryWal).length, 0);
+
+    // 2. Non-fatal cancelScheduledPickup exception fails closed without importing T2
+    const throwWal = path.join(tmpDir, "cancel-throw.json");
+    upsertDispatchCheckpoint(throwWal, {
+      checkpointKey: "reship:pkg_throw",
+      packageId: "pkg_throw",
+      weaverId: "usr_w_1",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["695300002001"],
+      status: "pending_waybill_upload",
+      trackingNos: ["T2_MAYBE"],
+      waybills: [{ externalOrderId: "695300002001", trackingNo: "T2_MAYBE", carrierCode: "zto" }],
+      updatedAt: T0,
+    });
+    let throwImports = 0;
+    await assert.rejects(
+      () =>
+        reconcilePendingDispatchWalCore({
+          walPath: throwWal,
+          forceReconcile: false,
+          nowFn: () => T0 + 5_000,
+          cloud: makeMockCloud({
+            "admin.recordAutoReship": () => {
+              throw new Error("[INVALID_STATE_TRANSITION] 存在进行中售后");
+            },
+            "admin.importDouyinLogistics": () => {
+              throwImports++;
+              return { pickupScheduledUpdated: 1 };
+            },
+          }),
+          captureParcelCenter: async () => makeParcelCapture([]),
+          assertMatchedParcelJson: (cap) => cap.responses,
+          cancelScheduledPickup: async () => {
+            throw new Error("PageEvaluationTimeoutError: 脚本执行超时");
+          },
+        }),
+      DispatchWalStuckError,
+    );
+    assert.equal(throwImports, 0);
+    assert.equal(loadDispatchCheckpoints(throwWal).length, 1);
+    assert.equal(loadDispatchCheckpoints(throwWal)[0]?.cancelOnlyPendingSync, undefined);
+
+    // 3. Mid-await replacement sharing the same checkpointKey is preserved by fingerprint
+    const replaceWal = path.join(tmpDir, "same-key-replace.json");
+    upsertDispatchCheckpoint(replaceWal, {
+      checkpointKey: "reship:pkg_replace",
+      packageId: "pkg_replace",
+      weaverId: "usr_w_1",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["ORD_REP_1"],
+      status: "pending_waybill_upload",
+      trackingNos: ["T2_OLD"],
+      waybills: [{ externalOrderId: "ORD_REP_1", trackingNo: "T2_OLD", carrierCode: "zto" }],
+      updatedAt: T0,
+    });
+    await reconcilePendingDispatchWalCore({
+      walPath: replaceWal,
+      forceReconcile: false,
+      nowFn: () => T0 + 5_000,
+      cloud: makeMockCloud({
+        "admin.recordAutoReship": () => {
+          upsertDispatchCheckpoint(replaceWal, {
+            checkpointKey: "reship:pkg_replace",
+            packageId: "pkg_replace",
+            weaverId: "usr_w_1",
+            weaverNo: "ZJ001",
+            targetOrderIds: ["ORD_REP_1", "ORD_REP_2"],
+            status: "submitting",
+            trackingNos: ["T3_NEW"],
+            updatedAt: T0 + 2_000,
+          });
+          return { ok: true };
+        },
+      }),
+      captureParcelCenter: async () => makeParcelCapture([]),
+      assertMatchedParcelJson: (cap) => cap.responses,
+    });
+    assert.deepEqual(loadDispatchCheckpoints(replaceWal).map((c) => c.trackingNos), [["T3_NEW"]]);
+
+    // 4. Duplicate orderId where one reship fails 500 keeps the failed checkpoint and throws DispatchWalStuckError
+    const dupWal = path.join(tmpDir, "dup-oid.json");
+    upsertDispatchCheckpoint(dupWal, {
+      checkpointKey: "reship:pkg_dup_a",
+      packageId: "pkg_dup_a",
+      weaverId: "usr_w_1",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["ORD_DUP"],
+      status: "pending_waybill_upload",
+      trackingNos: ["T2_DUP_A"],
+      waybills: [{ externalOrderId: "ORD_DUP", trackingNo: "T2_DUP_A", carrierCode: "zto" }],
+      updatedAt: T0,
+    });
+    upsertDispatchCheckpoint(dupWal, {
+      checkpointKey: "reship:pkg_dup_b",
+      packageId: "pkg_dup_b",
+      weaverId: "usr_w_1",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["ORD_DUP"],
+      status: "pending_waybill_upload",
+      trackingNos: ["T2_DUP_B"],
+      waybills: [{ externalOrderId: "ORD_DUP", trackingNo: "T2_DUP_B", carrierCode: "zto" }],
+      updatedAt: T0 + 1,
+    });
+    await assert.rejects(
+      () =>
+        reconcilePendingDispatchWalCore({
+          walPath: dupWal,
+          forceReconcile: false,
+          nowFn: () => T0 + 5_000,
+          cloud: makeMockCloud({
+            "admin.recordAutoReship": (p) => {
+              if (p.packageId === "pkg_dup_b") throw new Error("[INTERNAL_SERVER_ERROR] 500 DB down");
+              return { ok: true };
+            },
+          }),
+          captureParcelCenter: async () => makeParcelCapture([]),
+          assertMatchedParcelJson: (cap) => cap.responses,
+        }),
+      DispatchWalStuckError,
+    );
+    assert.deepEqual(loadDispatchCheckpoints(dupWal).map((c) => c.packageId), ["pkg_dup_b"]);
+
+    // 5. Embedded tokens inside INTERNAL_SERVER_ERROR and missing-route NOT_FOUND stay fail-closed
+    for (const [label, errMsg] of [
+      ["embedded_not_found", "[INTERNAL_SERVER_ERROR] 500 [NOT_FOUND] upstream"],
+      ["embedded_ist", "[INTERNAL_SERVER_ERROR] 500 [INVALID_STATE_TRANSITION] 状态已变更"],
+      ["missing_action", "[NOT_FOUND] Unknown cloud action: admin.recordAutoReshipCancelOnly"],
+    ] as const) {
+      const walPath = path.join(tmpDir, `${label}.json`);
+      upsertDispatchCheckpoint(walPath, {
+        checkpointKey: `reship:pkg_${label}`,
+        packageId: `pkg_${label}`,
+        weaverId: "usr_w_1",
+        weaverNo: "ZJ001",
+        targetOrderIds: ["695300005001"],
+        status: "pending_waybill_upload",
+        trackingNos: ["T2_ERR"],
+        waybills: [{ externalOrderId: "695300005001", trackingNo: "T2_ERR", carrierCode: "zto" }],
+        updatedAt: T0,
+      });
+      await assert.rejects(
+        () =>
+          reconcilePendingDispatchWalCore({
+            walPath,
+            forceReconcile: false,
+            nowFn: () => T0 + 5_000,
+            cloud: makeMockCloud({
+              "admin.recordAutoReship": () => {
+                throw new Error("[INVALID_STATE_TRANSITION] 存在进行中售后");
+              },
+              "admin.recordAutoReshipCancelOnly": () => {
+                throw new Error(errMsg);
+              },
+            }),
+            captureParcelCenter: async () => makeParcelCapture([]),
+            assertMatchedParcelJson: (cap) => cap.responses,
+            cancelScheduledPickup: async () => ({ outcome: "cancelled", detail: "已取消" }),
+          }),
+        DispatchWalStuckError,
+        `${label} must stay fail-closed`,
+      );
+      assert.equal(loadDispatchCheckpoints(walPath).length, 1);
+    }
+  });
+});

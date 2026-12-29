@@ -1068,7 +1068,11 @@ test("BP14-D1 (D3A-02): loadDispatchCheckpoints rejects corrupt fields strictly 
       ["empty_previousTrackingNo", { ...base, previousTrackingNo: "  " }],
       ["nonstring_previousTrackingNo", { ...base, previousTrackingNo: 42 }],
       ["empty_checkpointKey", { ...base, checkpointKey: "" }],
+      ["bare_reship_checkpointKey", { ...base, checkpointKey: "reship:" }],
       ["oversized_checkpointKey", { ...base, checkpointKey: "x".repeat(257) }],
+      ["float_updatedAt", { ...base, updatedAt: 1.5 }],
+      ["unsafe_updatedAt", { ...base, updatedAt: Number.MAX_SAFE_INTEGER + 100 }],
+      ["bad_cancelOnlyPendingSync", { ...base, cancelOnlyPendingSync: false }],
     ];
     for (const [label, record] of badRecords) {
       const walPath = path.join(dir, `${label}.json`);
@@ -1076,7 +1080,57 @@ test("BP14-D1 (D3A-02): loadDispatchCheckpoints rejects corrupt fields strictly 
       assert.throws(() => loadDispatchCheckpoints(walPath), DispatchWalStuckError, `${label} must fail closed`);
     }
 
-    const goodPath = path.join(dir, "good.json");
+    // Sparse arrays bypass .every(); verify parseDispatchCheckpoint rejects them directly.
+    const sparseOrderIds: string[] = [];
+    sparseOrderIds.length = 1;
+    const sparsePath = path.join(dir, "sparse-direct.json");
+    assert.equal(loadDispatchCheckpoints(sparsePath).length, 0);
+    assert.throws(
+      () =>
+        upsertDispatchCheckpoint(sparsePath, {
+          weaverId: "usr_w1",
+          weaverNo: "ZJ26101",
+          targetOrderIds: sparseOrderIds,
+          status: "submitting",
+          updatedAt: 1_764_200_000_000,
+        }),
+      DispatchWalStuckError,
+    );
+    assert.throws(
+      () =>
+        upsertDispatchCheckpoint(sparsePath, {
+          weaverId: "usr_w1",
+          weaverNo: "ZJ26101",
+          targetOrderIds: ["6948220000000000060"],
+          status: "submitting",
+          failedCarrierCode: "   ",
+          updatedAt: 1_764_200_000_000,
+        }),
+      DispatchWalStuckError,
+    );
+    assert.equal(fs.existsSync(sparsePath), false, "rejected upsert must not create/poison WAL file");
+
+    const trimmedPath = path.join(dir, "trimmed.json");
+    fs.writeFileSync(
+      trimmedPath,
+      JSON.stringify([
+        {
+          ...base,
+          weaverId: " usr_w1 ",
+          weaverNo: " ZJ26101 ",
+          targetOrderIds: [" 6948220000000000060 "],
+          checkpointKey: " reship:pkg_good ",
+          packageId: " pkg_good ",
+          failedCarrierCode: " yunda ",
+          previousTrackingNo: " T1_OLD_GOOD ",
+          trackingNos: [" T2_NEW_GOOD "],
+          waybills: [{ externalOrderId: " 6948220000000000060 ", trackingNo: " T2_NEW_GOOD ", carrierCode: " zto " }],
+          parentOrderIdByTarget: { " 6948220000000000060_1 ": " 6948220000000000060 " },
+          cancelOnlyPendingSync: true,
+        },
+      ]),
+      "utf8",
+    );
     const goodRecord = {
       ...base,
       checkpointKey: "reship:pkg_good",
@@ -1086,8 +1140,8 @@ test("BP14-D1 (D3A-02): loadDispatchCheckpoints rejects corrupt fields strictly 
       trackingNos: ["T2_NEW_GOOD"],
       waybills: [{ externalOrderId: "6948220000000000060", trackingNo: "T2_NEW_GOOD", carrierCode: "zto" }],
       parentOrderIdByTarget: { "6948220000000000060_1": "6948220000000000060" },
+      cancelOnlyPendingSync: true,
     };
-    fs.writeFileSync(goodPath, JSON.stringify([goodRecord]), "utf8");
-    assert.deepEqual(loadDispatchCheckpoints(goodPath), [goodRecord]);
+    assert.deepEqual(loadDispatchCheckpoints(trimmedPath), [goodRecord]);
   });
 });
