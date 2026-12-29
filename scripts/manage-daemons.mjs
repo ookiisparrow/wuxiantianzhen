@@ -435,11 +435,14 @@ export async function rollbackWorkstationRelease(opts = {}) {
   return { ok: true, dryRun: false, releaseId: targetReleaseId, targetDir, currentLink, previousTarget, drain };
 }
 
-function selectTargets(raw, action = "status") {
+export function selectTargets(raw, action = "status", opts = {}) {
+  const warn = opts.warn ?? console.warn;
   if (!raw || raw === "all") {
-    return action === "status" || action === "uninstall"
-      ? [SERVICES.workstation, SERVICES.admin, SERVICES.sentinel]
-      : [SERVICES.workstation, SERVICES.admin];
+    if (action === "status" || action === "uninstall") {
+      return [SERVICES.workstation, SERVICES.admin, SERVICES.sentinel];
+    }
+    warn(`[daemon] WARNING: "${action} all" 默认跳过可选定时任务 sentinel（避免未配置备店或非计划时段触发探测）；如需操作请显式执行 "${action} sentinel"`);
+    return [SERVICES.workstation, SERVICES.admin];
   }
   if (raw === "workstation" || raw === "admin" || raw === "sentinel") return [SERVICES[raw]];
   throw new Error(`未知目标 "${raw}"，可选：all | workstation | admin | sentinel`);

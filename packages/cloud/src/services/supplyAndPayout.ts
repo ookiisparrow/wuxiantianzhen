@@ -337,15 +337,26 @@ export async function exportSupplierCsvAndMarkDispatched(
     ? await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed", weekKey: { $in: weekVariants } })
     : await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed" }, (c) => normalizeWeekKey(c.weekKey) === normalizedWeekKey);
   if (claims.length === 0) return { ...buildSupplierYarnCsv(baseBatchId, [], new Map(), new Map()), skippedMissingAddressClaimIds: [] };
-  const exportBatchId = await allocateSameDayBatchId(baseBatchId, async (c) => !(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(c))));
   const [addrMap, weaverMap] = await loadClaimAddressAndWeaverMaps(db, claims);
   const eligibleClaims: YarnClaimDoc[] = [], skippedMissingAddressClaimIds: string[] = [];
   for (const c of claims) (addrMap.has(c.sendAddrId) ? eligibleClaims.push(c) : skippedMissingAddressClaimIds.push(c._id));
+  if (eligibleClaims.length === 0) return { ...buildSupplierYarnCsv(baseBatchId, [], addrMap, weaverMap), skippedMissingAddressClaimIds };
+  let exportBatchId: string | undefined;
+  for (let seq = 1; seq <= 100; seq++) {
+    const candidate = seq === 1 ? baseBatchId : `${baseBatchId}_${seq}`;
+    const initPayload = { exportBatchId: candidate, weekKey: normalizedWeekKey, claimIds: [] as string[], skippedMissingAddressClaimIds, createdAt: now };
+    if ((await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: yarnExportManifestId(candidate), kind: YARN_EXPORT_MANIFEST_KIND, ...initPayload, value: initPayload, updatedAt: now,
+    })).inserted) { exportBatchId = candidate; break; }
+  }
+  if (!exportBatchId) throw new AppError(ERROR_CODES.CAS_CONFLICT, `同日线材导出批次号冲突过多：${baseBatchId}`);
   const movedFlags = await runBounded(eligibleClaims, BATCH_CONCURRENCY, async (claim) => (await transitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "dispatched", { exportBatchId }, now)).moved);
   const movedClaims = eligibleClaims.filter((_, idx) => movedFlags[idx]);
   if (movedClaims.length > 0) {
     const manifestPayload = { exportBatchId, weekKey: normalizedWeekKey, claimIds: movedClaims.map((c) => c._id), skippedMissingAddressClaimIds, createdAt: now };
     await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: yarnExportManifestId(exportBatchId), kind: YARN_EXPORT_MANIFEST_KIND, ...manifestPayload, value: manifestPayload, updatedAt: now });
+  } else {
+    await db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId));
   }
   return { ...buildSupplierYarnCsv(exportBatchId, movedClaims, addrMap, weaverMap), skippedMissingAddressClaimIds };
 }

@@ -60,13 +60,14 @@ export async function submitTicket(
   return doc;
 }
 export async function listTickets(
-  db: DbAdapter, filter: { userId?: string; status?: TicketStatus; role?: "buyer" | "weaver"; limit?: number } = {},
+  db: DbAdapter, filter: { userId?: string; status?: TicketStatus; role?: "buyer" | "weaver"; includeInternalAlerts?: boolean; limit?: number } = {},
 ): Promise<TicketDoc[]> {
   const status = filter.status !== undefined ? requireEnum(filter.status, "status", TICKET_STATUSES) : undefined;
   const role = filter.role !== undefined ? requireEnum(filter.role, "role", TICKET_ROLES) : undefined;
   if (filter.userId !== undefined && typeof filter.userId !== "string") throw valErr("参数 userId 须为字符串");
+  if (filter.includeInternalAlerts !== undefined && typeof filter.includeInternalAlerts !== "boolean") throw valErr("参数 includeInternalAlerts 须为布尔值");
   const max = clampLimit(filter.limit);
-  const refine = role !== undefined ? (t: TicketDoc) => t.alertSeverity === undefined : undefined;
+  const refine = filter.includeInternalAlerts === true ? undefined : (t: TicketDoc) => t.alertSeverity === undefined;
   const query = (q: Record<string, unknown>, limit: number) =>
     db.findWhere<TicketDoc>(C.TICKETS, q, refine, { orderBy: { field: "createdAt", direction: "desc" }, limit });
   if (status !== undefined) return query({ userId: filter.userId, status, role }, max);
