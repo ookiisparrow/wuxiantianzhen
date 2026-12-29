@@ -45,31 +45,70 @@ export function isMpSellableStockWeaver(w: UserDoc | undefined, nowUtcMs: number
     !(w.restDays ?? []).includes(formatCstYmd(nowUtcMs)) && (w.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE;
 }
 
+const unwrapSettled = <T>(res: PromiseSettledResult<T>): T => {
+  if (res.status === "rejected") throw res.reason;
+  return res.value;
+};
+
 async function evaluateProductSellability(
   db: DbAdapter, prod: ProductDoc, params: { buyerUserId?: string; qty: number; mpHorizonDays?: number; nowUtcMs: number },
-): Promise<ProductSellabilityResult> {
-  const rawStocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: prod.skuCode, availableQty: { $gt: 0 } }, (s) => s.weaverId !== params.buyerUserId);
-  const stockWeaverMap = rawStocks.length > 0 ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, rawStocks.map((s) => s.weaverId)) : new Map<string, UserDoc>();
+): Promise<{ result: ProductSellabilityResult; stockWeaverMap: Map<string, UserDoc> }> {
+  if (prod.saleType === "ready_stock") {
+    const rawStocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: prod.skuCode, availableQty: { $gt: 0 } }, (s) => s.weaverId !== params.buyerUserId);
+    if (rawStocks.length === 0) {
+      return {
+        result: evaluateStyleSellabilityBatch({
+          products: [prod], styleMap: new Map(), weavers: [], inFlightPkgs: [], stocks: [], enrollments: [],
+          buyerUserId: params.buyerUserId, qty: params.qty, horizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs,
+        })[prod._id]!,
+        stockWeaverMap: new Map<string, UserDoc>(),
+      };
+    }
+    const [stockWeaverRes, makingPkgsRes] = await Promise.allSettled([
+      getManyByIds<UserDoc>(db, COLLECTIONS.USERS, rawStocks.map((s) => s.weaverId)),
+      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "making", queueSeq: 1 }),
+    ]);
+    const stockWeaverMap = unwrapSettled(stockWeaverRes);
+    const stocks = rawStocks.filter((s) => isMpSellableStockWeaver(stockWeaverMap.get(s.weaverId), params.nowUtcMs, params.buyerUserId));
+    return {
+      result: evaluateStyleSellabilityBatch({
+        products: [prod], styleMap: new Map(),
+        weavers: stocks.length > 0 ? [...stockWeaverMap.values()].filter((u) => u._id !== params.buyerUserId && (u.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE) : [],
+        inFlightPkgs: stocks.length > 0 ? unwrapSettled(makingPkgsRes) : [], stocks, enrollments: [],
+        buyerUserId: params.buyerUserId, qty: params.qty, horizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs,
+      })[prod._id]!,
+      stockWeaverMap,
+    };
+  }
+  const [rawStocksRes, styleRes, activeWeaversRes, preSealPkgsRes] = await Promise.allSettled([
+    db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: prod.skuCode, availableQty: { $gt: 0 } }, (s) => s.weaverId !== params.buyerUserId),
+    db.get<StyleDoc>(COLLECTIONS.STYLES, prod.skuCode),
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }, (u) => u._id !== params.buyerUserId),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
+  ]);
+  const rawStocks = unwrapSettled(rawStocksRes);
+  const style = unwrapSettled(styleRes);
+  const activeWeavers = activeWeaversRes.status === "fulfilled" ? activeWeaversRes.value : [];
+  const stockWeaverMap = new Map<string, UserDoc>(activeWeavers.map((u) => [u._id, u]));
+  const missingStockWeaverIds = rawStocks.map((s) => s.weaverId).filter((id) => id && !stockWeaverMap.has(id));
+  const needsCap = Boolean(style && style.status === "active" && Number.isSafeInteger(style.standardMin * params.qty) && style.standardMin * params.qty > 0);
+  if (needsCap && activeWeaversRes.status === "rejected") throw activeWeaversRes.reason;
+  const [missingWeaverMap, enrollments] = await Promise.all([
+    missingStockWeaverIds.length > 0 ? getManyByIds<UserDoc>(db, COLLECTIONS.USERS, missingStockWeaverIds) : Promise.resolve(null),
+    needsCap && style!.requiresEnrollment ? db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { skuCode: style!._id, status: "certified" }) : Promise.resolve([] as StyleEnrollmentDoc[]),
+  ]);
+  if (missingWeaverMap) for (const [id, w] of missingWeaverMap) stockWeaverMap.set(id, w);
   const stocks = rawStocks.filter((s) => isMpSellableStockWeaver(stockWeaverMap.get(s.weaverId), params.nowUtcMs, params.buyerUserId));
-  const style = prod.saleType === "ready_stock" ? null : await db.get<StyleDoc>(COLLECTIONS.STYLES, prod.skuCode);
-  const needsCap = prod.saleType !== "ready_stock" && Boolean(style && style.status === "active" && Number.isSafeInteger(style.standardMin * params.qty) && style.standardMin * params.qty > 0);
-  const [rawWeavers, inFlightPkgs, enrollments] = needsCap
-    ? await Promise.all([
-        db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }, (u) => u._id !== params.buyerUserId),
-        db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
-        style!.requiresEnrollment ? db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { skuCode: style!._id, status: "certified" }) : Promise.resolve([] as StyleEnrollmentDoc[]),
-      ])
-    : stocks.length > 0
-      ? [
-          [...stockWeaverMap.values()].filter((u) => u._id !== params.buyerUserId),
-          await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "making", queueSeq: 1 }),
-          [] as StyleEnrollmentDoc[],
-        ]
-      : [[] as UserDoc[], [] as OrderPackageDoc[], [] as StyleEnrollmentDoc[]];
-  return evaluateStyleSellabilityBatch({
-    products: [prod], styleMap: style ? new Map([[style._id, style]]) : new Map(), weavers: rawWeavers.filter((u) => (u.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE),
-    inFlightPkgs, stocks, enrollments, buyerUserId: params.buyerUserId, qty: params.qty, horizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs,
-  })[prod._id]!;
+  const rawWeavers = needsCap ? activeWeavers : (stocks.length > 0 ? [...stockWeaverMap.values()].filter((u) => u._id !== params.buyerUserId) : []);
+  return {
+    result: evaluateStyleSellabilityBatch({
+      products: [prod], styleMap: style ? new Map([[style._id, style]]) : new Map(),
+      weavers: rawWeavers.filter((u) => (u.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE),
+      inFlightPkgs: needsCap || stocks.length > 0 ? unwrapSettled(preSealPkgsRes) : [],
+      stocks, enrollments, buyerUserId: params.buyerUserId, qty: params.qty, horizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs,
+    })[prod._id]!,
+    stockWeaverMap,
+  };
 }
 
 const orderPaymentId = (ord: Pick<OrderDoc, "_id" | "paymentId">) => ord.paymentId ?? paymentId(ord._id);
@@ -89,13 +128,13 @@ async function findExistingMpPackageOrThrow(db: DbAdapter, orderId: string, dete
 }
 
 export async function checkProductSellability(
-  db: DbAdapter, params: { productId: string; buyerUserId?: string; qty?: number; mpHorizonDays?: number; nowUtcMs?: number },
+  db: DbAdapter, params: { productId: string; buyerUserId?: string; qty?: number; mpHorizonDays?: number; nowUtcMs?: number; product?: ProductDoc | null },
 ): Promise<{ sellable: boolean; availableReadyUnits: number; reason?: "temporarily_sold_out" | "off_sale" }> {
   const qty = params.qty ?? 1;
   if (!Number.isInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "购买数量须为正整数");
-  const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId));
+  const prod = params.product !== undefined ? params.product : await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId));
   if (!prod || !prod.isOnSale) return { sellable: false, availableReadyUnits: 0, reason: "off_sale" };
-  const res = await evaluateProductSellability(db, prod, { buyerUserId: params.buyerUserId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs ?? Date.now() });
+  const { result: res } = await evaluateProductSellability(db, prod, { buyerUserId: params.buyerUserId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs ?? Date.now() });
   return { sellable: res.sellable, availableReadyUnits: res.availableReadyUnits, ...(res.reason ? { reason: res.reason } : {}) };
 }
 
@@ -107,42 +146,46 @@ export async function createMpBuyerOrder(
   if (!Number.isInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "购买数量须为正整数");
   const cleanIdem = params.idempotencyKey?.trim();
   const ordId = cleanIdem ? asOrderId(`ord_idem_${crypto.createHash("sha256").update(`${params.buyerUserId}::${cleanIdem}`).digest("hex").slice(0, 20)}`) : newOrderId();
+  const buyerId = asUserId(params.buyerUserId);
+  const cleanPreferredCode = params.preferredWeaverShortCode?.trim().toUpperCase() || undefined;
+  const shouldLookupPreferred = Boolean(cleanPreferredCode && isValidWeaverShortCode(cleanPreferredCode));
+  const [existingOrdRes, prodRes, addrRes, buyerUserRes, matchedWeaverRes] = await Promise.allSettled([
+    cleanIdem ? db.get<OrderDoc>(COLLECTIONS.ORDERS, ordId) : Promise.resolve(null),
+    Promise.resolve().then(() => db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId))),
+    Promise.resolve().then(() => db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(params.receiverAddrId))),
+    db.get<UserDoc>(COLLECTIONS.USERS, buyerId),
+    shouldLookupPreferred ? db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: cleanPreferredCode }, undefined, { limit: 1 }) : Promise.resolve([] as UserDoc[]),
+  ]);
+  const existingOrd = unwrapSettled(existingOrdRes);
   let reopeningClosedOrder = false;
-  if (cleanIdem) {
-    const existingOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
-    if (existingOrd) {
-      if (existingOrd.buyerUserId !== params.buyerUserId) throw new AppError(ERROR_CODES.FORBIDDEN, "幂等单号归属不匹配");
-      assertMpChannel(existingOrd.channel, "小程序下单");
-      if (existingOrd.status === "paid" || existingOrd.status === "fulfilled" || existingOrd.status === "refunding" || existingOrd.status === "refunded") {
-        throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成支付或处理，请勿重复下单");
-      }
-      if (existingOrd.status === "unpaid") {
-        const existingPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(existingOrd));
-        if (existingPay?.status === "paid") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成支付或处理，请勿重复下单");
-        if (existingPay?.status === "init") return { order: existingOrd, payment: existingPay, ...(existingOrd.reservedStockDocId ? { reservedStockDocId: existingOrd.reservedStockDocId } : {}), timeExpireIso: new Date(Math.max(existingOrd.createdAt + STOCK_RESERVE_TTL_MS, now + STOCK_RESERVE_TTL_MS)).toISOString(), reused: true };
-        throw new AppError(ERROR_CODES.CAS_CONFLICT, "原待支付订单支付单状态异常，请刷新重试");
-      } else if (existingOrd.status === "closed") {
-        reopeningClosedOrder = true;
-      }
+  if (existingOrd) {
+    if (existingOrd.buyerUserId !== params.buyerUserId) throw new AppError(ERROR_CODES.FORBIDDEN, "幂等单号归属不匹配");
+    assertMpChannel(existingOrd.channel, "小程序下单");
+    if (existingOrd.status === "paid" || existingOrd.status === "fulfilled" || existingOrd.status === "refunding" || existingOrd.status === "refunded") {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成支付或处理，请勿重复下单");
+    }
+    if (existingOrd.status === "unpaid") {
+      const existingPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(existingOrd));
+      if (existingPay?.status === "paid") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成支付或处理，请勿重复下单");
+      if (existingPay?.status === "init") return { order: existingOrd, payment: existingPay, ...(existingOrd.reservedStockDocId ? { reservedStockDocId: existingOrd.reservedStockDocId } : {}), timeExpireIso: new Date(Math.max(existingOrd.createdAt + STOCK_RESERVE_TTL_MS, now + STOCK_RESERVE_TTL_MS)).toISOString(), reused: true };
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "原待支付订单支付单状态异常，请刷新重试");
+    } else if (existingOrd.status === "closed") {
+      reopeningClosedOrder = true;
     }
   }
-  const buyerId = asUserId(params.buyerUserId);
-  const [prod, addr, buyerUser] = await Promise.all([
-    db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId)),
-    db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(params.receiverAddrId)),
-    db.get<UserDoc>(COLLECTIONS.USERS, buyerId),
-  ]);
+  const prod = unwrapSettled(prodRes);
   if (!prod || !prod.isOnSale) throw new AppError(ERROR_CODES.NOT_FOUND, "商品不存在或已下架");
+  const addr = unwrapSettled(addrRes);
   if (!addr || addr.ownerUserId !== buyerId || addr.type !== "buyer_recv") throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效");
-  const cleanPreferredCode = params.preferredWeaverShortCode?.trim().toUpperCase() || undefined;
   let preferredWeaverId: UserId | undefined;
   if (cleanPreferredCode) {
-    if (!isValidWeaverShortCode(cleanPreferredCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "手艺人短码格式无效，须为 7 位永久短码");
-    const matchedWeaver = (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: cleanPreferredCode }, undefined, { limit: 1 }))[0];
+    if (!shouldLookupPreferred) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "手艺人短码格式无效，须为 7 位永久短码");
+    const matchedWeaver = unwrapSettled(matchedWeaverRes)[0];
     if (!matchedWeaver) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到短码为 ${cleanPreferredCode} 的手艺人`);
     preferredWeaverId = matchedWeaver._id;
   }
-  const check = await evaluateProductSellability(db, prod, { buyerUserId: buyerId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: now });
+  const buyerUser = unwrapSettled(buyerUserRes);
+  const { result: check, stockWeaverMap } = await evaluateProductSellability(db, prod, { buyerUserId: buyerId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: now });
   if (!check.sellable) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "当前产能已满，暂时售罄，可预约到货提醒");
   const totalPaid = addFen(prod.buyerShipFeeFen, mulFen(prod.priceFen, qty)), payId = paymentId(ordId), timeExpireIso = new Date(now + STOCK_RESERVE_TTL_MS).toISOString();
   const paymentDoc: PaymentDoc = { _id: payId, orderId: ordId, buyerUserId: buyerId, ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), mchId: params.mchId, outTradeNo: `WXTZ_${ordId}`, amountFen: totalPaid, status: "init" };
@@ -153,12 +196,9 @@ export async function createMpBuyerOrder(
   const buyerTokens = buildBuyerAntiSelfTokens({ buyerPhone: buyerUser?.phone, address: addr });
   if (stockCandidates.length > 0 && buyerTokens.length > 0) {
     const candWeaverIds = [...new Set(stockCandidates.map((s) => s.weaverId))];
-    const [candWeavers, candAddrs] = await Promise.all([
-      getManyByIds<UserDoc>(db, COLLECTIONS.USERS, candWeaverIds),
-      findWhereChunked<AddressDoc>(db, COLLECTIONS.ADDRESSES, "ownerUserId", candWeaverIds, { type: "weaver_send" }),
-    ]);
+    const candAddrs = await findWhereChunked<AddressDoc>(db, COLLECTIONS.ADDRESSES, "ownerUserId", candWeaverIds, { type: "weaver_send" });
     stockCandidates = stockCandidates.filter((s) => {
-      const w = candWeavers.get(s.weaverId);
+      const w = stockWeaverMap.get(s.weaverId);
       if (!w) return true;
       return !hasAntiSelfTokenOverlap(buildWeaverAntiSelfTokens(w, candAddrs.filter((a) => a.ownerUserId === w._id)), buyerTokens);
     });
