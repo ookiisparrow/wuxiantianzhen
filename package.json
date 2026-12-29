@@ -31,7 +31,7 @@
     "release:rollback": "node scripts/release-rollback.mjs",
     "release:governor": "node scripts/release-governor.mjs",
     "probe:post-deploy": "node scripts/post-deploy-probe.mjs",
-    "typecheck": "node scripts/link-workspaces.mjs && tsc -p tsconfig.json --noEmit && tsc -p packages/admin/tsconfig.json --noEmit && tsc -p packages/mp-buyer/tsconfig.json --noEmit && tsc -p packages/mp-weaver/tsconfig.json --noEmit && tsc -p packages/workstation/tsconfig.json --noEmit && tsc -p packages/workstation/tsconfig.inpage.json --noEmit",
+    "typecheck": "node scripts/link-workspaces.mjs && tsc -p tsconfig.json --noEmit && tsc -p packages/admin/tsconfig.json --noEmit && tsc -p packages/mp-buyer/tsconfig.json --noEmit && tsc -p packages/mp-weaver/tsconfig.json --noEmit && tsc -p packages/workstation/tsconfig.json --noEmit && tsc -p packages/workstation/tsconfig.inpage.json --noEmit && tsc -p packages/mp-buyer/tsconfig.test.json --noEmit && tsc -p packages/mp-weaver/tsconfig.test.json --noEmit",
     "check:indexes": "node scripts/link-workspaces.mjs && node scripts/ensure-indexes.mjs --check",
     "check:html-preview": "node scripts/check-html-preview.mjs --changed",
     "build:admin": "node scripts/build-admin-dist.mjs",

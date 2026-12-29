@@ -17,7 +17,7 @@
       "id": "BP13-01",
       "title": "门禁接线补齐、自耗测试去重、小程序单测类型检查与洞察转卡Schema对齐",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [],
@@ -52,7 +52,10 @@
       "branch": "refactor/bp13-01-wire-gates-and-dedup-self-burn",
       "requiresHumanGate": false,
       "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-01",
-      "acceptanceSummary": "在 stateful_conformance.test.ts CmdWatchdogSweep 断言 res.data.errors === undefined；修复 scripts/blueprint/test_planner.py:2031,2034 _check_run_budget(0.0, ...) 改为基于 time.monotonic() 消除宿主机长开机时长误报，并将 test:blueprint 接入 verify-receipt.mjs REQUIRED_VERIFY_STEPS（保持 audit:bypass-range 为第 14 道末位门禁）及同步更新 REVIEW_POLICY.md/AGENTS.md/planner.py/wave2c_t13；在 bypass-range.mjs 新增 --list-cases --json 快查并将 T13.3 与 T16.3 改为注册清单全检 + 定向 --case 实跑以消除 npm test 内重复跑 2 次全量靶场；抽出 workstation __tests__/_archGuardHelpers.ts 使 architecture-guards.test.ts 仅执行 1 次；修复 mp-buyer/__tests__/utils.test.ts:133 TS2352，新增 mp-buyer/mp-weaver tsconfig.test.json 接入 typecheck（严禁污染生产小程序 tsconfig.json）；修复 stitch-intake-insights.mjs 导出合法清单并通过 planner.validate_manifest() 零报错。"
+      "acceptanceSummary": "在 stateful_conformance.test.ts CmdWatchdogSweep 断言 res.data.errors === undefined；修复 scripts/blueprint/test_planner.py:2031,2034 _check_run_budget(0.0, ...) 改为基于 time.monotonic() 消除宿主机长开机时长误报，并将 test:blueprint 接入 verify-receipt.mjs REQUIRED_VERIFY_STEPS（保持 audit:bypass-range 为第 14 道末位门禁）及同步更新 REVIEW_POLICY.md/AGENTS.md/planner.py/wave2c_t13；在 bypass-range.mjs 新增 --list-cases --json 快查并将 T13.3 与 T16.3 改为注册清单全检 + 定向 --case 实跑以消除 npm test 内重复跑 2 次全量靶场；抽出 workstation __tests__/_archGuardHelpers.ts 使 architecture-guards.test.ts 仅执行 1 次；修复 mp-buyer/__tests__/utils.test.ts:133 TS2352，新增 mp-buyer/mp-weaver tsconfig.test.json 接入 typecheck（严禁污染生产小程序 tsconfig.json）；修复 stitch-intake-insights.mjs 导出合法清单并通过 planner.validate_manifest() 零报错。",
+      "netProdLines": 423,
+      "cloudBundleBytes": 1001608,
+      "note": "netProdLines +423 (verify-receipt.mjs +1, bypass-range.mjs +134, stitch-intake-insights.mjs +272, mp-buyer/tsconfig.test.json +8, mp-weaver/tsconfig.test.json +8). dist/cloud/wxtz-api unchanged at 1,001,608 B (978.13 KiB, 557.87 KiB headroom vs 1,572,864 B); smoke:cloud OK (coldStartMs 0.53ms). Wired test:blueprint as gate 13 keeping audit:bypass-range as final gate 14, added --list-cases --json zero-sandbox audit, extracted workstation _archGuardHelpers.ts to deduplicate 4x test execution, added isolated mp-buyer/mp-weaver tsconfig.test.json typecheck, and aligned stitch-intake-insights.mjs with blueprint-manifest.schema.json and planner.validate_manifest()."
     },
     {
       "id": "BP13-02",

@@ -1603,7 +1603,7 @@ def render_card_prompt(
 
 验证、审查与合入：
 - {_render_profile_workflow_line(profile)}
-- 迭代期快检：改码与修测期间优先使用 `./scripts/with-node.sh npm run verify:fast -- {tests_cli}` 快速闭环；最终提交前只跑 1 次全量 `./scripts/with-node.sh npm run verify`（13 道门禁），并跑通 `./scripts/with-node.sh npm run build:cloud` 与 `./scripts/with-node.sh npm run smoke:cloud`。
+- 迭代期快检：改码与修测期间优先使用 `./scripts/with-node.sh npm run verify:fast -- {tests_cli}` 快速闭环；最终提交前只跑 1 次全量 `./scripts/with-node.sh npm run verify`（14 道门禁），并跑通 `./scripts/with-node.sh npm run build:cloud` 与 `./scripts/with-node.sh npm run smoke:cloud`。
 - 创建或查询 PR 时统一运行 `./scripts/with-node.sh gh ...`（自动优先 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`，避免本机插件 shim 触发 TLS 证书报错）。
 - {review_line}
 - 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。{conflict_note}

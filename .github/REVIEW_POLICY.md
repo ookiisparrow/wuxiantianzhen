@@ -24,10 +24,10 @@ Approve (`pass` or `warn`) when the PR leaves the codebase strictly healthier wi
 
 ## 4. Automated Gate Boundary
 
-`npm run verify` enforces 13 automated gates defined in `scripts/verify-receipt.mjs` (`REQUIRED_VERIFY_STEPS`):
+`npm run verify` enforces 14 automated gates defined in `scripts/verify-receipt.mjs` (`REQUIRED_VERIFY_STEPS`):
 
 - `guard:env`, `check:version`, `check:shared-browser`, `check:contract-compat`, `audit:ratchet`, `check:test-hygiene`, `check:formal-drift`
-- `lint`, `typecheck`, `check:indexes`, `check:html-preview`, `test`, `audit:bypass-range`
+- `lint`, `typecheck`, `check:indexes`, `check:html-preview`, `test`, `test:blueprint`, `audit:bypass-range`
 
 Do not emit formatting, lint, or TypeScript compile blockers that these gates already enforce.
 

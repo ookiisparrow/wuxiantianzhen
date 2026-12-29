@@ -5,13 +5,14 @@
  * per-file & per-rule diagnostic attribution and automatic isolated single-file fallback before marking RED.
  *
  * Usage:
- *   node scripts/audit/bypass-range.mjs [--case B01,B02] [--wave W1A] [--json] [--expect-all-red]
+ *   node scripts/audit/bypass-range.mjs [--case B01,B02] [--wave W1A] [--list-cases] [--json] [--expect-all-red]
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CONTRACT_COMPAT_BYPASS_PROBES } from "../check-contract-compat.mjs";
 import { isMainModule } from "../verify-receipt.mjs";
 import { evaluateFormalDrift } from "../formal/check-dispatch-reship.mjs";
 import { evaluateOrderSplitStockDrift } from "../formal/check-order-split-stock.mjs";
@@ -68,11 +69,14 @@ function parseArgs(argv) {
   let waveFilter = null;
   let asJson = false;
   let expectAllRed = false;
+  let listCases = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--json") {
       asJson = true;
+    } else if (arg === "--list-cases") {
+      listCases = true;
     } else if (arg === "--expect-all-red") {
       expectAllRed = true;
     } else if (arg === "--case" && i + 1 < argv.length) {
@@ -99,7 +103,10 @@ function parseArgs(argv) {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
-  return { caseFilter, waveFilter, asJson, expectAllRed };
+  if (listCases && expectAllRed) {
+    throw new Error("--list-cases cannot be combined with --expect-all-red");
+  }
+  return { caseFilter, waveFilter, asJson, expectAllRed, listCases };
 }
 
 function shouldSkipSyncRel(relPath) {
@@ -654,36 +661,37 @@ async function runPhaseP3Guards(sandboxDir, threadCap, legacyProbes, bucket) {
   // P3f: single combined node -e running all isolated runtime probes (B10/B11/B13/B17/B20/B23/B24/B25/B26/B28/B29..B32)
 }
 
+const EXPECTED_RUNTIME_KEYS = Object.freeze([
+  "B10::runtime_state_table_put_remove",
+  "B11::runtime_widened_unindexed_filter",
+  "B13::runtime_ledger_audit_immutability",
+  "B17::law3_detects_orphan_orderPackage",
+  "B17::inMemoryDb_blocks_orphan_on_write",
+  "B20::rt01_inMemoryDb_live_ref_mutation",
+  "B20::rt02_runtime_atomicTransitionStateDoc_cap",
+  "B20::rt14_parseEntityId_unsafe",
+  "B23::rt05_runtime_forged_tsa",
+  "B24::rt06_missing_required_and_null",
+  "B24::rt06_depth18_proto_rejected",
+  "B24::rt06_non_plain_date_and_nan",
+  "B24::rt06_proto_inherited_keys",
+  "B25::rt07_world_dup_active_orderId",
+  "B25::rt07_world_dup_weaver_account",
+  "B25::rt07_world_unbound_dup_bagQrCode",
+  "B25::rt07_world_nan_yarnPool_skipReplay",
+  "B25::rt07_wxCloud_insert_pkg_ship_parity",
+  "B26::rt09_evalInPage_rejects_string",
+  "B26::rt10_split_owner_rogue_token",
+  "B28::b41_router_authLevel_precheck",
+  ...W4_RUNTIME_KEYS,
+  ...P0_RUNTIME_KEYS,
+]);
+
 async function runPhaseP3Runtime(sandboxDir, threadCap, bucket) {
   const script = buildCombinedRuntimeScript(null);
   const rtRes = await runNodeAsync(sandboxDir, ["--input-type=module", "-e", script], { threadCap });
   const parsed = parseRuntimeBatchOutput(rtRes.output);
-  const expectedRuntimeKeys = [
-    "B10::runtime_state_table_put_remove",
-    "B11::runtime_widened_unindexed_filter",
-    "B13::runtime_ledger_audit_immutability",
-    "B17::law3_detects_orphan_orderPackage",
-    "B17::inMemoryDb_blocks_orphan_on_write",
-    "B20::rt01_inMemoryDb_live_ref_mutation",
-    "B20::rt02_runtime_atomicTransitionStateDoc_cap",
-    "B20::rt14_parseEntityId_unsafe",
-    "B23::rt05_runtime_forged_tsa",
-    "B24::rt06_missing_required_and_null",
-    "B24::rt06_depth18_proto_rejected",
-    "B24::rt06_non_plain_date_and_nan",
-    "B24::rt06_proto_inherited_keys",
-    "B25::rt07_world_dup_active_orderId",
-    "B25::rt07_world_dup_weaver_account",
-    "B25::rt07_world_unbound_dup_bagQrCode",
-    "B25::rt07_world_nan_yarnPool_skipReplay",
-    "B25::rt07_wxCloud_insert_pkg_ship_parity",
-    "B26::rt09_evalInPage_rejects_string",
-    "B26::rt10_split_owner_rogue_token",
-    "B28::b41_router_authLevel_precheck",
-    ...W4_RUNTIME_KEYS,
-    ...P0_RUNTIME_KEYS,
-  ];
-  for (const key of expectedRuntimeKeys) {
+  for (const key of EXPECTED_RUNTIME_KEYS) {
     const [caseId, subId] = key.split("::");
     const entry = parsed?.[key];
     if (entry) {
@@ -871,6 +879,109 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   };
 }
 
+function collectRegisteredSubVectors(waveFilter = null) {
+  const legacyProbes = buildLegacyProbes();
+  const rtProbes = buildRtProbes();
+  const w4Probes = buildW4Probes();
+  const p0Probes = buildP0Probes();
+  const bucket = new Map();
+  const addSub = (caseId, subId, subWave = null) => {
+    if (waveFilter && subWave && subWave !== waveFilter) return;
+    if (!bucket.has(caseId)) bucket.set(caseId, new Map());
+    if (!bucket.get(caseId).has(subId)) {
+      bucket.get(caseId).set(subId, { id: subId, wave: subWave, status: "REGISTERED" });
+    }
+  };
+  const probeGroups = [
+    ...legacyProbes.ratchet,
+    ...rtProbes.ratchet,
+    ...w4Probes.ratchet,
+    ...rtProbes.ratchetIsolated,
+    ...w4Probes.ratchetIsolated,
+    ...legacyProbes.oxlint,
+    ...rtProbes.oxlint,
+    ...w4Probes.oxlint,
+    ...rtProbes.testHygiene,
+    ...w4Probes.testHygiene,
+    ...legacyProbes.rootTscWrites,
+    ...rtProbes.rootTscWrites,
+    ...legacyProbes.b14Replaces,
+    ...w4Probes.rootTscReplaces,
+    ...legacyProbes.adminTsc,
+    ...rtProbes.adminTsc,
+    ...w4Probes.adminTsc,
+    ...legacyProbes.mpBuyerTsc,
+    ...legacyProbes.mpWeaverTsc,
+    ...legacyProbes.workstationTsc,
+    ...rtProbes.workstationTsc,
+    ...rtProbes.inpageTsc,
+    ...legacyProbes.b08Clock,
+    ...legacyProbes.formalDrift,
+    ...rtProbes.formalDrift,
+    ...w4Probes.formalDrift,
+    ...p0Probes.formalDrift,
+  ];
+  for (const p of probeGroups) {
+    addSub(p.caseId, p.subId, p.wave ?? null);
+  }
+  addSub("B09", "url_blinds_line_comment_strip");
+  addSub("B09", "mp_weaver_unbound_card_contradiction");
+  addSub("B26", "rt10_generic_transport_method_guard");
+  addSub("B26", "rt10_browser_session_alias_guard");
+  for (const [subId] of B31_ARCH_GUARD_SPECS) {
+    addSub("B31", subId);
+  }
+  for (const key of EXPECTED_RUNTIME_KEYS) {
+    const [caseId, subId] = key.split("::");
+    addSub(caseId, subId);
+  }
+  addSub("B18", "missing_formal_tools_fails_closed");
+  addSub("B38", "live_head_compat", "P0");
+  for (const p of CONTRACT_COMPAT_BYPASS_PROBES) {
+    addSub("B38", p.id, "P0");
+  }
+  return bucket;
+}
+
+export function listBypassRangeCases(opts = {}) {
+  const rootDir = opts.rootDir ?? ROOT;
+  const { caseFilter = null, waveFilter = null } = opts;
+  const allCases = buildAllCases(waveFilter);
+  const cases = allCases.filter((c) => {
+    if (caseFilter && !caseFilter.has(c.id)) return false;
+    if (waveFilter) {
+      if (c.matchWaves) return c.matchWaves.has(waveFilter);
+      return c.wave === waveFilter;
+    }
+    return true;
+  });
+  if (cases.length === 0) {
+    throw new Error("No bypass cases matched the provided filters");
+  }
+  const baseCommit = execFileSync("git", ["-C", rootDir, "rev-parse", "--short", "HEAD"], {
+    encoding: "utf8",
+  }).trim();
+  const bucket = collectRegisteredSubVectors(waveFilter);
+  const results = cases.map((c) => {
+    const subVectors = [...(bucket.get(c.id)?.values() ?? [])];
+    return {
+      id: c.id,
+      wave: waveFilter && c.matchWaves?.has(waveFilter) ? waveFilter : c.wave,
+      title: c.title,
+      status: subVectors.length > 0 ? "REGISTERED" : "EMPTY",
+      subVectors,
+      detail: `${subVectors.length} registered sub-vectors`,
+    };
+  });
+  return {
+    mode: "list-cases",
+    baseCommit,
+    waveFilter,
+    total: results.length,
+    cases: results,
+  };
+}
+
 export async function runBypassRange(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const { caseFilter = null, waveFilter = null } = opts;
@@ -928,6 +1039,29 @@ export async function runBypassRange(opts = {}) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.listCases) {
+    const report = listBypassRangeCases({
+      rootDir: ROOT,
+      caseFilter: opts.caseFilter,
+      waveFilter: opts.waveFilter,
+    });
+    if (opts.asJson) {
+      const payload = `${JSON.stringify(report, null, 2)}\n`;
+      await new Promise((resolve, reject) => {
+        process.stdout.write(payload, (err) => (err ? reject(err) : resolve()));
+      });
+    } else {
+      console.log(
+        `[bypass-range] list-cases base=${report.baseCommit}${report.waveFilter ? ` wave=${report.waveFilter}` : ""} -> ${report.total} registered cases`,
+      );
+      for (const c of report.cases) {
+        console.log(`  [${c.status}] ${c.id} (${c.wave}) ${c.title} — ${c.detail}`);
+      }
+    }
+    const allPopulated = report.cases.length > 0 && report.cases.every((c) => c.subVectors.length > 0);
+    process.exit(allPopulated ? 0 : 1);
+  }
+
   const report = await runBypassRange({
     rootDir: ROOT,
     caseFilter: opts.caseFilter,

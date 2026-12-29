@@ -537,26 +537,29 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
     };
     delete childEnv.NODE_TEST_CONTEXT;
 
-    const startedAt = performance.now();
-    const res = spawnSync(process.execPath, [BYPASS_RANGE_SCRIPT, "--json"], {
+    const listStartedAt = performance.now();
+    const listRes = spawnSync(process.execPath, [BYPASS_RANGE_SCRIPT, "--list-cases", "--json"], {
       cwd: ROOT,
       env: childEnv,
       encoding: "utf8",
-      timeout: 60_000,
+      timeout: 15_000,
     });
-    const elapsedMs = performance.now() - startedAt;
+    const listElapsedMs = performance.now() - listStartedAt;
 
-    const leaked = fs.readdirSync(isolatedTmpDir).filter((name) => name.startsWith("wxtz-bypass-sandbox-"));
-    assert.deepEqual(leaked, [], `Expected 0 leftover wxtz-bypass-sandbox-* dirs, found: ${leaked.join(", ")}`);
+    const leakedAfterList = fs.readdirSync(isolatedTmpDir).filter((name) => name.startsWith("wxtz-bypass-sandbox-"));
+    assert.deepEqual(
+      leakedAfterList,
+      [],
+      `Expected 0 leftover wxtz-bypass-sandbox-* dirs during --list-cases, found: ${leakedAfterList.join(", ")}`,
+    );
     assert.equal(
-      res.status,
+      listRes.status,
       0,
-      `Expected bypass-range.mjs --json exit 0, got ${String(res.status)}:\n${res.stderr}\n${res.stdout}`,
+      `Expected bypass-range.mjs --list-cases --json exit 0, got ${String(listRes.status)}:\n${listRes.stderr}\n${listRes.stdout}`,
     );
 
-    const parsed = JSON.parse(res.stdout) as BypassRangeReport;
-    assert.equal(parsed.failed, 0, `Expected 0 RED bypass cases, got failed=${parsed.failed}`);
-    assert.equal(parsed.passed, parsed.total);
+    const parsed = JSON.parse(listRes.stdout) as BypassRangeReport & { mode?: string };
+    assert.equal(parsed.mode, "list-cases");
     assert.ok(parsed.total >= 34, `Expected >= 34 bypass cases (B01..B34), got total=${parsed.total}`);
 
     const byId = new Map(parsed.cases.map((c) => [c.id, c]));
@@ -564,7 +567,7 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
       const id = `B${String(idx).padStart(2, "0")}`;
       const hit = byId.get(id);
       assert.ok(hit, `Expected bypass case ${id} to be registered in bypass-range.mjs`);
-      assert.equal(hit.status, "PASS", `Expected bypass case ${id} to PASS, got ${hit.status}`);
+      assert.equal(hit.status, "REGISTERED", `Expected bypass case ${id} status REGISTERED, got ${hit.status}`);
       assert.ok(
         Array.isArray(hit.subVectors) && hit.subVectors.length >= 1,
         `Expected ${id} to have >= 1 subVector`,
@@ -573,10 +576,10 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
 
     for (const probe of matchedRawHtmlProbes) {
       const parentCase = byId.get(probe.caseId);
-      assert.ok(parentCase, `Expected case ${probe.caseId} in bypass-range JSON output`);
+      assert.ok(parentCase, `Expected case ${probe.caseId} in bypass-range --list-cases JSON output`);
       const subHit = parentCase.subVectors.find((sv) => sv.id === probe.subId);
-      assert.ok(subHit, `Expected sub-vector ${probe.caseId}::${probe.subId} in bypass-range JSON output`);
-      assert.equal(subHit.status, "PASS", `Expected ${probe.caseId}::${probe.subId} to PASS`);
+      assert.ok(subHit, `Expected sub-vector ${probe.caseId}::${probe.subId} in bypass-range --list-cases JSON output`);
+      assert.equal(subHit.status, "REGISTERED", `Expected ${probe.caseId}::${probe.subId} to be REGISTERED`);
     }
 
     let wave4SubVectorCount = 0;
@@ -590,10 +593,38 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
       `Expected Wave 4 regression cases B29..B34 to cover >= 12 sub-vectors across F-01..F-09 & FB-01..FB-09, got ${wave4SubVectorCount}`,
     );
 
-    const maxElapsedMs = process.env.CI || process.platform === "linux" ? 45_000 : 20_000;
+    const maxListElapsedMs = process.env.CI || process.platform === "linux" ? 3_000 : 1_000;
     assert.ok(
-      elapsedMs < maxElapsedMs,
-      `Expected bypass-range.mjs --json to finish in < ${maxElapsedMs}ms, took ${elapsedMs.toFixed(0)}ms`,
+      listElapsedMs < maxListElapsedMs,
+      `Expected bypass-range.mjs --list-cases --json to finish in < ${maxListElapsedMs}ms, took ${listElapsedMs.toFixed(0)}ms`,
+    );
+
+    const execRes = spawnSync(process.execPath, [BYPASS_RANGE_SCRIPT, "--case", "B29", "--json"], {
+      cwd: ROOT,
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    const leakedAfterExec = fs.readdirSync(isolatedTmpDir).filter((name) => name.startsWith("wxtz-bypass-sandbox-"));
+    assert.deepEqual(
+      leakedAfterExec,
+      [],
+      `Expected 0 leftover wxtz-bypass-sandbox-* dirs after --case B29, found: ${leakedAfterExec.join(", ")}`,
+    );
+    assert.equal(
+      execRes.status,
+      0,
+      `Expected bypass-range.mjs --case B29 --json exit 0, got ${String(execRes.status)}:\n${execRes.stderr}\n${execRes.stdout}`,
+    );
+    const execParsed = JSON.parse(execRes.stdout) as BypassRangeReport;
+    assert.equal(execParsed.failed, 0, `Expected 0 RED bypass cases on B29, got failed=${execParsed.failed}`);
+    assert.equal(execParsed.passed, 1);
+    assert.equal(execParsed.cases[0]?.id, "B29");
+    assert.equal(execParsed.cases[0]?.status, "PASS");
+    assert.ok(
+      Array.isArray(execParsed.cases[0]?.subVectors)
+        && execParsed.cases[0]!.subVectors.length >= 5
+        && execParsed.cases[0]!.subVectors.every((sv) => sv.status === "PASS"),
     );
   } finally {
     fs.rmSync(isolatedTmpDir, { recursive: true, force: true });

@@ -130,7 +130,9 @@ test("mp-buyer cloud: initBuyerCloudRuntime supports shared resource cloud and r
     assert.equal(sharedGd._cloudInitPromise, null);
 
     cloudMod.initBuyerCloudRuntime(sharedGd);
-    assert.equal(await (sharedGd._cloudInitPromise as Promise<unknown>), sharedGd._cloudInstance);
+    const reinitPromise: unknown = Reflect.get(sharedGd, "_cloudInitPromise");
+    assert.ok(reinitPromise instanceof Promise);
+    assert.equal(await reinitPromise, sharedGd._cloudInstance);
   });
 });
 
