@@ -30,7 +30,7 @@ const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/$
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "cc4c995";
-export const SYNC_COVERED_SHA256 = "a415cc47d3cd4379a5a63ee9fb94f035c69ee9964ea1261b244e55e079ba4ad1";
+export const SYNC_COVERED_SHA256 = "3c4ab0fb1da7b720c9e327a8b8bad2853ca2ffa48a2d5199a634a0444155178d";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",
