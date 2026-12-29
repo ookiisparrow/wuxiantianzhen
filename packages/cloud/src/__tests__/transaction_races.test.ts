@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, patchUserFieldsAtomic, paymentId, postLedgerEntry, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertReviewerAccount, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { CLOUD_INDEX_SPEC, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asWeaverAccountId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertReviewerAccount, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -946,4 +946,139 @@ test("#98: catalogAdmin enforces Lock-1 on shop switch/sync downgrade, clears de
   await upsertWeaverProfileService(db, { userId: winnerId, phone: "13980000888", realName: "已换号", weaverNo: winnerNo, pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "换号路1号" } }, { now: baseTs + 80 });
   const reclaimed = await upsertWeaverProfileService(db, { userId: loserId, phone: sharedPhone, realName: "继任者", weaverNo: loserNo, pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "换号路2号" } }, { now: baseTs + 90 });
   assert.equal(reclaimed.user.phone, sharedPhone);
+});
+
+test("#207: degraded sparse+unique inventory and app-layer concurrency-safe duplicate rejection", async () => {
+  const sparseUniqueSpecs = Object.entries(CLOUD_INDEX_SPEC).flatMap(([col, defs]) =>
+    defs.filter((d) => d.unique && d.sparse).map((d) => `${col}.${d.name}`),
+  ).sort();
+  assert.deepEqual(sparseUniqueSpecs, [
+    "payments.uk_wxTransactionId",
+    "users.uk_buyerOpenid",
+    "users.uk_weaverNo",
+    "users.uk_weaverOpenid",
+    "weaverAccounts.uk_userId",
+  ]);
+
+  const db = new InMemoryDb();
+  const { mtoProductId } = await seedCatalog(db, { now: T0, products: true });
+
+  // 1) users.weaverNo: concurrent explicit duplicate with distinct userIds/phones rejects 1 loser,
+  //    concurrent auto-allocation issues distinct codes, and patchUserFieldsAtomic blocks reassignment.
+  const explicitRace = await Promise.allSettled([
+    upsertWeaverProfileService(db, { userId: asUserId("usr_i207_wn_a"), phone: "13982070101", realName: "短码甲", weaverNo: "ZJ26971", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "短码路1号" } }, { now: T0 }),
+    upsertWeaverProfileService(db, { userId: asUserId("usr_i207_wn_b"), phone: "13982070102", realName: "短码乙", weaverNo: "ZJ26971", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "短码路2号" } }, { now: T0 }),
+  ]);
+  const wnWinners = explicitRace.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof upsertWeaverProfileService>>> => r.status === "fulfilled");
+  const wnLosers = explicitRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.equal(wnWinners.length, 1);
+  assert.equal(wnLosers.length, 1);
+  assert.equal((wnLosers[0]!.reason as { code?: string }).code, ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY);
+  assert.equal((await db.find<UserDoc>(COLLECTIONS.USERS, (u) => u.weaverNo === "ZJ26971")).length, 1);
+  await assert.rejects(
+    () => patchUserFieldsAtomic(db, wnWinners[0]!.value.user._id, () => ({ weaverNo: "ZJ26979" }), { nowUtcMs: T0 + 10 }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  const autoCodes = await Promise.all(
+    ["usr_i207_auto_1", "usr_i207_auto_2", "usr_i207_auto_3", "usr_i207_auto_4"].map((uid) =>
+      withAllocatedWeaverShortCodeTx(db, { userId: asUserId(uid), provinceCode: "ZJ", nowUtcMs: T0 + 20 }, async (_tx, code) => code),
+    ),
+  );
+  assert.equal(new Set(autoCodes).size, 4, `concurrent auto-allocation must issue 4 distinct weaverNo codes, got ${autoCodes.join(",")}`);
+
+  // 2) weaverAccounts.userId: concurrent ledger postings converge on canonical _id=acc_<userId>,
+  //    and non-canonical/duplicate accounts are rejected by worldInvariants and txInvariantCage.
+  const targetUid = asUserId("usr_i207_acc");
+  const accPostings = await Promise.all([1, 2, 3].map((i) =>
+    postLedgerPair(db, {
+      _id: asLedgerEntryId(`accrue:pkg_i207_${i}`),
+      eventType: "pkg_accrue",
+      bizId: `pkg_i207_${i}`,
+      payeeId: targetUid,
+      debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+      creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+      creditSubAccountId: targetUid,
+      amountFen: asFen(2000),
+      memo: `并发建户#${i}`,
+      createdAt: T0 + 30 + i,
+    }),
+  ));
+  assert.equal(accPostings.filter((r) => r.posted).length, 3);
+  const accRows = await db.find<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, (a) => a.userId === targetUid);
+  assert.deepEqual([accRows.length, accRows[0]?._id, accRows[0]?.payableBalanceFen], [1, weaverAccountId(targetUid), asFen(6000)]);
+  await assert.rejects(
+    () => db.put<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, {
+      _id: asWeaverAccountId("acc_non_canonical_i207"),
+      userId: targetUid,
+      yarnPoolBalanceFen: ZERO_FEN,
+      payableBalanceFen: ZERO_FEN,
+      depositFen: ZERO_FEN,
+      prepaidYarnBalanceFen: ZERO_FEN,
+      version: 1,
+      updatedAt: T0 + 40,
+    }),
+    /Law1: duplicate WeaverAccountDoc/,
+  );
+  const wxAdapter = new WxCloudDbAdapter(makeMockWxDb(new InMemoryDb()));
+  await assert.rejects(
+    () => wxAdapter.transaction((tx) => tx.insert<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, {
+      _id: asWeaverAccountId("acc_non_canonical_wx_i207"),
+      userId: targetUid,
+      yarnPoolBalanceFen: ZERO_FEN,
+      payableBalanceFen: ZERO_FEN,
+      depositFen: ZERO_FEN,
+      prepaidYarnBalanceFen: ZERO_FEN,
+      version: 1,
+      updatedAt: T0 + 40,
+    })),
+    /non-canonical weaver account id/,
+  );
+
+  // 3) Same-entity concurrency checks for users.buyerOpenid, users.weaverOpenid, and payments.wxTransactionId.
+  //    CloudBase enforces non-sparse users.uk_phone (MgoIsUnique:true), so emulate that constraint for
+  //    same-phone loginOrMergeUser recovery; cross-phone / cross-order gaps are tracked in #228.
+  const claimedPhones = new Set<string>();
+  const phoneUniqueDb: DbAdapter = {
+    get: db.get.bind(db),
+    find: db.find.bind(db),
+    findWhere: db.findWhere.bind(db),
+    put: db.put.bind(db),
+    atomicUpdate: db.atomicUpdate.bind(db),
+    remove: db.remove.bind(db),
+    transaction: db.transaction.bind(db),
+    insert: async (col, doc) => {
+      let addedPhone: string | undefined;
+      if (col === COLLECTIONS.USERS) {
+        const phone = (doc as UserDoc).phone;
+        if (phone && claimedPhones.has(phone)) return { inserted: false };
+        if (phone) { claimedPhones.add(phone); addedPhone = phone; }
+      }
+      const res = await db.insert(col, doc);
+      if (!res.inserted && addedPhone) claimedPhones.delete(addedPhone);
+      return res;
+    },
+  };
+  const bLogin = await Promise.all([
+    loginOrMergeUser(phoneUniqueDb, { app: "mp-buyer", openid: "oid_i207_buyer", phone: "13982070201", nowUtcMs: T0 + 50 }),
+    loginOrMergeUser(phoneUniqueDb, { app: "mp-buyer", openid: "oid_i207_buyer", phone: "13982070201", nowUtcMs: T0 + 50 }),
+  ]);
+  const wLogin = await Promise.all([
+    loginOrMergeUser(phoneUniqueDb, { app: "mp-weaver", openid: "oid_i207_weaver", phone: "13982070202", nowUtcMs: T0 + 50 }),
+    loginOrMergeUser(phoneUniqueDb, { app: "mp-weaver", openid: "oid_i207_weaver", phone: "13982070202", nowUtcMs: T0 + 50 }),
+  ]);
+  assert.equal((await db.find<UserDoc>(COLLECTIONS.USERS, (u) => u.buyerOpenid === "oid_i207_buyer")).length, 1);
+  assert.equal(bLogin[0].user._id, bLogin[1].user._id);
+  assert.equal((await db.find<UserDoc>(COLLECTIONS.USERS, (u) => u.weaverOpenid === "oid_i207_weaver")).length, 1);
+  assert.equal(wLogin[0].user._id, wLogin[1].user._id);
+
+  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wLogin[0].user._id, () => true, (u) => ({ ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300 }));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("addr_i207", bLogin[0].user._id, "buyer_recv"));
+  const ord = (await createMpBuyerOrder(db, { buyerUserId: bLogin[0].user._id, productId: mtoProductId, receiverAddrId: "addr_i207", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 + 60 })).order;
+  await Promise.all([
+    handleWxPaySuccessWebhook(db, { orderId: ord._id, wxTransactionId: "WX_TX_I207_SAME", nowUtcMs: T0 + 70 }),
+    handleWxPaySuccessWebhook(db, { orderId: ord._id, wxTransactionId: "WX_TX_I207_SAME", nowUtcMs: T0 + 70 }),
+  ]);
+  assert.equal((await db.find<PaymentDoc>(COLLECTIONS.PAYMENTS, (p) => p.wxTransactionId === "WX_TX_I207_SAME")).length, 1);
+  assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e._id === ledgerKeyPay(ord._id))).length, 1);
 });

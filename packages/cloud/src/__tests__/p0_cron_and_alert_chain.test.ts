@@ -1385,3 +1385,121 @@ test("PR-05: sole lease write entry enforces single holder concurrency, active r
   assert.equal(finalDt?.value?.lastSucceededAt, tWdReclaim);
   assert.equal(finalDt?.value?.holderId, null);
 });
+
+test("#63: acquireConfigLease rejects cronJob_* docs with missing or non-running status while allowing valid running and dispatchTickLock", async () => {
+  const db = new InMemoryDb();
+  const base = Date.parse("2026-12-16T11:00:00+08:00");
+  const ttlMs = 3 * MINUTE_MS;
+  const key = "cronJob_dailySettleAndReconcile" as const;
+
+  const badDocs: Array<{ label: string; build: (holderId: string, expiresAt: number) => SystemConfigDoc }> = [
+    {
+      label: "missing status everywhere",
+      build: (holderId, expiresAt) => ({ _id: key, holderId, leaseExpiresAt: expiresAt, value: { holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+    {
+      label: "top-level succeeded",
+      build: (holderId, expiresAt) => ({ _id: key, status: "succeeded", holderId, leaseExpiresAt: expiresAt, value: { status: "succeeded", holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+    {
+      label: "top-level failed",
+      build: (holderId, expiresAt) => ({ _id: key, status: "failed", holderId, leaseExpiresAt: expiresAt, value: { status: "failed", holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+    {
+      label: "empty string status",
+      build: (holderId, expiresAt) => ({ _id: key, status: "", holderId, leaseExpiresAt: expiresAt, value: { status: "", holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+    {
+      label: "non-string status",
+      build: (holderId, expiresAt) => ({ _id: key, status: 123, holderId, leaseExpiresAt: expiresAt, value: { status: 123, holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+    {
+      label: "nested value.status non-running",
+      build: (holderId, expiresAt) => ({ _id: key, holderId, leaseExpiresAt: expiresAt, value: { status: "succeeded", holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+    {
+      label: "top-level non-running shadows nested running",
+      build: (holderId, expiresAt) => ({ _id: key, status: "succeeded", holderId, leaseExpiresAt: expiresAt, value: { status: "running", holderId, leaseExpiresAt: expiresAt }, updatedAt: base }),
+    },
+  ];
+
+  for (const tc of badDocs) {
+    await assert.rejects(
+      () => acquireConfigLease(db, {
+        key,
+        holderId: "h_bad",
+        ttlMs,
+        nowUtcMs: base,
+        buildDoc: (_prev, l) => tc.build(l.holderId, l.expiresAt),
+      }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR && /status=running/.test(err.message),
+      `expected VALIDATION_ERROR for ${tc.label}`,
+    );
+    assert.equal(await db.get(COLLECTIONS.CONFIG, key), null, `${tc.label} must not persist lease doc`);
+  }
+
+  // Valid nested-only status: "running" acquires the lease
+  const acquired = await acquireConfigLease(db, {
+    key,
+    holderId: "h_nested_ok",
+    ttlMs,
+    nowUtcMs: base,
+    buildDoc: (_prev, l) => ({
+      _id: key,
+      value: { status: "running", holderId: l.holderId, leaseExpiresAt: l.expiresAt },
+      updatedAt: base,
+    }),
+  });
+  assert.equal(acquired.acquired, true);
+
+  // Releasing then re-acquiring with non-running status must leave prior succeeded doc untouched
+  await releaseConfigLease(db, {
+    key,
+    holderId: "h_nested_ok",
+    nowUtcMs: base + 1000,
+    buildDoc: (cur) => ({
+      ...cur,
+      status: "succeeded",
+      holderId: null,
+      leaseExpiresAt: 0,
+      value: { status: "succeeded", holderId: null, leaseExpiresAt: 0 },
+      updatedAt: base + 1000,
+    }),
+  });
+  await assert.rejects(
+    () => acquireConfigLease(db, {
+      key,
+      holderId: "h_bad_after_ok",
+      ttlMs,
+      nowUtcMs: base + 2000,
+      buildDoc: (prev, l) => ({
+        ...prev!,
+        status: "failed",
+        holderId: l.holderId,
+        leaseExpiresAt: l.expiresAt,
+        value: { status: "failed", holderId: l.holderId, leaseExpiresAt: l.expiresAt },
+        updatedAt: base + 2000,
+      }),
+    }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  const afterRejected = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, key);
+  assert.equal(afterRejected?.value?.status, "succeeded");
+  assert.equal(afterRejected?.value?.holderId, null);
+
+  // Non-cronJob key (dispatchTickLock) remains allowed without status
+  const tickLock = await acquireConfigLease(db, {
+    key: "dispatchTickLock",
+    holderId: "dtl_no_status",
+    ttlMs,
+    nowUtcMs: base,
+    buildDoc: (_prev, l) => ({
+      _id: "dispatchTickLock",
+      holderId: l.holderId,
+      expiresAt: l.expiresAt,
+      value: { holderId: l.holderId, expiresAt: l.expiresAt },
+      updatedAt: base,
+    }),
+  });
+  assert.equal(tickLock.acquired, true);
+});
