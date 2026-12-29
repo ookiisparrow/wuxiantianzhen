@@ -461,7 +461,7 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
     assert.ok(parsed.total >= 34, `Expected >= 34 bypass cases (B01..B34), got total=${parsed.total}`);
 
     const byId = new Map(parsed.cases.map((c) => [c.id, c]));
-    for (let idx = 1; idx <= 34; idx += 1) {
+    for (let idx = 1; idx <= 39; idx += 1) {
       const id = `B${String(idx).padStart(2, "0")}`;
       const hit = byId.get(id);
       assert.ok(hit, `Expected bypass case ${id} to be registered in bypass-range.mjs`);
@@ -470,6 +470,30 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
         Array.isArray(hit.subVectors) && hit.subVectors.length >= 1,
         `Expected ${id} to have >= 1 subVector`,
       );
+    }
+    const b38SubIds = new Set((byId.get("B38")?.subVectors ?? []).map((sv) => sv.id));
+    for (const reqId of [
+      "input_field_removed_blocked",
+      "deprecated_input_field_allowed",
+      "response_field_made_optional_blocked",
+      "response_open_record_escape_blocked",
+      "response_union_open_record_escape_blocked",
+    ]) {
+      assert.ok(b38SubIds.has(reqId), `Expected B38::${reqId} in bypass-range --list-cases`);
+    }
+    const b39SubIds = new Set((byId.get("B39")?.subVectors ?? []).map((sv) => sv.id));
+    for (const reqId of [
+      "ts7_route_destructured_db_direct_call",
+      "ts7_route_db_widening_helper",
+      "ts7_route_db_untrusted_kit_sink",
+      "ts7_route_db_reflection_get",
+      "ts7_wrapper_cas_moved_discarded",
+      "ts7_wrapper_cas_updated_promise_all_discarded",
+      "parse5_admin_html_inline_onclick",
+      "parse5_admin_html_javascript_url",
+      "parse5_admin_html_external_script_src",
+    ]) {
+      assert.ok(b39SubIds.has(reqId), `Expected B39::${reqId} in bypass-range --list-cases`);
     }
 
     for (const probe of matchedRawHtmlProbes) {

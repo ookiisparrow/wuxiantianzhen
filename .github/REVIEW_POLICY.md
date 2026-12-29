@@ -29,7 +29,7 @@ Approve (`pass` or `warn`) when the PR leaves the codebase strictly healthier wi
 - `guard:env`, `check:version`, `check:shared-browser`, `check:contract-compat`, `audit:ratchet`, `check:test-hygiene`, `check:formal-drift`
 - `lint`, `typecheck`, `check:indexes`, `check:html-preview`, `test`, `test:blueprint`, `audit:bypass-range`
 
-Do not emit formatting, lint, or TypeScript compile blockers that these gates already enforce.
+Do not emit formatting, lint, or TypeScript compile blockers that these gates already enforce (`check:contract-compat` enforces 133/133 TS7 response field/optionality/open-record compatibility and `spec.fields` retention; `lint` runs both `oxlint --type-aware` and `scripts/lint/ts7-semantic-guards.mjs` for route `DbAdapter` flow, `{ moved }`/`{ updated }` wrapper CAS checks, and `parse5` `packages/admin/index.html` security).
 
 ## 5. Follow-Up Rounds & False Positives
 

@@ -51,9 +51,12 @@ import {
   parseRuntimeBatchOutput,
 } from "./bypass-range-rt.mjs";
 import {
+  B39_ADMIN_HTML_PROBES,
+  B39_TS7_PROBES,
   P0_RUNTIME_KEYS,
   buildP0Cases,
   buildP0Probes,
+  runB39SemanticAndHtmlProbes,
 } from "./bypass-range-p0.mjs";
 import {
   B31_ARCH_GUARD_SPECS,
@@ -668,7 +671,9 @@ async function runPhaseP3Guards(sandboxDir, threadCap, legacyProbes, bucket) {
     });
   }
 
-  // P3f: single combined node -e running all isolated runtime probes (B10/B11/B13/B17/B20/B23/B24/B25/B26/B28/B29..B32)
+  for (const r of runB39SemanticAndHtmlProbes(sandboxDir)) {
+    recordResult(bucket, "B39", r.id, r.blocked, r.detail, "P0");
+  }
 }
 
 const EXPECTED_RUNTIME_KEYS = Object.freeze([
@@ -827,7 +832,7 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
     B10: "P2", B11: "P2", B14: "P2", B20: "P2", B28: "P2", B30: "P2",
     B12: "P2_clients", B15: "P2_clients",
     B16: "P3", B26: "P3",
-    B08: "P3_guards", B09: "P3_guards", B31: "P3_guards",
+    B08: "P3_guards", B09: "P3_guards", B31: "P3_guards", B39: "P3_guards",
     B13: "P3_runtime", B17: "P3_runtime", B24: "P3_runtime", B25: "P3_runtime", B29: "P3_runtime", B35: "P3_runtime", B37: "P3_runtime",
     B18: "P4", B19: "P4", B21: "P4", B34: "P4", B36: "P4", B38: "P4",
   };
@@ -924,6 +929,10 @@ function collectRegisteredSubVectors(waveFilter = null) {
   addSub("B38", "live_head_compat", "P0");
   for (const p of CONTRACT_COMPAT_BYPASS_PROBES) {
     addSub("B38", p.id, "P0");
+  }
+  addSub("B38", "deprecated_input_field_allowed", "P0");
+  for (const p of [...B39_TS7_PROBES, ...B39_ADMIN_HTML_PROBES]) {
+    addSub("B39", p.subId, "P0");
   }
   return bucket;
 }

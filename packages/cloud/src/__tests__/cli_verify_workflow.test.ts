@@ -687,3 +687,145 @@ test("stop guard covers miniprogram UI assets, allows missing local review:ai wh
     fs.rmSync(symDir, { recursive: true, force: true });
   }
 });
+
+test("BP13-04: verify:changed classifies Tiers 0..3 accurately and neither verify:changed nor verify:fast ever writes verify receipts", async () => {
+  const verifyChangedMod = (await import(pathToFileURL(path.join(ROOT, "scripts/verify-changed.mjs")).href)) as {
+    classifyChangedFiles: (files: readonly string[]) => {
+      tier: 0 | 1 | 2 | 3;
+      pkg: string | null;
+      reason: string;
+      files: string[];
+    };
+    buildTierCommands: (
+      classification: { tier: number; pkg: string | null; files: string[] },
+      opts?: { rootDir?: string; explicitBase?: string | null; explicitFiles?: string[] | null },
+    ) => Array<{ label: string; bin: string; args: string[] }>;
+  };
+
+  assert.equal(verifyChangedMod.classifyChangedFiles([]).tier, 0);
+  assert.equal(verifyChangedMod.classifyChangedFiles(["README.md", "docs/01-项目意图.md"]).tier, 0);
+  assert.equal(verifyChangedMod.classifyChangedFiles(["design/weaver-card.html", "docs/note.md"]).tier, 1);
+  assert.equal(verifyChangedMod.classifyChangedFiles(["docs/preview/demo.html"]).tier, 1);
+
+  const cloudTier = verifyChangedMod.classifyChangedFiles(["packages/cloud/src/services/dispatch.ts"]);
+  assert.equal(cloudTier.tier, 2);
+  assert.equal(cloudTier.pkg, "cloud");
+  const cloudCmds = verifyChangedMod.buildTierCommands(cloudTier, { rootDir: ROOT }).map((c) => c.label);
+  assert.ok(cloudCmds.includes("oxlint:cloud"));
+  assert.ok(cloudCmds.includes("tsc:tsconfig.json"));
+  assert.ok(cloudCmds.includes("ts7-semantic-guards"));
+  assert.ok(cloudCmds.includes("test:cloud"));
+
+  const wsTier = verifyChangedMod.classifyChangedFiles(["packages/workstation/src/stateStore.ts"]);
+  assert.equal(wsTier.tier, 2);
+  assert.equal(wsTier.pkg, "workstation");
+  const wsCmds = verifyChangedMod.buildTierCommands(wsTier, { rootDir: ROOT }).map((c) => c.label);
+  assert.ok(wsCmds.includes("tsc:packages/workstation/tsconfig.json"));
+  assert.ok(wsCmds.includes("tsc:packages/workstation/tsconfig.inpage.json"));
+
+  const weaverTier = verifyChangedMod.classifyChangedFiles(["packages/mp-weaver/utils/cloud.ts"]);
+  assert.equal(weaverTier.tier, 2);
+  assert.equal(weaverTier.pkg, "mp-weaver");
+  const weaverCmds = verifyChangedMod.buildTierCommands(weaverTier, { rootDir: ROOT }).map((c) => c.label);
+  assert.ok(weaverCmds.includes("tsc:packages/mp-weaver/tsconfig.json"));
+  assert.ok(weaverCmds.includes("tsc:packages/mp-weaver/tsconfig.test.json"));
+
+  assert.equal(verifyChangedMod.classifyChangedFiles(["packages/shared/src/schemas.ts"]).tier, 3);
+  assert.equal(verifyChangedMod.classifyChangedFiles(["scripts/check-contract-compat.mjs"]).tier, 3);
+  assert.equal(verifyChangedMod.classifyChangedFiles(["formal/dispatch-reship/DispatchReship.tla"]).tier, 3);
+  assert.equal(verifyChangedMod.classifyChangedFiles([".github/workflows/verify.yml"]).tier, 3);
+  assert.equal(verifyChangedMod.classifyChangedFiles(["package.json"]).tier, 3);
+  assert.equal(
+    verifyChangedMod.classifyChangedFiles([
+      "packages/cloud/src/services/dispatch.ts",
+      "packages/admin/src/console.js",
+    ]).tier,
+    3,
+  );
+
+  const verifyFastSrc = fs.readFileSync(path.join(ROOT, "scripts/run-verify-fast.mjs"), "utf8");
+  const verifyChangedSrc = fs.readFileSync(path.join(ROOT, "scripts/verify-changed.mjs"), "utf8");
+  assert.doesNotMatch(verifyFastSrc, /\bwriteVerifyReceipt\b|wxtz-verify-receipt\.json/);
+  assert.doesNotMatch(verifyChangedSrc, /\bwriteVerifyReceipt\b|wxtz-verify-receipt\.json/);
+
+  const tmpRepo = initTempGitRepo({ withGitHooks: false });
+  try {
+    fs.mkdirSync(path.join(tmpRepo, "scripts"), { recursive: true });
+    for (const rel of [
+      "scripts/verify-changed.mjs",
+      "scripts/run-verify-fast.mjs",
+      "scripts/verify-receipt.mjs",
+      "scripts/diff-base.mjs",
+      "scripts/guard-env.mjs",
+      "scripts/check-html-preview.mjs",
+    ]) {
+      fs.copyFileSync(path.join(ROOT, rel), path.join(tmpRepo, rel));
+    }
+    fs.mkdirSync(path.join(tmpRepo, "scripts/audit"), { recursive: true });
+    for (const rel of ["scripts/audit/test-hygiene.mjs", "scripts/audit/js-lexer.mjs"]) {
+      fs.copyFileSync(path.join(ROOT, rel), path.join(tmpRepo, rel));
+    }
+    fs.symlinkSync(path.join(ROOT, "node_modules"), path.join(tmpRepo, "node_modules"), "dir");
+    fs.symlinkSync(path.join(ROOT, ".agents"), path.join(tmpRepo, ".agents"), "dir");
+    writeRepoFile(
+      tmpRepo,
+      "package.json",
+      JSON.stringify({
+        name: "tmp-fast-verify",
+        private: true,
+        type: "module",
+        scripts: {
+          "guard:env": "node -e \"process.exit(0)\"",
+          "check:contract-compat": "node -e \"process.exit(0)\"",
+          lint: "node -e \"process.exit(0)\"",
+          typecheck: "node -e \"process.exit(0)\"",
+          "check:formal-drift": "node -e \"process.exit(0)\"",
+        },
+      }),
+    );
+    writeRepoFile(
+      tmpRepo,
+      "design/sample.html",
+      '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><title>Demo</title><style>button { touch-action: manipulation; }</style></head><body><main><button type="button">ok</button></main></body></html>\n',
+    );
+    runGit(tmpRepo, ["add", "."]);
+    runGit(tmpRepo, ["commit", "-m", "chore: setup verify-changed fixture"]);
+
+    const localDevReceipt = path.join(tmpRepo, ".local-dev/verify-receipt.json");
+    const gitVerifyReceipt = path.join(tmpRepo, ".git/wxtz-verify-receipt.json");
+
+    const tier0Run = spawnSync(
+      process.execPath,
+      [path.join(tmpRepo, "scripts/verify-changed.mjs"), "--json", "docs/notes.md"],
+      { cwd: tmpRepo, encoding: "utf8" },
+    );
+    assert.equal(tier0Run.status, 0, tier0Run.stderr || tier0Run.stdout);
+    const tier0Parsed = JSON.parse(tier0Run.stdout) as { ok: boolean; tier: number; durationMs: number };
+    assert.equal(tier0Parsed.ok, true);
+    assert.equal(tier0Parsed.tier, 0);
+    assert.equal(fs.existsSync(localDevReceipt), false);
+    assert.equal(fs.existsSync(gitVerifyReceipt), false);
+
+    const tier1Run = spawnSync(
+      process.execPath,
+      [path.join(tmpRepo, "scripts/verify-changed.mjs"), "--json", "design/sample.html"],
+      { cwd: tmpRepo, encoding: "utf8" },
+    );
+    assert.equal(tier1Run.status, 0, tier1Run.stderr || tier1Run.stdout);
+    const tier1Parsed = JSON.parse(tier1Run.stdout) as { ok: boolean; tier: number };
+    assert.equal(tier1Parsed.ok, true);
+    assert.equal(tier1Parsed.tier, 1);
+    assert.equal(fs.existsSync(localDevReceipt), false);
+    assert.equal(fs.existsSync(gitVerifyReceipt), false);
+
+    const fastRun = spawnSync(process.execPath, [path.join(tmpRepo, "scripts/run-verify-fast.mjs")], {
+      cwd: tmpRepo,
+      encoding: "utf8",
+    });
+    assert.equal(fastRun.status, 0, fastRun.stderr || fastRun.stdout);
+    assert.equal(fs.existsSync(localDevReceipt), false);
+    assert.equal(fs.existsSync(gitVerifyReceipt), false);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});

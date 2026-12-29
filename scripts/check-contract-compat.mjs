@@ -1,26 +1,21 @@
 #!/usr/bin/env node
-/**
- * Cross-version additive-only contract compatibility gate powered by `oxc-parser`.
- * Compares the latest released SemVer git tag (`vX.Y.Z`) against the current working tree
- * across `packages/shared/src/contracts/*.ts` and `packages/cloud/src/runtime/payloadValidatorSpecs*.ts`.
- *
- * Blocks 4 breaking changes within the compatibility window:
- *   1. `action_removed`          — deleting a previously released cloud action
- *   2. `required_field_added`    — adding a new required input field or tightening optional -> required
- *   3. `enum_narrowed`           — removing an existing string literal value from a validator enum
- *   4. `response_field_removed`  — deleting a previously released top-level response field
- */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parseSync } from "oxc-parser";
+import { SyntaxKind } from "typescript/unstable/ast";
+import { API, SymbolFlags, TypeFlags } from "typescript/unstable/sync";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CONTRACTS_REL_DIR = "packages/shared/src/contracts";
+const SHARED_SRC_REL_DIR = "packages/shared/src";
 const RUNTIME_REL_DIR = "packages/cloud/src/runtime";
 const SEMVER_TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
+
+const gitRefTs7ResponseCache = new Map();
 
 function isMainModule(metaUrl) {
   if (!process.argv[1]) return false;
@@ -81,7 +76,7 @@ function readFilesFromGitRef(rootDir, ref) {
         });
         files.set(relPath, content);
       } catch {
-        // Ignore entries unreadable in ref
+        continue;
       }
     }
   };
@@ -138,6 +133,64 @@ function stringLiteralValue(node) {
   return null;
 }
 
+function resolveStringExpr(node, env, seen = new Set()) {
+  const u = unwrapExpr(node);
+  if (!u) return null;
+  const direct = stringLiteralValue(u);
+  if (direct !== null) return direct;
+  if (u.type === "Identifier") {
+    if (seen.has(u.name)) return null;
+    const ref = env.get(u.name);
+    if (!ref) return null;
+    seen.add(u.name);
+    const val = resolveStringExpr(ref, env, seen);
+    seen.delete(u.name);
+    return val;
+  }
+  if (u.type === "TemplateLiteral") {
+    const quasis = u.quasis ?? [];
+    const exprs = u.expressions ?? [];
+    let out = "";
+    for (let i = 0; i < quasis.length; i += 1) {
+      const cooked = quasis[i]?.value?.cooked ?? quasis[i]?.value?.raw ?? "";
+      out += cooked;
+      if (i < exprs.length) {
+        const sub = resolveStringExpr(exprs[i], env, seen);
+        if (sub === null) return null;
+        out += sub;
+      }
+    }
+    return out;
+  }
+  if (u.type === "BinaryExpression" && u.operator === "+") {
+    const left = resolveStringExpr(u.left, env, seen);
+    const right = resolveStringExpr(u.right, env, seen);
+    return left !== null && right !== null ? left + right : null;
+  }
+  return null;
+}
+
+function parseFieldSpecTokens(specStr) {
+  const keys = [];
+  for (const rawTok of String(specStr ?? "").trim().split(/\s+/)) {
+    if (!rawTok) continue;
+    const key = /^[#?@$]/.test(rawTok) ? rawTok.slice(1) : rawTok;
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+function buildSyntheticFieldsNode(fieldKeys) {
+  return {
+    type: "ObjectExpression",
+    properties: fieldKeys.map((k) => ({
+      type: "Property",
+      key: { type: "Identifier", name: k },
+      value: { type: "Literal", value: "string" },
+    })),
+  };
+}
+
 function collectStringArray(node, env) {
   const u = unwrapExpr(node);
   if (!u) return null;
@@ -161,7 +214,7 @@ function collectStringArray(node, env) {
       if (nested) out.push(...nested);
       continue;
     }
-    const s = stringLiteralValue(el);
+    const s = resolveStringExpr(el, env);
     if (s !== null) out.push(s);
   }
   return out;
@@ -179,13 +232,23 @@ function collectObjectEntries(objNode, env, out = new Map(), seen = new Set()) {
     seen.delete(u.name);
     return out;
   }
-  if (u.type === "CallExpression" && u.callee?.type === "MemberExpression") {
-    const obj = u.callee.object;
-    const prop = u.callee.property;
-    if (obj?.type === "Identifier" && obj.name === "Object" && prop?.type === "Identifier" && prop.name === "freeze") {
-      if (u.arguments?.[0]) collectObjectEntries(u.arguments[0], env, out, seen);
+  if (u.type === "CallExpression") {
+    if (u.callee?.type === "Identifier" && u.callee.name === "f") {
+      const specStr = resolveStringExpr(u.arguments?.[0], env);
+      if (specStr !== null) {
+        out.set("fields", buildSyntheticFieldsNode(parseFieldSpecTokens(specStr)));
+      }
       return out;
     }
+    if (u.callee?.type === "MemberExpression") {
+      const obj = u.callee.object;
+      const prop = u.callee.property;
+      if (obj?.type === "Identifier" && obj.name === "Object" && prop?.type === "Identifier" && prop.name === "freeze") {
+        if (u.arguments?.[0]) collectObjectEntries(u.arguments[0], env, out, seen);
+        return out;
+      }
+    }
+    return out;
   }
   if (u.type !== "ObjectExpression") return out;
   for (const prop of u.properties ?? []) {
@@ -304,6 +367,14 @@ function extractContractMapMembers(typeNode, typeMap, seen = new Set()) {
   return [];
 }
 
+function hasUndefinedBranchInTypeNode(typeNode) {
+  if (!typeNode) return false;
+  if (typeNode.type === "TSUndefinedKeyword") return true;
+  if (typeNode.type === "TSParenthesizedType") return hasUndefinedBranchInTypeNode(typeNode.typeAnnotation);
+  if (typeNode.type === "TSUnionType") return (typeNode.types ?? []).some(hasUndefinedBranchInTypeNode);
+  return false;
+}
+
 function extractObjectFieldsFromTypeNode(typeNode, typeMap, seen = new Set()) {
   const fields = new Map();
   if (!typeNode) return fields;
@@ -321,7 +392,10 @@ function extractObjectFieldsFromTypeNode(typeNode, typeMap, seen = new Set()) {
     for (const m of typeNode.members ?? []) {
       if (m.type !== "TSPropertySignature") continue;
       const k = propKeyName(m.key);
-      if (k) fields.set(k, { optional: Boolean(m.optional) });
+      if (k) {
+        const opt = Boolean(m.optional) || hasUndefinedBranchInTypeNode(m.typeAnnotation?.typeAnnotation);
+        fields.set(k, { optional: opt });
+      }
     }
     return fields;
   }
@@ -337,6 +411,11 @@ function extractObjectFieldsFromTypeNode(typeNode, typeMap, seen = new Set()) {
     const typeArgs = typeNode.typeArguments?.params ?? typeNode.typeParameters?.params ?? [];
     if (name === "Readonly" && typeArgs.length >= 1) {
       return extractObjectFieldsFromTypeNode(typeArgs[0], typeMap, seen);
+    }
+    if (name === "Partial" && typeArgs.length >= 1) {
+      const baseFields = extractObjectFieldsFromTypeNode(typeArgs[0], typeMap, seen);
+      for (const k of baseFields.keys()) fields.set(k, { optional: true });
+      return fields;
     }
     if (name === "Pick" && typeArgs.length >= 2) {
       const baseFields = extractObjectFieldsFromTypeNode(typeArgs[0], typeMap, seen);
@@ -368,7 +447,10 @@ function extractObjectFieldsFromTypeNode(typeNode, typeMap, seen = new Set()) {
       for (const m of decl.node.body?.body ?? []) {
         if (m.type !== "TSPropertySignature") continue;
         const k = propKeyName(m.key);
-        if (k) fields.set(k, { optional: Boolean(m.optional) });
+        if (k) {
+          const opt = Boolean(m.optional) || hasUndefinedBranchInTypeNode(m.typeAnnotation?.typeAnnotation);
+          fields.set(k, { optional: opt });
+        }
       }
     } else if (decl.kind === "type") {
       merge(extractObjectFieldsFromTypeNode(decl.node.typeAnnotation, typeMap, nextSeen));
@@ -465,6 +547,7 @@ export function extractContractSnapshot(filesMap) {
   }
   for (const specConstName of ["CLIENT_ACTION_PAYLOAD_SPECS", "ADMIN_ACTION_PAYLOAD_SPECS"]) {
     for (const [action, specNode] of collectObjectEntries(validatorEnv.get(specConstName), validatorEnv)) {
+      const fields = new Set(collectObjectEntries(getObjectProp(specNode, "fields", validatorEnv), validatorEnv).keys());
       const reqArr = collectStringArray(getObjectProp(specNode, "required", validatorEnv), validatorEnv) ?? [];
       const depArr = collectStringArray(getObjectProp(specNode, "deprecatedFields", validatorEnv), validatorEnv) ?? [];
       const enumsNode = getObjectProp(specNode, "enums", validatorEnv);
@@ -474,6 +557,7 @@ export function extractContractSnapshot(filesMap) {
         if (field && vals) enums.set(field, new Set(vals));
       }
       validatorSpecs.set(action, {
+        fields,
         required: new Set(reqArr),
         deprecatedFields: new Set(depArr),
         enums,
@@ -484,7 +568,365 @@ export function extractContractSnapshot(filesMap) {
   return { metaActions, validatorSpecs, contractMaps };
 }
 
-export function diffContractSnapshots(baseline, head) {
+function isOpenIndexValueType(vt, checker) {
+  if (!vt) return true;
+  if (vt.flags & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.Never | TypeFlags.NonPrimitive)) return true;
+  if (vt.isErrorType()) return true;
+  if (vt.isUnionType()) {
+    return (vt.getTypes() ?? []).some((part) => isOpenIndexValueType(part, checker));
+  }
+  if (vt.flags & TypeFlags.Object) {
+    const props = checker.getPropertiesOfType(vt);
+    const idx = checker.getIndexInfosOfType(vt);
+    if (props.length === 0 && idx.length === 0) return true;
+  }
+  return false;
+}
+
+function inspectSingleActionResponseType(resType, checker) {
+  if (!resType) {
+    return {
+      resTypeStr: "missing",
+      fields: new Map(),
+      openEscapeReasons: ["missing response type"],
+      hasLegacySystemConfigIndex: false,
+      isLegacySystemConfigOnly: false,
+      topLevelNullable: false,
+      topLevelOptional: false,
+    };
+  }
+
+  const resTypeStr = checker.typeToString(resType);
+  if (resType.flags & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.Never | TypeFlags.NonPrimitive)) {
+    return {
+      resTypeStr,
+      fields: new Map(),
+      openEscapeReasons: [resTypeStr],
+      hasLegacySystemConfigIndex: false,
+      isLegacySystemConfigOnly: false,
+      topLevelNullable: false,
+      topLevelOptional: false,
+    };
+  }
+  if (resType.isErrorType()) {
+    return {
+      resTypeStr,
+      fields: new Map(),
+      openEscapeReasons: [`unresolved response type (${resTypeStr})`],
+      hasLegacySystemConfigIndex: false,
+      isLegacySystemConfigOnly: false,
+      topLevelNullable: false,
+      topLevelOptional: false,
+    };
+  }
+
+  const rawBranches = resType.isUnionType() ? (resType.getTypes() ?? []) : [resType];
+  const topLevelNullable = rawBranches.some((b) => Boolean(b.flags & TypeFlags.Null));
+  const topLevelOptional = rawBranches.some((b) => Boolean(b.flags & (TypeFlags.Undefined | TypeFlags.Void)));
+  const nonNullBranches = rawBranches.filter(
+    (b) => !(b.flags & (TypeFlags.Null | TypeFlags.Undefined | TypeFlags.Void)),
+  );
+
+  const openEscapeReasons = [];
+  let hasLegacySystemConfigIndex = false;
+
+  if (nonNullBranches.length === 0) {
+    openEscapeReasons.push(`empty/void response (${resTypeStr})`);
+  }
+
+  const unwrappedBranches = [];
+  const checkLeaf = (leaf, totalBranchesCount) => {
+    if (!leaf || leaf.isErrorType()) {
+      openEscapeReasons.push(`unresolved branch in ${resTypeStr}`);
+      return;
+    }
+    if (leaf.flags & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.Never | TypeFlags.NonPrimitive | TypeFlags.Void | TypeFlags.Undefined)) {
+      openEscapeReasons.push(checker.typeToString(leaf));
+      return;
+    }
+    if (checker.isArrayType(leaf) && leaf.isTypeReference()) {
+      const elem = checker.getTypeArguments(leaf)[0];
+      if (!elem) {
+        openEscapeReasons.push(checker.typeToString(leaf));
+        return;
+      }
+      const elemParts = elem.isUnionType() ? (elem.getTypes() ?? []) : [elem];
+      for (const ep of elemParts) {
+        if (ep.flags & (TypeFlags.Null | TypeFlags.Undefined)) continue;
+        checkLeaf(ep, elemParts.length);
+      }
+      return;
+    }
+    if (!(leaf.flags & (TypeFlags.Object | TypeFlags.Intersection))) {
+      openEscapeReasons.push(checker.typeToString(leaf));
+      return;
+    }
+    const props = checker.getPropertiesOfType(leaf);
+    const indexInfos = checker.getIndexInfosOfType(leaf);
+    if (props.length === 0 && indexInfos.length === 0) {
+      openEscapeReasons.push(`empty object {} in ${resTypeStr}`);
+      return;
+    }
+    for (const idx of indexInfos) {
+      if (isOpenIndexValueType(idx.valueType, checker)) {
+        const symName = leaf.getSymbol()?.name ?? leaf.getAliasSymbol()?.name ?? "";
+        if (totalBranchesCount === 1 && symName === "SystemConfigDoc" && props.length >= 4) {
+          hasLegacySystemConfigIndex = true;
+        } else {
+          openEscapeReasons.push(`${checker.typeToString(leaf)} (open index signature -> ${checker.typeToString(idx.valueType)})`);
+        }
+      }
+    }
+
+    if (props.length === 0 && indexInfos.length === 1 && (indexInfos[0].keyType.flags & TypeFlags.String)) {
+      const vt = indexInfos[0].valueType;
+      if ((vt.flags & (TypeFlags.Object | TypeFlags.Intersection)) && !checker.isArrayType(vt)) {
+        unwrappedBranches.push(vt);
+        return;
+      }
+    }
+    unwrappedBranches.push(leaf);
+  };
+
+  for (const b of nonNullBranches) {
+    checkLeaf(b, nonNullBranches.length);
+  }
+
+  const fields = new Map();
+  for (const ub of unwrappedBranches) {
+    for (const prop of checker.getPropertiesOfType(ub)) {
+      const pType = checker.getTypeOfSymbol(prop);
+      const hasUndefined = pType?.isUnionType()
+        ? (pType.getTypes() ?? []).some((x) => Boolean(x.flags & TypeFlags.Undefined))
+        : Boolean(pType && (pType.flags & TypeFlags.Undefined));
+      const isOpt = Boolean(prop.flags & SymbolFlags.Optional) || hasUndefined;
+      const prev = fields.get(prop.name);
+      if (!prev) {
+        fields.set(prop.name, { optional: isOpt, count: 1 });
+      } else {
+        fields.set(prop.name, { optional: prev.optional || isOpt, count: prev.count + 1 });
+      }
+    }
+  }
+  for (const [k, v] of fields) {
+    fields.set(k, { optional: v.optional || v.count < unwrappedBranches.length });
+  }
+
+  const isLegacySystemConfigOnly =
+    hasLegacySystemConfigIndex && openEscapeReasons.length === 0 && nonNullBranches.length === 1;
+
+  return {
+    resTypeStr,
+    fields,
+    openEscapeReasons,
+    hasLegacySystemConfigIndex,
+    isLegacySystemConfigOnly,
+    topLevelNullable,
+    topLevelOptional,
+  };
+}
+
+function inspectTs7ProjectDir(projectDir, apiCwd) {
+  const cfgPath = path.join(projectDir, "tsconfig.json");
+  const api = new API({ cwd: apiCwd });
+  try {
+    const snap = api.updateSnapshot({ openProject: cfgPath });
+    const project = snap.getProject(cfgPath);
+    if (!project) {
+      throw new Error(`TS7 failed to open contract project "${cfgPath}"`);
+    }
+    const { program, checker } = project;
+    const actions = new Map();
+
+    const cloudContractsAbs = path.join(projectDir, `${CONTRACTS_REL_DIR}/cloudContracts.ts`);
+    const cloudSf = program.getSourceFile(cloudContractsAbs);
+    let cloudMapSym = null;
+    if (cloudSf) {
+      cloudSf.forEachChild((node) => {
+        if (
+          (node.kind === SyntaxKind.InterfaceDeclaration || node.kind === SyntaxKind.TypeAliasDeclaration) &&
+          node.name?.text === "CloudContractMap"
+        ) {
+          cloudMapSym = checker.getSymbolAtLocation(node.name);
+        }
+      });
+    }
+
+    const mapSymbols = [];
+    if (cloudMapSym) {
+      mapSymbols.push(cloudMapSym);
+    } else {
+      for (const fileName of program.getSourceFileNames()) {
+        const norm = fileName.replace(/\\/g, "/");
+        if (!norm.includes(`/${CONTRACTS_REL_DIR}/`)) continue;
+        const sf = program.getSourceFile(fileName);
+        if (!sf) continue;
+        sf.forEachChild((node) => {
+          if (
+            (node.kind === SyntaxKind.InterfaceDeclaration || node.kind === SyntaxKind.TypeAliasDeclaration) &&
+            node.name?.text?.endsWith("ContractMap")
+          ) {
+            const sym = checker.getSymbolAtLocation(node.name);
+            if (sym) mapSymbols.push(sym);
+          }
+        });
+      }
+    }
+
+    for (const sym of mapSymbols) {
+      const mapType =
+        sym.flags & SymbolFlags.TypeAlias
+          ? checker.getDeclaredTypeOfSymbol(sym)
+          : checker.getDeclaredTypeOfSymbol(sym);
+      for (const actSym of checker.getPropertiesOfType(mapType)) {
+        const entryType = checker.getTypeOfSymbol(actSym);
+        const resSym = entryType ? checker.getPropertyOfType(entryType, "res") : undefined;
+        const resType = resSym ? checker.getTypeOfSymbol(resSym) : undefined;
+        actions.set(actSym.name, inspectSingleActionResponseType(resType, checker));
+      }
+    }
+
+    return {
+      hasCloudContractMap: Boolean(cloudMapSym),
+      actions,
+    };
+  } finally {
+    api.close();
+  }
+}
+
+function copySharedSourcesRecursive(srcDir, dstDir) {
+  if (!fs.existsSync(srcDir)) return 0;
+  let count = 0;
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (ent.name === "__tests__" || ent.name === "__repro__" || ent.name === "node_modules" || ent.name === "dist") {
+      continue;
+    }
+    const srcAbs = path.join(srcDir, ent.name);
+    const dstAbs = path.join(dstDir, ent.name);
+    if (ent.isDirectory()) {
+      count += copySharedSourcesRecursive(srcAbs, dstAbs);
+    } else if (ent.isFile() && ent.name.endsWith(".ts") && !ent.name.endsWith(".test.ts")) {
+      fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+      fs.copyFileSync(srcAbs, dstAbs);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function writeMinimalSharedTsconfig(tmpProjectDir) {
+  fs.writeFileSync(
+    path.join(tmpProjectDir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        target: "ES2023",
+        lib: ["ES2023"],
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        allowImportingTsExtensions: true,
+        strict: true,
+        skipLibCheck: true,
+        noEmit: true,
+        types: [],
+      },
+      include: ["packages/shared/src/**/*.ts"],
+    }),
+    "utf8",
+  );
+}
+
+function resolveTs7ApiHostDir(preferredDir) {
+  const candidates = [preferredDir, ROOT].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "node_modules/typescript/package.json"))) {
+      return dir;
+    }
+  }
+  return ROOT;
+}
+
+function inspectTs7FromDir(baseDir, apiHostDir) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-compat-dir-"));
+  try {
+    const copied = copySharedSourcesRecursive(
+      path.join(baseDir, SHARED_SRC_REL_DIR),
+      path.join(tmpDir, SHARED_SRC_REL_DIR),
+    );
+    if (copied === 0) {
+      return { hasCloudContractMap: false, actions: new Map() };
+    }
+    writeMinimalSharedTsconfig(tmpDir);
+    return inspectTs7ProjectDir(tmpDir, apiHostDir);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function inspectTs7FromGitRef(rootDir, ref, apiHostDir) {
+  let cacheKey = null;
+  try {
+    const sha = execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (sha) {
+      cacheKey = `${path.resolve(rootDir, commonDir)}::${sha}`;
+      const cached = gitRefTs7ResponseCache.get(cacheKey);
+      if (cached) return cached;
+    }
+  } catch {
+    cacheKey = null;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-compat-ref-"));
+  try {
+    let rawTree = "";
+    try {
+      rawTree = execFileSync("git", ["ls-tree", "-r", "--name-only", ref, SHARED_SRC_REL_DIR], {
+        cwd: rootDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      return { hasCloudContractMap: false, actions: new Map() };
+    }
+    let written = 0;
+    for (const line of rawTree.split(/\r?\n/)) {
+      const rel = line.trim();
+      if (!rel || !rel.endsWith(".ts") || rel.endsWith(".test.ts") || rel.includes("/__tests__/")) continue;
+      const content = execFileSync("git", ["show", `${ref}:${rel}`], {
+        cwd: rootDir,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const dst = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, content, "utf8");
+      written += 1;
+    }
+    if (written === 0) {
+      return { hasCloudContractMap: false, actions: new Map() };
+    }
+    writeMinimalSharedTsconfig(tmpDir);
+    const result = inspectTs7ProjectDir(tmpDir, apiHostDir);
+    if (cacheKey) {
+      gitRefTs7ResponseCache.set(cacheKey, result);
+    }
+    return result;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function diffContractSnapshots(baseline, head, ts7Pair = null) {
   const violations = [];
   const allBaseActions = new Set([...baseline.metaActions, ...baseline.validatorSpecs.keys()]);
 
@@ -512,6 +954,18 @@ export function diffContractSnapshots(baseline, head) {
             action,
             field: reqField,
             message: `Action "${action}" added new required input field "${reqField}"`,
+          });
+        }
+      }
+      for (const field of [...(baseSpec.fields ?? [])].sort()) {
+        const stillActive = Boolean(headSpec.fields?.has(field));
+        const movedToDeprecated = headSpec.deprecatedFields.has(field);
+        if (!stillActive && !movedToDeprecated) {
+          violations.push({
+            kind: "input_field_removed",
+            action,
+            field,
+            message: `Action "${action}" removed released input field "${field}" from spec.fields without listing it in deprecatedFields`,
           });
         }
       }
@@ -550,14 +1004,101 @@ export function diffContractSnapshots(baseline, head) {
           }
         }
       }
-      if (baseContract.resFields.size > 0 && headContract.resFields.size > 0) {
+      if (!ts7Pair && baseContract.resFields.size > 0 && headContract.resFields.size > 0) {
         for (const field of [...baseContract.resFields.keys()].sort()) {
-          if (!headContract.resFields.has(field)) {
+          const baseMeta = baseContract.resFields.get(field);
+          const headMeta = headContract.resFields.get(field);
+          if (!headMeta) {
             violations.push({
               kind: "response_field_removed",
               action,
               field,
               message: `Action "${action}" removed released response field "${field}"`,
+            });
+          } else if (!baseMeta?.optional && headMeta.optional) {
+            violations.push({
+              kind: "response_field_made_optional",
+              action,
+              field,
+              message: `Action "${action}" weakened required response field "${field}" to optional`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (ts7Pair) {
+    const { baseTs7, headTs7 } = ts7Pair;
+    if (headTs7.hasCloudContractMap) {
+      for (const action of [...head.metaActions].sort()) {
+        if (!headTs7.actions.has(action)) {
+          violations.push({
+            kind: "response_open_record_escape",
+            action,
+            message: `Action "${action}" in CLOUD_ACTION_META is missing from CloudContractMap TS7 response audit`,
+          });
+        }
+      }
+    }
+
+    for (const [action, headInfo] of [...headTs7.actions.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const baseInfo = baseTs7.actions.get(action);
+      const unauthorizedSystemConfigEscape =
+        headInfo.hasLegacySystemConfigIndex && !baseInfo?.isLegacySystemConfigOnly;
+      if (headInfo.openEscapeReasons.length > 0 || unauthorizedSystemConfigEscape) {
+        const reasonText =
+          headInfo.openEscapeReasons.length > 0
+            ? headInfo.openEscapeReasons.join("; ")
+            : `${headInfo.resTypeStr} (open [key: string]: unknown index signature)`;
+        violations.push({
+          kind: "response_open_record_escape",
+          action,
+          message: `Action "${action}" top-level response degenerates into open/untyped shape: ${reasonText}`,
+        });
+      }
+    }
+
+    for (const [action, baseInfo] of [...baseTs7.actions.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      if (violations.some((v) => v.kind === "action_removed" && v.action === action)) continue;
+      const headInfo = headTs7.actions.get(action);
+      if (!headInfo) continue;
+
+      if ((!baseInfo.topLevelNullable && headInfo.topLevelNullable) || (!baseInfo.topLevelOptional && headInfo.topLevelOptional)) {
+        violations.push({
+          kind: "response_field_made_optional",
+          action,
+          field: "<response>",
+          message: `Action "${action}" weakened non-nullable response (${baseInfo.resTypeStr}) to nullable/optional (${headInfo.resTypeStr})`,
+        });
+      }
+
+      if (headInfo.openEscapeReasons.length > 0) continue;
+
+      for (const [field, baseFieldMeta] of [...baseInfo.fields.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const headFieldMeta = headInfo.fields.get(field);
+        if (!headFieldMeta) {
+          const already = violations.some(
+            (v) => v.kind === "response_field_removed" && v.action === action && v.field === field,
+          );
+          if (!already) {
+            violations.push({
+              kind: "response_field_removed",
+              action,
+              field,
+              message: `Action "${action}" removed released response field "${field}"`,
+            });
+          }
+        } else if (!baseFieldMeta.optional && headFieldMeta.optional) {
+          const already = violations.some(
+            (v) => v.kind === "response_field_made_optional" && v.action === action && v.field === field,
+          );
+          if (!already) {
+            violations.push({
+              kind: "response_field_made_optional",
+              action,
+              field,
+              message: `Action "${action}" weakened required response field "${field}" to optional`,
             });
           }
         }
@@ -588,8 +1129,10 @@ function isShallowGitRepo(rootDir) {
 export function checkContractCompat(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const startedAt = performance.now();
+  const apiHostDir = resolveTs7ApiHostDir(rootDir);
   let baselineLabel;
   let baselineFiles;
+  let baselineTag = null;
 
   if (opts.baselineDir) {
     baselineLabel = opts.baselineDir;
@@ -629,11 +1172,13 @@ export function checkContractCompat(opts = {}) {
         violations: [],
       };
     }
+    baselineTag = tag;
     baselineLabel = tag;
     baselineFiles = readFilesFromGitRef(rootDir, tag);
   }
 
-  const headFiles = opts.headDir ? readFilesFromDir(opts.headDir) : readFilesFromDir(rootDir);
+  const headTargetDir = opts.headDir ?? rootDir;
+  const headFiles = readFilesFromDir(headTargetDir);
   const baseline = extractContractSnapshot(baselineFiles);
   if (baseline.metaActions.size === 0) {
     return {
@@ -647,23 +1192,83 @@ export function checkContractCompat(opts = {}) {
     };
   }
   const head = extractContractSnapshot(headFiles);
-  const diff = diffContractSnapshots(baseline, head);
+
+  const baseTs7 = opts.baselineDir
+    ? inspectTs7FromDir(opts.baselineDir, apiHostDir)
+    : inspectTs7FromGitRef(rootDir, baselineTag, apiHostDir);
+  const headTs7 = inspectTs7FromDir(headTargetDir, apiHostDir);
+  const ts7Pair = baseTs7.actions.size > 0 || headTs7.actions.size > 0 ? { baseTs7, headTs7 } : null;
+
+  const diff = diffContractSnapshots(baseline, head, ts7Pair);
   return {
     ok: diff.ok,
     skipped: false,
     baseTag: baselineLabel,
     baselineActionCount: baseline.metaActions.size,
     headActionCount: head.metaActions.size,
+    ts7AuditedResponseActions: headTs7.actions.size,
     durationMs: Math.round(performance.now() - startedAt),
     violations: diff.violations,
   };
 }
 
 export const CONTRACT_COMPAT_BYPASS_PROBES = Object.freeze([
-  { id: "action_removed_blocked", expectedKind: "action_removed", relPath: "packages/shared/src/contracts/metaContracts.ts", search: '  "buyer.claimPassport": { domain: "buyer", readOnly: false, authLevel: "buyer" },\n', replace: "" },
-  { id: "required_field_added_blocked", expectedKind: "required_field_added", relPath: "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts", search: '"buyer.claimPassport": { fields: { bagQrCode: "string" }, required: ["bagQrCode"] },', replace: '"buyer.claimPassport": { fields: { bagQrCode: "string", extraRequired: "string" }, required: ["bagQrCode", "extraRequired"] },' },
-  { id: "enum_narrowed_blocked", expectedKind: "enum_narrowed", relPath: "packages/shared/src/contracts/metaContracts.ts", search: ', "quality_defect"]', replace: "]" },
-  { id: "response_field_removed_blocked", expectedKind: "response_field_removed", relPath: "packages/shared/src/contracts/buyerContracts.ts", search: "  alreadyClaimed: boolean;\n", replace: "" },
+  {
+    id: "action_removed_blocked",
+    expectedKind: "action_removed",
+    relPath: "packages/shared/src/contracts/metaContracts.ts",
+    search: '  "buyer.claimPassport": { domain: "buyer", readOnly: false, authLevel: "buyer" },\n',
+    replace: "",
+  },
+  {
+    id: "required_field_added_blocked",
+    expectedKind: "required_field_added",
+    relPath: "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts",
+    search: '"buyer.claimPassport": { fields: { bagQrCode: "string" }, required: ["bagQrCode"] },',
+    replace: '"buyer.claimPassport": { fields: { bagQrCode: "string", extraRequired: "string" }, required: ["bagQrCode", "extraRequired"] },',
+  },
+  {
+    id: "input_field_removed_blocked",
+    expectedKind: "input_field_removed",
+    relPath: "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts",
+    search: '  "auth.login": f("phoneCode phone nickname"),',
+    replace: '  "auth.login": f("phoneCode phone"),',
+  },
+  {
+    id: "enum_narrowed_blocked",
+    expectedKind: "enum_narrowed",
+    relPath: "packages/shared/src/contracts/metaContracts.ts",
+    search: ', "quality_defect"]',
+    replace: "]",
+  },
+  {
+    id: "response_field_removed_blocked",
+    expectedKind: "response_field_removed",
+    relPath: "packages/shared/src/contracts/buyerContracts.ts",
+    search: "  alreadyClaimed: boolean;\n",
+    replace: "",
+  },
+  {
+    id: "response_field_made_optional_blocked",
+    expectedKind: "response_field_made_optional",
+    relPath: "packages/shared/src/contracts/buyerContracts.ts",
+    search: "  alreadyClaimed: boolean;\n",
+    replace: "  alreadyClaimed?: boolean;\n",
+  },
+  {
+    id: "response_open_record_escape_blocked",
+    expectedKind: "response_open_record_escape",
+    relPath: "packages/shared/src/contracts/buyerContracts.ts",
+    search: "export interface BuyerPassportClaimView {",
+    replace: "export type BuyerPassportClaimView = Record<string, unknown>;\ninterface __UnusedBuyerPassportClaimView {",
+  },
+  {
+    id: "response_union_open_record_escape_blocked",
+    expectedKind: "response_open_record_escape",
+    relPath: "packages/shared/src/contracts/buyerContracts.ts",
+    search: "export interface BuyerPassportClaimView {",
+    replace: "export type BuyerPassportClaimView = __OrigBuyerPassportClaimView | Record<string, unknown>;\ninterface __OrigBuyerPassportClaimView {",
+  },
 ]);
 
 function main() {
@@ -692,7 +1297,7 @@ function main() {
     console.warn(`[check:contract-compat] WARN/SKIP — ${report.warning} (${report.durationMs}ms)`);
   } else if (report.ok) {
     console.log(
-      `[check:contract-compat] OK — base=${report.baseTag} (${report.baselineActionCount}->${report.headActionCount} actions, 0 breaking changes, ${report.durationMs}ms)`,
+      `[check:contract-compat] OK — base=${report.baseTag} (${report.baselineActionCount}->${report.headActionCount} actions, ts7Res=${report.ts7AuditedResponseActions ?? 0}, 0 breaking changes, ${report.durationMs}ms)`,
     );
   } else {
     console.error(`[check:contract-compat] FAILED — base=${report.baseTag} found ${report.violations.length} breaking change(s) (${report.durationMs}ms):`);

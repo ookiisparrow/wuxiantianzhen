@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkAdminIndexHtmlSecurity, runTs7SemanticGuards } from "../lint/ts7-semantic-guards.mjs";
 import {
   evalSubVectors,
   matchesExpectedToken,
@@ -22,6 +23,190 @@ export const P0_RUNTIME_KEYS = Object.freeze([
   "B37::hook_blocks_direct_main_push_and_gh_admin_merge",
   "B37::ai_review_gate_scope_downgrade_and_fail_closed",
 ]);
+
+export const B39_TS7_PROBES = Object.freeze([
+  {
+    caseId: "B39",
+    subId: "ts7_route_destructured_db_direct_call",
+    wave: "P0",
+    expectedKind: "route_direct_db_access",
+    relPath: "packages/cloud/src/runtime/routes/__b39_route_destructured_db.ts",
+    content: [
+      'import { COLLECTIONS } from "@wxtz/shared";',
+      'import type { CloudRequestContext } from "./types.ts";',
+      "export async function b39RouteDestructured(ctx: CloudRequestContext): Promise<unknown> {",
+      "  const { db } = ctx;",
+      '  return db.get(COLLECTIONS.CONFIG, "k");',
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    caseId: "B39",
+    subId: "ts7_route_db_widening_helper",
+    wave: "P0",
+    expectedKind: "route_db_widening",
+    relPath: "packages/cloud/src/runtime/routes/__b39_route_widening.ts",
+    content: [
+      'import type { CloudRequestContext } from "./types.ts";',
+      "function smuggleDb(untyped: unknown): unknown {",
+      "  return untyped;",
+      "}",
+      "export function b39RouteWidened(ctx: CloudRequestContext): unknown {",
+      "  return smuggleDb(ctx.db);",
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    caseId: "B39",
+    subId: "ts7_route_db_untrusted_kit_sink",
+    wave: "P0",
+    expectedKind: "route_untrusted_db_sink",
+    relPath: "packages/cloud/src/runtime/routes/__b39_route_untrusted_sink.ts",
+    content: [
+      'import { asOrderId } from "@wxtz/shared";',
+      'import { transitionOrderStatus } from "../../kit/transition.ts";',
+      'import type { CloudRequestContext } from "./types.ts";',
+      "export async function b39RouteUntrusted(ctx: CloudRequestContext): Promise<unknown> {",
+      '  return transitionOrderStatus(ctx.db, asOrderId("ord_b39"), "closed", () => true);',
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    caseId: "B39",
+    subId: "ts7_route_db_reflection_get",
+    wave: "P0",
+    expectedKind: "route_db_reflection_access",
+    relPath: "packages/cloud/src/runtime/routes/__b39_route_reflect_db.ts",
+    content: [
+      'import type { CloudRequestContext } from "./types.ts";',
+      "export function b39RouteReflect(ctx: CloudRequestContext, key: string): unknown {",
+      "  return Reflect.get(ctx, key);",
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    caseId: "B39",
+    subId: "ts7_wrapper_cas_moved_discarded",
+    wave: "P0",
+    expectedKind: "discarded_wrapper_cas",
+    relPath: "packages/cloud/src/services/__b39_wrapper_cas_moved.ts",
+    content: [
+      "async function customWrapperMove(ok: boolean): Promise<{ moved: boolean; nextVersion: number }> {",
+      "  return { moved: ok, nextVersion: 2 };",
+      "}",
+      "export async function b39DiscardMoved(ok: boolean): Promise<void> {",
+      "  await customWrapperMove(ok);",
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    caseId: "B39",
+    subId: "ts7_wrapper_cas_updated_promise_all_discarded",
+    wave: "P0",
+    expectedKind: "discarded_wrapper_cas",
+    relPath: "packages/cloud/src/services/__b39_wrapper_cas_updated.ts",
+    content: [
+      "async function customWrapperPatch(ok: boolean): Promise<{ updated: boolean }> {",
+      "  return { updated: ok };",
+      "}",
+      "export async function b39DiscardUpdated(ok: boolean): Promise<void> {",
+      "  await Promise.all([customWrapperPatch(ok)]);",
+      "}",
+      "",
+    ].join("\n"),
+  },
+]);
+
+export const B39_ADMIN_HTML_PROBES = Object.freeze([
+  {
+    caseId: "B39",
+    subId: "parse5_admin_html_inline_onclick",
+    wave: "P0",
+    expectedKind: "admin_html_inline_event_handler",
+    mutation: {
+      kind: "replace",
+      relPath: "packages/admin/index.html",
+      search: '<body class="helper-offline">',
+      replace: '<body class="helper-offline" onclick="alert(1)">',
+    },
+  },
+  {
+    caseId: "B39",
+    subId: "parse5_admin_html_javascript_url",
+    wave: "P0",
+    expectedKind: "admin_html_dangerous_url",
+    mutation: {
+      kind: "replace",
+      relPath: "packages/admin/index.html",
+      search: '<body class="helper-offline">',
+      replace: '<body class="helper-offline"><a href="javascript:alert(1)">bad</a>',
+    },
+  },
+  {
+    caseId: "B39",
+    subId: "parse5_admin_html_external_script_src",
+    wave: "P0",
+    expectedKind: "admin_html_disallowed_script_src",
+    mutation: {
+      kind: "replace",
+      relPath: "packages/admin/index.html",
+      search: "</body>",
+      replace: '<script src="https://evil.example/x.js"></script></body>',
+    },
+  },
+]);
+
+export function runB39SemanticAndHtmlProbes(sandboxDir) {
+  const outcomes = new Map();
+  const ts7Fallbacks = [];
+  withSandboxMutations(
+    sandboxDir,
+    B39_TS7_PROBES.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
+    () => {
+      const report = runTs7SemanticGuards({ rootDir: sandboxDir, adminHtml: false });
+      for (const p of B39_TS7_PROBES) {
+        const hit = report.violations.find((v) => v.file === p.relPath && v.kind === p.expectedKind);
+        if (hit) {
+          outcomes.set(p.subId, { blocked: true, detail: summarizeOutput(hit.message) });
+        } else {
+          ts7Fallbacks.push(p);
+        }
+      }
+    },
+  );
+
+  for (const p of ts7Fallbacks) {
+    withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
+      const report = runTs7SemanticGuards({ rootDir: sandboxDir, adminHtml: false });
+      const hit = report.violations.find((v) => v.file === p.relPath && v.kind === p.expectedKind);
+      outcomes.set(p.subId, {
+        blocked: Boolean(hit),
+        detail: hit ? summarizeOutput(hit.message) : `expected ${p.expectedKind} on ${p.relPath}, got ${JSON.stringify(report.violations)}`,
+      });
+    });
+  }
+
+  for (const hp of B39_ADMIN_HTML_PROBES) {
+    withSandboxMutations(sandboxDir, [hp.mutation], () => {
+      const violations = checkAdminIndexHtmlSecurity(sandboxDir);
+      const hit = violations.find((v) => v.kind === hp.expectedKind);
+      outcomes.set(hp.subId, {
+        blocked: Boolean(hit),
+        detail: hit ? summarizeOutput(hit.message) : `expected ${hp.expectedKind}, got ${JSON.stringify(violations)}`,
+      });
+    });
+  }
+
+  return [...B39_TS7_PROBES, ...B39_ADMIN_HTML_PROBES].map((p) => {
+    const res = outcomes.get(p.subId) ?? { blocked: false, detail: "missing probe outcome" };
+    return { id: p.subId, wave: "P0", ...res };
+  });
+}
 
 export function buildP0Probes() {
   return {
@@ -505,6 +690,15 @@ export function buildP0Cases() {
           P0_RUNTIME_KEYS.filter((key) => key.startsWith("B37::")).map((key) => ({ id: key.split("::")[1], key })),
           (sub) => runSingleRuntimeProbe(sandboxDir, sub.key),
         );
+      },
+    },
+    {
+      id: "B39",
+      wave: "P0",
+      title: "TS7 semantic route DbAdapter flow, wrapper CAS return-value guard, and parse5 admin index.html security",
+      run(sandboxDir) {
+        const rows = runB39SemanticAndHtmlProbes(sandboxDir);
+        return evalSubVectors(rows, (row) => ({ blocked: row.blocked, detail: row.detail }));
       },
     },
   ];

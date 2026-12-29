@@ -562,6 +562,11 @@ function resolveStaticStringExpr(context, expr, visitedVars = new Set()) {
   if (cur.type === "TemplateLiteral" && cur.expressions.length === 0 && cur.quasis.length === 1) {
     return cur.quasis[0].value?.cooked ?? null;
   }
+  if (cur.type === "BinaryExpression" && cur.operator === "+") {
+    const left = resolveStaticStringExpr(context, cur.left, visitedVars);
+    const right = resolveStaticStringExpr(context, cur.right, visitedVars);
+    return left !== null && right !== null ? left + right : null;
+  }
   if (cur.type !== "Identifier") return null;
   const variable = resolveIdentifierVariable(context, cur);
   if (!variable || visitedVars.has(variable)) return null;
@@ -2647,9 +2652,83 @@ function collectAssignmentWriteTargets(pattern, out = []) {
   return out;
 }
 
-function checkAdminMemberWriteTarget(context, target, reportNode, verb) {
+const FORBIDDEN_PLAIN_OBJECT_WRITE_KEYS = new Set([
+  ...RAW_HTML_WRITE_PROPS,
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const ADMIN_URL_SINK_PROPS = new Set(["href", "src", "action", "formAction"]);
+const ADMIN_DANGEROUS_URL_RE = /^(?:javascript|vbscript):|^data:[^,]*text\/html/i;
+
+function isDangerousStaticUrlString(raw) {
+  if (typeof raw !== "string") return false;
+  const stripped = raw.replace(/[\u0000-\u0020\u007f]+/g, "");
+  return ADMIN_DANGEROUS_URL_RE.test(stripped);
+}
+
+function isPlainCollectionFactoryCall(context, callExpr) {
+  const cur = unwrapCalleeDown(callExpr);
+  if (!cur || cur.type !== "CallExpression") return false;
+  const parts = resolveGlobalMemberChain(context, cur.callee);
+  if (!parts || parts.length !== 2 || parts[0] !== "Object") return false;
+  if (parts[1] === "fromEntries") return true;
+  if (parts[1] === "create") {
+    const firstArg = unwrapCalleeDown(cur.arguments?.[0]);
+    return Boolean(firstArg && firstArg.type === "Literal" && firstArg.value === null);
+  }
+  return false;
+}
+
+function isProvablyPlainLocalCollection(context, expr, visitedVars = new Set()) {
+  const cur = unwrapCalleeDown(expr);
+  if (!cur) return false;
+  if (cur.type === "ObjectExpression" || cur.type === "ArrayExpression") return true;
+  if (cur.type === "CallExpression") return isPlainCollectionFactoryCall(context, cur);
+  if (cur.type === "AssignmentExpression" && (cur.operator === "??=" || cur.operator === "||=" || cur.operator === "=")) {
+    return (
+      cur.left?.type === "MemberExpression" &&
+      isProvablyPlainLocalCollection(context, cur.left.object, visitedVars) &&
+      isProvablyPlainLocalCollection(context, cur.right, visitedVars)
+    );
+  }
+  if (cur.type !== "Identifier") return false;
+  if (GLOBAL_SCOPE_NAMES.has(cur.name) || cur.name === "document" || cur.name === "location") return false;
+  const variable = resolveIdentifierVariable(context, cur);
+  if (!variable || visitedVars.has(variable)) return false;
+  const defs = variable.defs ?? [];
+  if (defs.length !== 1) return false;
+  const def = defs[0];
+  if (
+    def.type !== "Variable" ||
+    def.node?.type !== "VariableDeclarator" ||
+    def.node.id?.type !== "Identifier" ||
+    !def.node.init
+  ) {
+    return false;
+  }
+  visitedVars.add(variable);
+  if (!isProvablyPlainLocalCollection(context, def.node.init, visitedVars)) return false;
+  for (const ref of variable.references ?? []) {
+    if (!ref.isWrite?.()) continue;
+    if (ref.identifier === def.node.id) continue;
+    const writeParent = ref.identifier?.parent;
+    if (
+      !writeParent ||
+      writeParent.type !== "AssignmentExpression" ||
+      writeParent.operator !== "=" ||
+      writeParent.left !== ref.identifier ||
+      !isProvablyPlainLocalCollection(context, writeParent.right, visitedVars)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function checkAdminMemberWriteTarget(context, target, reportNode, verb, rhsExpr = null) {
   if (!target || target.type !== "MemberExpression") return;
-  const prop = getMemberPropertyName(target);
+  const prop = getResolvedMemberPropertyName(context, target);
   if (prop && RAW_HTML_WRITE_PROPS.has(prop)) {
     context.report({
       node: reportNode,
@@ -2657,10 +2736,30 @@ function checkAdminMemberWriteTarget(context, target, reportNode, verb) {
     });
     return;
   }
-  if (target.computed) {
+  if (prop && FORBIDDEN_PLAIN_OBJECT_WRITE_KEYS.has(prop)) {
     context.report({
       node: reportNode,
-      message: `Computed property ${verb} (obj[expr]) is forbidden in packages/admin/src to prevent dynamic .innerHTML/.outerHTML/.srcdoc sinks. Use a Map or static property with setHtml(el, html\`...\`) instead.`,
+      message: `Unsafe prototype property .${prop} ${verb} is forbidden in packages/admin/src.`,
+    });
+    return;
+  }
+  if (rhsExpr && prop && (ADMIN_URL_SINK_PROPS.has(prop) || prop === "location")) {
+    const rhsStr = resolveStaticStringExpr(context, rhsExpr);
+    if (isDangerousStaticUrlString(rhsStr)) {
+      context.report({
+        node: reportNode,
+        message: `Executable javascript:/data:text/html URL ${verb} on .${prop} is forbidden in packages/admin/src.`,
+      });
+      return;
+    }
+  }
+  if (target.computed) {
+    if (isProvablyPlainLocalCollection(context, target.object)) {
+      return;
+    }
+    context.report({
+      node: reportNode,
+      message: `Computed property ${verb} (obj[expr]) on potential DOM/global receiver is forbidden in packages/admin/src to prevent dynamic .innerHTML/.outerHTML/.srcdoc sinks. Bind a local plain object literal / Object.create(null) / Map, or use setHtml(el, html\`...\`).`,
     });
   }
 }
@@ -2739,9 +2838,9 @@ const noRawInnerHtmlRule = {
       return false;
     }
 
-    const checkWritePattern = (left, reportNode, verb) => {
+    const checkWritePattern = (left, reportNode, verb, rhsExpr = null) => {
       for (const target of collectAssignmentWriteTargets(left)) {
-        checkAdminMemberWriteTarget(context, target, reportNode, verb);
+        checkAdminMemberWriteTarget(context, target, reportNode, verb, rhsExpr);
       }
     };
 
@@ -2892,6 +2991,25 @@ const noRawInnerHtmlRule = {
         });
         return true;
       }
+      if (prop === "setAttribute") {
+        const attrName = resolveStaticStringExpr(context, callArgs?.[0]);
+        const attrVal = resolveStaticStringExpr(context, callArgs?.[1]);
+        const lowerAttr = typeof attrName === "string" ? attrName.trim().toLowerCase() : null;
+        if (lowerAttr && (/^on/i.test(lowerAttr) || lowerAttr === "srcdoc")) {
+          context.report({
+            node: reportNode,
+            message: `.setAttribute("${attrName}", ...) is forbidden in packages/admin/src.`,
+          });
+          return true;
+        }
+        if (lowerAttr && isDangerousStaticUrlString(attrVal)) {
+          context.report({
+            node: reportNode,
+            message: `.setAttribute("${attrName}", "javascript:/data:text/html...") is forbidden in packages/admin/src.`,
+          });
+          return true;
+        }
+      }
       return false;
     }
 
@@ -2972,7 +3090,7 @@ const noRawInnerHtmlRule = {
         }
       },
       AssignmentExpression(node) {
-        checkWritePattern(node.left, node, "assignment");
+        checkWritePattern(node.left, node, "assignment", node.right);
       },
       UpdateExpression(node) {
         checkAdminMemberWriteTarget(context, unwrapCalleeDown(node.argument), node, "update");
@@ -3438,6 +3556,61 @@ function isDbReceiver(context, expr, visitedVars = new Set(), paramBindings = ne
   return false;
 }
 
+function astSubtreeHasNodePredicate(root, predicate) {
+  if (!root || typeof root !== "object") return false;
+  if (predicate(root)) return true;
+  for (const [key, val] of Object.entries(root)) {
+    if (key === "parent" || key === "loc" || key === "range") continue;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === "object" && astSubtreeHasNodePredicate(item, predicate)) return true;
+      }
+    } else if (val && typeof val === "object" && typeof val.type === "string") {
+      if (astSubtreeHasNodePredicate(val, predicate)) return true;
+    }
+  }
+  return false;
+}
+
+function isRouteCtxOrDbCarrierArg(context, expr) {
+  const cur = unwrapTransparentNode(expr);
+  if (!cur) return false;
+  if (isDbReceiver(context, cur)) return true;
+  if (cur.type !== "Identifier") return false;
+  if (/^(?:ctx|context|routeCtx)$/i.test(cur.name)) return true;
+  const variable = resolveIdentifierVariable(context, cur);
+  if (!variable) return false;
+  for (const def of variable.defs ?? []) {
+    const typeAnn = def.name?.typeAnnotation?.typeAnnotation ?? def.node?.id?.typeAnnotation?.typeAnnotation;
+    if (!typeAnn) continue;
+    if (
+      astSubtreeHasNodePredicate(
+        typeAnn,
+        (n) =>
+          (n.type === "TSTypeReference" && n.typeName?.type === "Identifier" && /Context/.test(n.typeName.name)) ||
+          (n.type === "TSPropertySignature" && getPropertyKeyName(n) === "db"),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeTypedNullProtoObjectCreate(node, viaCallApply) {
+  if (viaCallApply || (node.arguments?.length ?? 0) !== 1) return false;
+  const firstArg = unwrapTransparentNode(node.arguments[0]);
+  if (!firstArg || firstArg.type !== "Literal" || firstArg.value !== null) return false;
+  let cur = node;
+  while (cur.parent?.type === "ParenthesizedExpression") cur = cur.parent;
+  const parent = cur.parent;
+  if (!parent || parent.type !== "VariableDeclarator" || parent.init !== cur) return false;
+  if (parent.parent?.type !== "VariableDeclaration" || parent.parent.kind !== "const") return false;
+  const typeAnn = parent.id?.typeAnnotation?.typeAnnotation;
+  if (!typeAnn) return false;
+  return !astSubtreeHasNodePredicate(typeAnn, (n) => n.type === "TSAnyKeyword");
+}
+
 function isAsConstExpression(node) {
   const ann = node?.typeAnnotation;
   if (!ann) return false;
@@ -3508,18 +3681,36 @@ const noRouteDirectDbRule = {
         }
       },
       CallExpression(node) {
-        for (const arg of node.arguments ?? []) {
+        const { target: callee, viaCallApply, firstMethod } = unwrapCallApplyTarget(context, node.callee);
+        const globalPair = resolveGlobalMemberChain(context, callee);
+        const isReflectiveDbGlobal =
+          Boolean(
+            globalPair &&
+              globalPair.length === 2 &&
+              ((globalPair[0] === "Reflect" &&
+                (globalPair[1] === "get" || globalPair[1] === "has" || globalPair[1] === "getOwnPropertyDescriptor")) ||
+                (globalPair[0] === "Object" &&
+                  (globalPair[1] === "getOwnPropertyDescriptor" ||
+                    globalPair[1] === "getOwnPropertyDescriptors" ||
+                    globalPair[1] === "hasOwn"))),
+          );
+        const callArgs = node.arguments ?? [];
+        for (const arg of callArgs) {
           if (isTypeOnlyAstPosition(arg)) continue;
-          const argStr = resolveStaticStringExpr(context, arg);
-          if (argStr === "db") {
+          if (resolveStaticStringExpr(context, arg) !== "db") continue;
+          const hasCtxSibling = callArgs.some((other) => other !== arg && isRouteCtxOrDbCarrierArg(context, other));
+          const localFn = resolveLocalFunctionNode(context, callee);
+          const callsComputedHelper = Boolean(
+            localFn && astSubtreeHasNodePredicate(localFn.body, (n) => n.type === "MemberExpression" && Boolean(n.computed)),
+          );
+          if (isReflectiveDbGlobal || hasCtxSibling || callsComputedHelper) {
             context.report({
               node: arg,
-              message: 'Route handler must not pass runtime string literal "db" as an argument.',
+              message: 'Route handler must not reflect or dynamically pick property "db". Pass ctx.db explicitly into a service helper.',
             });
             return;
           }
         }
-        const { target: callee, viaCallApply, firstMethod } = unwrapCallApplyTarget(context, node.callee);
         if (!callee || callee.type !== "MemberExpression") return;
         const propName = getResolvedMemberPropertyName(context, callee);
         if (!propName) return;
@@ -3605,12 +3796,14 @@ const noRouteTypeAssertionRule = {
           return;
         }
         if (parts && parts.length === 2 && parts[0] === "Object" && parts[1] === "create") {
-          context.report({
-            node,
-            message:
-              "Route handler must not call Object.create(). Build plain records with object literals or sanitize inputs with readPlainRecord()/requirePlainObject() in packages/cloud/src/kit/parse.ts.",
-          });
-          return;
+          if (!isSafeTypedNullProtoObjectCreate(node, viaCallApply)) {
+            context.report({
+              node,
+              message:
+                "Route handler must not call untyped Object.create() (which returns any). Bind Object.create(null) directly to an explicitly typed const variable (e.g. const map: Record<string, number> = Object.create(null)) or use object literals.",
+            });
+            return;
+          }
         }
         if (parts && parts.length === 2 && parts[0] === "Reflect" && parts[1] === "construct") {
           context.report({
@@ -3669,7 +3862,7 @@ const noRouteTypeAssertionRule = {
             context.report({
               node,
               message:
-                "Route handler must not reference Object.create. Build plain records with object literals or readPlainRecord()/requirePlainObject() in packages/cloud/src/kit/parse.ts.",
+                "Route handler must not reference detached Object.create. Bind Object.create(null) directly to an explicitly typed const variable or use object literals.",
             });
             return;
           }

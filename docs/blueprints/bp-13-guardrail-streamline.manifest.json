@@ -232,7 +232,7 @@
       "id": "BP13-04",
       "title": "TS7语义级契约响应/字段兼容门禁、路由DB流向与包装CAS静态守卫、Admin HTML/XSS扫描与verify:changed快检",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -266,7 +266,10 @@
       "branch": "feat/bp13-04-ts7-contract-route-guards-and-fast-verify",
       "requiresHumanGate": false,
       "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-04",
-      "acceptanceSummary": "基于 TS7 typescript/unstable/sync API 新建 scripts/lint/ts7-semantic-guards.mjs（用毕必调 api.close()）；升级 check-contract-compat.mjs 拦截删除已发布 spec.fields（除非转入 deprecatedFields）并用 TS7 TypeChecker 实现 133/133 Action 响应字段全覆盖对账，拦截 Record<string, unknown>、T | Record<string, unknown> 混合逃逸与必选响应字段变可选；在不改业务路由代码的前提下用 TS7 校验 routes/*.ts 内 DbAdapter 类型表达式（含解构/别名/宽化）仅允许作为实参流入 services/**、kit/{auth,config,routeAuth}.ts 与 runtime/adminJwt.ts，并对返回 {moved}/{updated} 的自建包装 CAS 函数实施防丢弃检查；在 wxtz/no-raw-innerhtml 放行 Admin 普通对象安全计算属性写（保持 B05/B06/B23/B29..B34 恶意探针 100% 拦截）并用 parse5 扫描 packages/admin/index.html 内联事件/javascript: URL/外链脚本；新增无状态按包秒级快检 npm run verify:changed（scripts/verify-changed.mjs）并校准 AGENTS.md §5。"
+      "acceptanceSummary": "基于 TS7 typescript/unstable/sync API 新建 scripts/lint/ts7-semantic-guards.mjs（用毕必调 api.close()）；升级 check-contract-compat.mjs 拦截删除已发布 spec.fields（除非转入 deprecatedFields）并用 TS7 TypeChecker 实现 133/133 Action 响应字段全覆盖对账，拦截 Record<string, unknown>、T | Record<string, unknown> 混合逃逸与必选响应字段变可选；在不改业务路由代码的前提下用 TS7 校验 routes/*.ts 内 DbAdapter 类型表达式（含解构/别名/宽化）仅允许作为实参流入 services/**、kit/{auth,config,routeAuth}.ts 与 runtime/adminJwt.ts，并对返回 {moved}/{updated} 的自建包装 CAS 函数实施防丢弃检查；在 wxtz/no-raw-innerhtml 放行 Admin 普通对象安全计算属性写（保持 B05/B06/B23/B29..B34 恶意探针 100% 拦截）并用 parse5 扫描 packages/admin/index.html 内联事件/javascript: URL/外链脚本；新增无状态按包秒级快检 npm run verify:changed（scripts/verify-changed.mjs）并校准 AGENTS.md §5。",
+      "netProdLines": 2780,
+      "cloudBundleBytes": 1001608,
+      "note": "Added TS7 typescript/unstable/sync semantic guards in scripts/lint/ts7-semantic-guards.mjs with guaranteed api.close(), median 1,121 ms across 5 runs, covering routes/*.ts DbAdapter flow allowlist, {moved}/{updated} wrapper CAS return checks, and parse5 packages/admin/index.html scan. Upgraded scripts/check-contract-compat.mjs with 133/133 TS7 response field, optionality, and open-record-escape checks plus spec.fields input_field_removed guard. Allowed safe plain-object computed property writes in wxtz/no-raw-innerhtml and typed const Object.create(null) plus benign 'db' string args in routes/*.ts while keeping 39/39 B01..B39 bypass-range PASS. Added stateless scripts/verify-changed.mjs with Tier 0 median 226 ms, Tier 1 median 345 ms, and Tier 2 mp-weaver 847 ms. netProdLines +2780, dist/cloud/wxtz-api unchanged at 1,001,608 B."
     }
   ]
 }
