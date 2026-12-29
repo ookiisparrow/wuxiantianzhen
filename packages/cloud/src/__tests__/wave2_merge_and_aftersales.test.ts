@@ -46,6 +46,8 @@ import {
   weaverStockId,
   type TxDbAdapter,
 } from "../index.ts";
+import { syncDouyinPackageLogistics } from "../services/douyinCsv/logisticsSync.ts";
+import { resolveDouyinExternalOrderIndices } from "../services/douyinCsv/shared.ts";
 import { createHarness, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefundRow, mkShipment, mkSticker, mkStock, mkWeaver, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Wave 2 [M4-03]: recordAutoReshipCancelOnly rejects stale expectedTrackingNo with CAS_CONFLICT without wiping live T2", async () => {
@@ -1000,3 +1002,59 @@ test("PR-18a.4: dual-channel logistics loss compensation & courier claim recover
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wMp._id, "TZ-SASA-01"))), null);
   assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
 });
+
+test("BP12-D3 (#80): logisticsSync CAS_CONFLICT interpolates effPkgId after redirect and ambiguous map indexes parentExternalOrderId", async () => {
+  const h = createHarness();
+  const pkgRedirect = mkPkg("pkg_80_eff", { channel: "douyin_online", status: "ready_to_ship", orderIds: ["ord_80_1"], externalOrderIds: ["DY_80_C1"] });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, pkgRedirect],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_80_C1"), orderId: asOrderId("ord_80_1"), packageId: pkgRedirect._id, indexPurpose: "fulfillment", createdAt: h.now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_80_AMB_C"), orderId: asOrderId("ord_80_a"), packageId: asPackageId("pkg_80_a"), parentExternalOrderId: "DY_80_AMB_P", indexPurpose: "fulfillment", returnStationResale: true, createdAt: h.now }],
+  ]);
+
+  const resolved = await resolveDouyinExternalOrderIndices(h.db, ["DY_80_AMB_P"]);
+  assert.equal(resolved.ambiguous.has("DY_80_AMB_C"), true);
+  assert.equal(resolved.ambiguous.has("DY_80_AMB_P"), true);
+  assert.equal(resolved.ambiguous.get("DY_80_AMB_P")?.doc._id, externalOrderIndexId("douyin_online", "DY_80_AMB_C"));
+
+  const capturedErrors: string[] = [];
+  const origTx = h.db.transaction.bind(h.db);
+  const proxyDb = Object.create(h.db) as InMemoryDb;
+  proxyDb.transaction = async (fn) => {
+    try {
+      return await origTx(async (tx) => {
+        const wrappedTx: TxDbAdapter = {
+          isTransaction: true,
+          get: (col, id) => tx.get(col as never, id as never),
+          insert: (col, doc) => tx.insert(col as never, doc as never),
+          put: (col, doc) => tx.put(col as never, doc as never),
+          remove: (col, id) => tx.remove(col as never, id as never),
+          transaction: (nested) => nested(wrappedTx),
+          atomicUpdate: async (col, id, guard, mutate) => {
+            if (col === COLLECTIONS.ORDER_PACKAGES && String(id) === pkgRedirect._id) {
+              return { updated: false, doc: null };
+            }
+            return tx.atomicUpdate(col as never, id as never, guard as never, mutate as never);
+          },
+        };
+        return fn(wrappedTx);
+      });
+    } catch (err: unknown) {
+      if (err instanceof AppError) capturedErrors.push(err.message);
+      throw err;
+    }
+  };
+  const syncRes = await syncDouyinPackageLogistics(
+    proxyDb,
+    new Map(),
+    "pkg_80_stale_hint",
+    { externalOrderId: "DY_80_C1", trackingNo: "ZT_80_TRK", pickedUpAtMs: h.now },
+    h.now,
+    { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 },
+    new Map(),
+  );
+  assert.equal(syncRes.casConflict, true);
+  assert.ok(capturedErrors.length > 0);
+  assert.ok(capturedErrors.every((m) => m.includes("pkg_80_eff") && !m.includes("pkg_80_stale_hint")));
+});
+

@@ -403,7 +403,7 @@ export async function requestMpBuyerRefund(
   const dupRefundErr = "该订单已有处理中的退款单，请勿重复提交";
   if (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, dupRefundErr);
   if (inferredTrigger === "buyer_in_making" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold")) {
-    await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now);
+    await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now, trigger);
   }
   const craftPolicyForBuyerTrigger = (t: BuyerRefundTrigger): RefundDoc["weaverCraftPolicy"] =>
     t === "buyer_in_making" ? "keep_as_stock" : t === "in_transit_intercept" ? "none" : "forfeit_craft_only";

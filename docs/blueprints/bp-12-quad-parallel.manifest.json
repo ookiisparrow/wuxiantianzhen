@@ -394,9 +394,11 @@
       "id": "BP12-D3",
       "title": "快递100 回调、微信退款并发窗口、cancelled_full 指针与抖店售后诊断总收口",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 65,
+      "cloudBundleBytes": 1001608,
       "dependsOn": [
         "BP12-A3",
         "BP12-C3",
@@ -431,7 +433,8 @@
       "branch": "fix/bp12-d3-webhook-refund-and-aftersale-edges",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-D3",
-      "acceptanceSummary": "Closes #204, Closes #89, Closes #93, Closes #80：#204 拦揽收后 settled_fee 覆盖/作废已上传 trackingNo 并处理 shippingCostFen=0、默认元数据分支强校验 mp_wechat + kuaidi100_pickup 及重封 pickupGenerationOffset 防穿透、解除 sweepOverdueMpPickups limit=50 饥饿、listBuyerOrders 过滤 r.channel==='mp_wechat' 与异常 orderIds、阻止重封取消后旧 _r0 picked_up 误拉回及 skipRetryIncrementOnError 重复 _rN；#89 requestMpBuyerRefund 返回/告警事务内 txRefDoc 与复核 settleEligibleAt、外部撤件前预检触发器兼容、同步 BUYER_REFUND_TRIGGERS 至 mp-buyer/utils/sharedPrimitives.ts（严禁修改 Territory S 下 packages/mp-buyer/pages/order/index.ts）；#93 reversePackageInTx/splitPackageForPartialReturnTx 目标 cancelled_full 且持有预占指针时 Fail-Closed；#80 logisticsSync CAS 用 effPkgId、douyinCsv/shared ambiguous Map 同时按父单号 P 索引。实跑全部 4 套 TLA+ 模型并 2 提交推进 SYNC_COMMIT，控云包 <= 1,006,000 B（稳守 990 KiB 新门禁），Merge commit 合入。"
+      "acceptanceSummary": "Closes #204, Closes #89, Closes #93, Closes #80：#204 拦揽收后 settled_fee 覆盖/作废已上传 trackingNo 并处理 shippingCostFen=0、默认元数据分支强校验 mp_wechat + kuaidi100_pickup 及重封 pickupGenerationOffset 防穿透、解除 sweepOverdueMpPickups limit=50 饥饿、listBuyerOrders 过滤 r.channel==='mp_wechat' 与异常 orderIds、阻止重封取消后旧 _r0 picked_up 误拉回及 skipRetryIncrementOnError 重复 _rN；#89 requestMpBuyerRefund 返回/告警事务内 txRefDoc 与复核 settleEligibleAt、外部撤件前预检触发器兼容、同步 BUYER_REFUND_TRIGGERS 至 mp-buyer/utils/sharedPrimitives.ts（严禁修改 Territory S 下 packages/mp-buyer/pages/order/index.ts）；#93 reversePackageInTx/splitPackageForPartialReturnTx 目标 cancelled_full 且持有预占指针时 Fail-Closed；#80 logisticsSync CAS 用 effPkgId、douyinCsv/shared ambiguous Map 同时按父单号 P 索引。实跑全部 4 套 TLA+ 模型并 2 提交推进 SYNC_COMMIT，控云包 <= 1,006,000 B（稳守 990 KiB 新门禁），Merge commit 合入。",
+      "note": "Commit 7d6be97: netProdLines=+65 (+113/-48 across 10 touchPaths). dist/cloud/wxtz-api=1,001,608 B (978.13 KiB, +1,946 B vs 999,662 B, 12,152 B headroom vs 990 KiB gate), smoke:cloud OK (coldStartMs=0.52ms). check:fix-feedback 5/5 red-on-a84cb97 green-on-HEAD. 4 TLA+ models verified & SYNC_COMMIT=7d6be97: blind-qc-sla (6975/1877, 4/4 mutants, sha256=09eb783c8247), dispatch-reship (52848/12965, 5/5 mutants, sha256=5de54852d45a), order-split-stock (842/252, 4/4 mutants, sha256=a3f78888e169), webhook-out-of-order (68699/3077, 6/6 mutants, sha256=b7d98b84da66). #89 item 1 already fixed in 73f95ca and locked with regression tests; Territory S mp-buyer/pages/order/index.ts untouched (follow-up consumer migration noted for Stitch)."
     },
     {
       "id": "BP12-B4",

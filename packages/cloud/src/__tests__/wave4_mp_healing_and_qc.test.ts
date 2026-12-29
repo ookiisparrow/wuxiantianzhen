@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asFen, asPhotoReviewId, asRefundId, classifyGatewayError,
-  type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc, asBagStickerBatchId, asPackageId, asTrackingNo,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asFen, asNotificationId, asPhotoReviewId, asRefundId, classifyGatewayError,
+  type BagStickerDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc, asBagStickerBatchId, asPackageId, asTrackingNo,
 } from "@wxtz/shared";
 import {
   CircuitBreaker, applyShippedWeaverStatsBatch, bagStickerId, handleKuaidi100Webhook, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
@@ -11,6 +11,7 @@ import {
   sweepOverdueMpPickups, sweepOverdueSelfShipAutoConfirm, sweepPendingWeChatShippingUploads, sweepPhotoReviewSla,
   upsertReviewerAccount, weaverReportCourierNoShow, type DbAdapter,
 } from "../index.ts";
+import { listBuyerOrders } from "../services/buyerMall/helpers.ts";
 import { cancelShipmentAndEscalateManualHold } from "../services/fulfillment/pickupOps.ts";
 import { createHarness, mkOrder, mkPkg, mkWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, T0 } from "./_helpers.ts";
 
@@ -492,5 +493,196 @@ test("BP11-06 (#121): unpaid sweep, overdue MP pickup sweep, and courier no-show
     (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
   assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, dyOvShip._id))?.reshipRequestedAt, undefined);
+});
+
+test("BP12-D3 (#204 & #89): sweepOverdueMpPickups avoids limit=50 starvation, listBuyerOrders isolates refunds & malformed orderIds, and requestMpBuyerRefund guards concurrent transitions", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const { buyerId, addrId } = await seedBuyerWithAddr(h, "oid_b_d3_204_89", "13900090204");
+  const weaver = mkWeaver("usr_w_d3_204_89", { pool: "mp", weaverNo: "ZJ26204", defaultSendAddrId: "addr_w_d3_204_89" });
+  await h.db.put(COLLECTIONS.ADDRESSES, {
+    _id: asAddressId("addr_w_d3_204_89"), ownerUserId: weaver._id, type: "weaver_send",
+    contactName: "张织女", contactPhone: "13800090204", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路204号",
+    isDefault: true, createdAt: T0, updatedAt: T0,
+  });
+
+  // 1) #204: 50 older mismatched douyin_online + kuaidi100_pickup shipments must NOT starve 1 newer overdue MP pickup
+  const cst1500 = Date.parse("2026-12-15T15:00:00+08:00");
+  for (let i = 0; i < 50; i++) {
+    const dyPkg = mkPkg(`pkg_dy_starve_${i}`, {
+      channel: "douyin_online", poolTarget: "live", orderIds: [`ord_dy_s_${i}`], externalOrderIds: [`DY_S_${i}`],
+      assignedWeaverId: weaver._id, status: "ready_to_ship",
+    });
+    const dyShip: ShipmentDoc = {
+      _id: shipmentId(dyPkg._id), packageId: dyPkg._id, fulfillMode: "kuaidi100_pickup",
+      senderAddrId: asAddressId("addr_w_d3_204_89"), receiverAddrId: addrId,
+      kuaidi100TaskId: `kd_dy_s_${i}`, trackingNo: asTrackingNo(`YD_S_${i}`),
+      pickupRetryCount: 0, pickupScheduledAt: cst1500 - 10 * HOUR_MS + i, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 10 * HOUR_MS + i,
+    };
+    await putMany(h.db, [[COLLECTIONS.ORDER_PACKAGES, dyPkg], [COLLECTIONS.SHIPMENTS, dyShip]]);
+  }
+  const mpOvOrd = mkOrder("ord_mp_starve_ok", { channel: "mp_wechat", buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: asFen(5800) });
+  const mpOvPkg = mkPkg("pkg_mp_starve_ok", {
+    channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, orderIds: [mpOvOrd._id],
+    assignedWeaverId: weaver._id, status: "ready_to_ship",
+  });
+  const mpOvShip: ShipmentDoc = {
+    _id: shipmentId(mpOvPkg._id), packageId: mpOvPkg._id, fulfillMode: "kuaidi100_pickup",
+    senderAddrId: asAddressId("addr_w_d3_204_89"), receiverAddrId: addrId,
+    kuaidi100TaskId: "kd_mp_starve_ok", trackingNo: asTrackingNo("YD_MP_OK"),
+    pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS,
+  };
+  await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, mpOvOrd], [COLLECTIONS.ORDER_PACKAGES, mpOvPkg], [COLLECTIONS.SHIPMENTS, mpOvShip]]);
+  const ovRes = await sweepOverdueMpPickups(h.db, h.ports.logistics, cst1500);
+  assert.equal(ovRes.reshippedCount, 1);
+  assert.equal(ovRes.skippedCount, 50);
+
+  // 2) #204: listBuyerOrders ignores douyin_online RefundDoc and tolerates corrupted orderIds: undefined
+  const dyRef: RefundDoc = {
+    _id: asRefundId("ref_dy_cross_204"), orderId: mpOvOrd._id, packageId: mpOvPkg._id, channel: "douyin_online",
+    trigger: "buyer_in_making", autoApproved: false, amountFen: asFen(5800), weaverCraftPolicy: "keep_as_stock",
+    status: "pending_review", reason: "跨渠道退款串单", version: 1, createdAt: cst1500 + 1000,
+  };
+  const corruptPkg = {
+    ...mkPkg("pkg_corrupt_order_ids", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, status: "ready_to_ship" }),
+    orderIds: undefined,
+  } as unknown as OrderPackageDoc;
+  await putMany(h.db, [[COLLECTIONS.REFUNDS, dyRef]]);
+  const corruptReadDb = new Proxy(h.db, {
+    get(target, prop, recv) {
+      if (prop === "findWhere") {
+        return async (...args: Parameters<DbAdapter["findWhere"]>) => {
+          const rows = await target.findWhere(...args);
+          return args[0] === COLLECTIONS.ORDER_PACKAGES ? [...rows, corruptPkg] : rows;
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  const listed = await listBuyerOrders(corruptReadDb, buyerId, 50, cst1500 + 2000);
+  const hit = listed.find((it) => it.order._id === mpOvOrd._id);
+  assert.ok(hit);
+  assert.equal(hit.latestRefund, undefined);
+
+  // 3) #89: concurrent ready_to_ship(pickup_scheduled) -> shipped with explicit buyer_in_making rejects BEFORE calling cancelPickup
+  const ord89a = mkOrder("ord_89_exp", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) });
+  const pkg89a = mkPkg("pkg_89_exp", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord89a._id], status: "ready_to_ship" });
+  const ship89a: ShipmentDoc = { _id: shipmentId(pkg89a._id), packageId: pkg89a._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_89_a", trackingNo: asTrackingNo("YT89001"), pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, ord89a], [COLLECTIONS.ORDER_PACKAGES, pkg89a], [COLLECTIONS.SHIPMENTS, ship89a]]);
+  const cancelCalls89a: string[] = [];
+  let raced89a = false;
+  const raceDb89a = new Proxy(h.db, {
+    get(target, prop, recv) {
+      if (prop === "get") {
+        return async (col: Parameters<DbAdapter["get"]>[0], id: Parameters<DbAdapter["get"]>[1]) => {
+          if (!raced89a && col === COLLECTIONS.REFUNDS && String(id).toLowerCase().includes("ord_89_exp")) {
+            raced89a = true;
+            await handleKuaidi100Webhook(h.db, { packageId: pkg89a._id, taskId: "kd_89_a", state: "picked_up", trackingNo: "YT89001", nowUtcMs: T0 + 10 });
+          }
+          return target.get(col, id);
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  await assert.rejects(
+    () => requestMpBuyerRefund(raceDb89a, {
+      orderId: ord89a._id, buyerUserId: buyerId, trigger: "buyer_in_making", reason: "并发已发货",
+      logisticsPort: { cancelPickup: async (tid: string) => { cancelCalls89a.push(tid); } }, nowUtcMs: T0 + 50,
+    }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal(raced89a, true);
+  assert.deepEqual(cancelCalls89a, []);
+  const ship89aAfter = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship89a._id);
+  assert.equal(ship89aAfter?.kuaidi100TaskId, "kd_89_a");
+  assert.equal(ship89aAfter?.pickupRetryCount, 0);
+
+  // 4) #89: concurrent ready_to_ship -> shipped with omitted trigger skips cancelPickup and creates in_transit_intercept
+  const ord89b = mkOrder("ord_89_omit", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) });
+  const pkg89b = mkPkg("pkg_89_omit", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord89b._id], status: "ready_to_ship" });
+  const ship89b: ShipmentDoc = { _id: shipmentId(pkg89b._id), packageId: pkg89b._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_89_b", trackingNo: asTrackingNo("YT89002"), pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, ord89b], [COLLECTIONS.ORDER_PACKAGES, pkg89b], [COLLECTIONS.SHIPMENTS, ship89b]]);
+  const cancelCalls89b: string[] = [];
+  let raced89b = false;
+  const raceDb89b = new Proxy(h.db, {
+    get(target, prop, recv) {
+      if (prop === "get") {
+        return async (col: Parameters<DbAdapter["get"]>[0], id: Parameters<DbAdapter["get"]>[1]) => {
+          if (!raced89b && col === COLLECTIONS.REFUNDS && String(id).toLowerCase().includes("ord_89_omit")) {
+            raced89b = true;
+            await handleKuaidi100Webhook(h.db, { packageId: pkg89b._id, taskId: "kd_89_b", state: "picked_up", trackingNo: "YT89002", nowUtcMs: T0 + 10 });
+          }
+          return target.get(col, id);
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  const ref89b = await requestMpBuyerRefund(raceDb89b, {
+    orderId: ord89b._id, buyerUserId: buyerId, reason: "并发已揽收",
+    logisticsPort: { cancelPickup: async (tid: string) => { cancelCalls89b.push(tid); } }, nowUtcMs: T0 + 50,
+  });
+  assert.equal(raced89b, true);
+  assert.equal(ref89b.trigger, "in_transit_intercept");
+  assert.deepEqual(cancelCalls89b, []);
+
+  // 5) #89: concurrent shipped -> signed returns/alerts quality_defect, and past settleEligibleAt rejects inside tx
+  const ord89c = mkOrder("ord_89_sign", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) });
+  const pkg89c = mkPkg("pkg_89_sign", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord89c._id], status: "shipped", shippedAt: T0 });
+  const ship89c: ShipmentDoc = { _id: shipmentId(pkg89c._id), packageId: pkg89c._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_89_c", trackingNo: asTrackingNo("YT89003"), pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, ord89c], [COLLECTIONS.ORDER_PACKAGES, pkg89c], [COLLECTIONS.SHIPMENTS, ship89c]]);
+  let raced89c = false;
+  const raceDb89c = new Proxy(h.db, {
+    get(target, prop, recv) {
+      if (prop === "transaction") {
+        return async <T>(fn: Parameters<DbAdapter["transaction"]>[0]) => {
+          if (!raced89c) {
+            raced89c = true;
+            await handleKuaidi100Webhook(h.db, { packageId: pkg89c._id, taskId: "kd_89_c", state: "signed", trackingNo: "YT89003", nowUtcMs: T0 + 10 });
+          }
+          return target.transaction<T>(fn as Parameters<typeof target.transaction<T>>[0]);
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  const ref89c = await requestMpBuyerRefund(raceDb89c, { orderId: ord89c._id, buyerUserId: buyerId, reason: "质量问题", nowUtcMs: T0 + 50 });
+  assert.equal(raced89c, true);
+  assert.equal(ref89c.trigger, "quality_defect");
+  assert.equal(ref89c.weaverCraftPolicy, "forfeit_craft_only");
+  const ntf89c = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_mp_refund_req_${ref89c._id}`));
+  assert.equal(ntf89c?.payload?.pkgStatus, "signed");
+  assert.equal(ntf89c?.payload?.trigger, "quality_defect");
+
+  const ord89d = mkOrder("ord_89_win", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) });
+  const pkg89d = mkPkg("pkg_89_win", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord89d._id], status: "shipped", shippedAt: T0 });
+  const ship89d: ShipmentDoc = { _id: shipmentId(pkg89d._id), packageId: pkg89d._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_89_d", trackingNo: asTrackingNo("YT89004"), pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, ord89d], [COLLECTIONS.ORDER_PACKAGES, pkg89d], [COLLECTIONS.SHIPMENTS, ship89d]]);
+  let raced89d = false;
+  const raceDb89d = new Proxy(h.db, {
+    get(target, prop, recv) {
+      if (prop === "transaction") {
+        return async <T>(fn: Parameters<DbAdapter["transaction"]>[0]) => {
+          if (!raced89d) {
+            raced89d = true;
+            await handleKuaidi100Webhook(h.db, { packageId: pkg89d._id, taskId: "kd_89_d", state: "signed", trackingNo: "YT89004", nowUtcMs: T0 + 10 });
+          }
+          return target.transaction<T>(fn as Parameters<typeof target.transaction<T>>[0]);
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  await assert.rejects(
+    () => requestMpBuyerRefund(raceDb89d, { orderId: ord89d._id, buyerUserId: buyerId, reason: "超期退款", nowUtcMs: T0 + 10 + 7 * DAY_MS }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  assert.equal(raced89d, true);
 });
 
