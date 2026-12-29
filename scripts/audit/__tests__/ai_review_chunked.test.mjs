@@ -947,3 +947,64 @@ process.stdout.write(JSON.stringify({
     fs.rmSync(binDir, { recursive: true, force: true });
   }
 });
+
+test("collectDiffContext excludes lockfiles and EXACT_SYNCED_GENERATED_FILES by default while preserving opt-in and exact set parity", async () => {
+  const mod = await loadAiReview();
+  const hygieneMod = await import(pathToFileURL(path.join(ROOT, "scripts/audit/test-hygiene.mjs")).href);
+
+  assert.deepEqual(
+    [...mod.EXCLUDED_SYNCED_GENERATED_FILES].sort(),
+    [...hygieneMod.EXACT_SYNCED_GENERATED_FILES].sort(),
+  );
+
+  const repoDir = initTempRepo();
+  try {
+    writeFile(repoDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    writeFile(repoDir, "package-lock.json", "{}\n");
+    for (const rel of mod.EXCLUDED_SYNCED_GENERATED_FILES) {
+      writeFile(repoDir, rel, "// generated v1\n");
+    }
+    writeFile(repoDir, "packages/shared/src/doudian/rulesCore.ts", "export const ruleV = 1;\n");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "seed lockfiles and generated"]);
+    const baseSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFile(repoDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages: {}\n");
+    writeFile(repoDir, "package-lock.json", '{"lockfileVersion":3}\n');
+    for (const rel of mod.EXCLUDED_SYNCED_GENERATED_FILES) {
+      writeFile(repoDir, rel, "// generated v2\n");
+    }
+    writeFile(repoDir, "packages/shared/src/doudian/rulesCore.ts", "export const ruleV = 2;\n");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "touch real + generated + lockfiles"]);
+    const headSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    const filtered = mod.collectDiffContext(repoDir, { base: baseSha, head: headSha });
+    assert.equal(filtered.hasChanges, true);
+    assert.equal(filtered.filesSummary, "M\tpackages/shared/src/doudian/rulesCore.ts");
+    assert.equal(filtered.chunks.length, 1);
+    assert.deepEqual(filtered.chunks[0].files, ["packages/shared/src/doudian/rulesCore.ts"]);
+    assert.doesNotMatch(filtered.diffText, /lockfileVersion|generated v2/);
+    assert.equal(filtered.excludedFiles.length, 2 + mod.EXCLUDED_SYNCED_GENERATED_FILES.length);
+
+    const unfiltered = mod.collectDiffContext(repoDir, {
+      base: baseSha,
+      head: headSha,
+      includeExcludedFiles: true,
+    });
+    assert.equal(unfiltered.excludedFiles.length, 0);
+    assert.match(unfiltered.filesSummary, /pnpm-lock\.yaml/);
+    assert.match(unfiltered.filesSummary, /sharedDoudianRules\.js/);
+
+    runGit(repoDir, ["rm", "-f", "packages/admin/src/sharedDoudianRules.js"]);
+    runGit(repoDir, ["mv", "packages/shared/src/doudian/rulesCore.ts", "packages/admin/src/sharedDoudianRules.js"]);
+    runGit(repoDir, ["commit", "-m", "rename source file into excluded generated path"]);
+    const renameSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+    const renameCtx = mod.collectDiffContext(repoDir, { base: headSha, head: renameSha });
+    assert.equal(renameCtx.hasChanges, true);
+    assert.match(renameCtx.filesSummary, /rulesCore\.ts/);
+    assert.match(renameCtx.diffText, /rulesCore\.ts/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

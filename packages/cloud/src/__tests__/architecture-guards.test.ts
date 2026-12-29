@@ -2408,3 +2408,29 @@ test("Architecture guard: PR-20d enforces explicit allowlist projections across 
     assert.ok(scan([bad]).length >= 1, `expected PR-20d guard violation for ${bad.rel}`);
   }
 });
+
+test("Architecture guard: BP13-03 isolates ai-review.yml to trusted parallel workflow_run + OWNER /wxtz-arbitrate and locks Stitch Territory S shell exclusions", () => {
+  const aiReviewYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/ai-review.yml"), "utf8");
+  assert.doesNotMatch(aiReviewYaml, /^\s*pull_request\s*:/m, "ai-review.yml must not expose secrets on pull_request");
+  assert.doesNotMatch(aiReviewYaml, /^\s*pull_request_target\s*:/m, "ai-review.yml must not rely on pull_request_target blocked on public repos");
+  assert.doesNotMatch(aiReviewYaml, /\btypes:[\s\S]{0,40}?\bcompleted\b/, "ai-review.yml must not serialize behind completed");
+  assert.doesNotMatch(aiReviewYaml, /continue-on-error:\s*true/, "ai-review.yml must propagate real Check Run conclusions");
+  assert.doesNotMatch(aiReviewYaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/, "ai-review.yml must never run package install hooks");
+  assert.match(aiReviewYaml, /^\s*workflow_run:\s*$[\s\S]*?types:\s*\r?\n\s*-\s*requested\b/m);
+  assert.match(
+    aiReviewYaml,
+    /github\.event_name\s*==\s*'workflow_run'\s*&&\s*github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*&&\s*github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
+  );
+  assert.equal((aiReviewYaml.match(/uses:\s*actions\/checkout@/g) ?? []).length, 1);
+  assert.doesNotMatch(aiReviewYaml, /ref:\s*\$\{\{[^}]*(?:head_sha|head_ref|pull_request\.head)/);
+  assert.match(aiReviewYaml, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
+  assert.match(aiReviewYaml, /persist-credentials:\s*false/);
+  assert.match(aiReviewYaml, /github\.event\.comment\.author_association\s*==\s*'OWNER'/);
+
+  const stitchTerritory = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "scripts/stitch-territory.json"), "utf8"),
+  ) as { allowedExactPaths: string[]; deniedExactPaths: string[] };
+  assert.equal(stitchTerritory.allowedExactPaths.includes("packages/admin/index.html"), false);
+  assert.equal(stitchTerritory.deniedExactPaths.includes("packages/admin/index.html"), true);
+  assert.equal(stitchTerritory.deniedExactPaths.includes("packages/admin/src/f3b3Core.js"), true);
+});

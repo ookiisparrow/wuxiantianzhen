@@ -185,13 +185,13 @@
     },
     {
       "id": "BP13-03",
-      "title": "并行可信AI审查隔离（pull_request_target只检main+显式CheckRun）、Owner证据仲裁与Stitch硬墙加固",
+      "title": "并行可信AI审查隔离（workflow_run只检main+显式CheckRun）、Owner证据仲裁与Stitch硬墙加固",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
       "dependsOn": [
-        "BP13-02b"
+        "BP13-01"
       ],
       "touchPaths": [
         ".github/workflows/ai-review.yml",
@@ -220,7 +220,10 @@
       "branch": "feat/bp13-03-trusted-ai-review-arbitration-and-stitch-wall",
       "requiresHumanGate": false,
       "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-03",
-      "acceptanceSummary": "将 ai-review.yml 升级为并行 pull_request_target + Owner 限定 issue_comment（严禁 workflow_run 串行化；actions/checkout 强制固定 default_branch + persist-credentials:false，绝不检出或执行 PR 代码，仅 git fetch PR 对象做只读 diff），赋予 checks:write 向 PR_HEAD_SHA 显式创建与更新同名 Check Run 'AI PR 自动审查（Advisory）' 并移除 continue-on-error:true，同步放宽 stitch-auto-merge.yml workflow_run.event 兼容 pull_request_target；在 AI 审查分片中排除 pnpm-lock.yaml 等锁文件与同步生成产物，生成稳定 findingId，支持仓库 OWNER 通过 /wxtz-arbitrate（绑定 40 位 head_sha、单条 finding_id、真实存在 evidence_ref 与 >=20 字 reason）在不重调 DeepSeek API 的前提下确定性重评 Bot 评论为 PASS_WITH_ARBITRATION 并同步打绿 Check Run 与 pr:merge；加固 Stitch Territory S（将 packages/admin/index.html 与 f3b3Core.js 移入 deniedExactPaths、拒 120000 软链、缺失 patch 优先 blob 回退否则 fail-closed、yield-to-primary 查询失败 fail-closed、人类误用 stitch/* 分支不自动关单删分支）。"
+      "acceptanceSummary": "将 ai-review.yml 升级为并行 workflow_run（workflows: ['Verify']，types: [requested]，第 0 秒并行启动避免公开仓库默认拦截 pull_request_target 且绝不等 completed 串行化）+ Owner 限定 issue_comment（actions/checkout 强制固定 default_branch + persist-credentials:false，绝不检出或执行 PR 代码，仅 git fetch PR 对象做只读 diff），赋予 checks:write 向 PR_HEAD_SHA 显式创建与更新同名 Check Run 'AI PR 自动审查（Advisory）' 并移除 continue-on-error:true，同步放宽 stitch-auto-merge.yml workflow_run.event 兼容 pull_request_target 与 workflow_run；在 AI 审查分片中排除 pnpm-lock.yaml 等锁文件与同步生成产物，生成稳定 findingId，支持仓库 OWNER 通过 /wxtz-arbitrate（绑定 40 位 head_sha、单条 finding_id、真实存在 evidence_ref 与 >=20 字 reason）在不重调 DeepSeek API 的前提下确定性重评 Bot 评论为 PASS_WITH_ARBITRATION 并同步打绿 Check Run 与 pr:merge；加固 Stitch Territory S（将 packages/admin/index.html 与 f3b3Core.js 移入 deniedExactPaths、拒 120000 软链、缺失 patch 优先 blob 回退否则 fail-closed、yield-to-primary 查询失败 fail-closed、人类误用 stitch/* 分支不自动关单删分支）。",
+      "netProdLines": 1584,
+      "cloudBundleBytes": 1001608,
+      "note": "PR #251 (preceded by Stage PR #252 / 2c731a3): netProdLines +1584, dist/cloud/wxtz-api unchanged at 1,001,608 B (978.13 KiB); finalized parallel workflow_run (Verify, requested) + OWNER issue_comment /wxtz-arbitrate zero-API arbitration (PASS_WITH_ARBITRATION) with Check Run external_id SHA-256 state binding, lockfile/generated diff exclusion, deterministic findingId (F-<8hex>), and 4-point Stitch Territory S hardening."
     },
     {
       "id": "BP13-04",
@@ -230,6 +233,7 @@
       "profile": "heavy",
       "allowNetGrowth": true,
       "dependsOn": [
+        "BP13-02b",
         "BP13-03"
       ],
       "touchPaths": [
