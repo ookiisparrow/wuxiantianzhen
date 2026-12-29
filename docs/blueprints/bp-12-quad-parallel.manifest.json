@@ -326,9 +326,11 @@
       "id": "BP12-C3",
       "title": "cronJob_* 租约 running 不变量与 5 项稀疏唯一字段并发重拒测试",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 15,
+      "cloudBundleBytes": 1007832,
       "dependsOn": [
         "BP12-C2"
       ],
@@ -348,7 +350,8 @@
       "branch": "fix/bp12-c3-cron-lease-invariant-and-sparse-uniqueness",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C3",
-      "acceptanceSummary": "Closes #63, Closes #207：在 packages/cloud/src/kit/db.ts acquireConfigLease buildChecked 对 cronJob_* 键强校验 readLeaseField(next, 'status') === 'running' 并补 p0_cron_and_alert_chain.test.ts 回归；在 transaction_races.test.ts 补齐 5 项降级可空稀疏唯一字段（payments.wxTransactionId、users.buyerOpenid、users.weaverOpenid、users.weaverNo、weaverAccounts.userId）并发应用层重拒测试并在 ensure-indexes.mjs 厘清 includeSparseUnique/UpdateTable 语义（保持 wave9_cron_ledger_and_clients.test.ts 绿）；实跑 formal:blind-qc-sla 与 formal:cron-lease-watchdog 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+      "acceptanceSummary": "Closes #63, Closes #207：在 packages/cloud/src/kit/db.ts acquireConfigLease buildChecked 对 cronJob_* 键强校验 readLeaseField(next, 'status') === 'running' 并补 p0_cron_and_alert_chain.test.ts 回归；在 transaction_races.test.ts 补齐 5 项降级可空稀疏唯一字段（payments.wxTransactionId、users.buyerOpenid、users.weaverOpenid、users.weaverNo、weaverAccounts.userId）并发应用层重拒测试并在 ensure-indexes.mjs 厘清 includeSparseUnique/UpdateTable 语义（保持 wave9_cron_ledger_and_clients.test.ts 绿）；实跑 formal:blind-qc-sla 与 formal:cron-lease-watchdog 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。",
+      "note": "Commit 7ac60bf: kit/db.ts +9 (+11/-2), scripts/ensure-indexes.mjs +6 (+7/-1), total netProdLines=+15. dist/cloud/wxtz-api: 1,007,832 B (984.21 KiB, 15.79 KiB headroom vs 1,024,000 B), smoke:cloud OK (coldStartMs 0.39ms). check:fix-feedback 1/2 red-on-7397eaa green-on-HEAD. Formal TLC: blind-qc-sla (6,975 generated / 1,877 distinct, 5/5 + 4/4 mutants, SYNC_COMMIT=7ac60bf, sha256=d91cdceca848), cron-lease-watchdog (10,655 generated / 3,744 distinct, 7/7 + 5/5 mutants + view OK, SYNC_COMMIT=7ac60bf, sha256=a10b2e3f098e). #207 audit confirmed 2/5 enforced (users.weaverNo, weaverAccounts.userId); cross-entity app-layer gaps for payments.wxTransactionId & users.{buyer,weaver}Openid filed as follow-up Issue #228 (outside touchPaths)."
     },
     {
       "id": "BP12-E1",
