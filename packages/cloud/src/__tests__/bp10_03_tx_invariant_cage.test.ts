@@ -39,6 +39,7 @@ import {
   type TcbCloudCollection,
   type TcbCloudDatabase,
 } from "../index.ts";
+import { bagStickerId } from "../kit/ids.ts";
 import { assertTxCommitInvariants } from "../kit/txInvariantCage.ts";
 import { detachOrCancelPreDispatchResaleOrderTx } from "../kit/orderLifecycle.ts";
 import { acceptPackageDispatchOfferTx, mustTransitionDoc, transitionOrderStatus } from "../kit/transition.ts";
@@ -711,6 +712,44 @@ test("BP10-03 standalone checks cover sticker missing packageId and duplicate of
       }),
     (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVARIANT_CAGE_TRIPPED,
     "Law5 rejects newly-offered package missing matching pending offer even without pre-read",
+  );
+  const pkgA = mkPkg("pkg_stk_a", { status: "making", assignedWeaverId: w1, bagQrCode: "BAG-R1" });
+  const pkgB = mkPkg("pkg_stk_b", { status: "making", assignedWeaverId: w1, bagQrCode: "BAG-R1" });
+  const preBoundStk: BagStickerDoc = {
+    _id: bagStickerId("BAG-R1"), code: "BAG-R1", weaverId: w1, batchId: asBagStickerBatchId("B1"), status: "bound", boundPackageId: pkgA._id, version: 1,
+  };
+  const reboundStk: BagStickerDoc = { ...preBoundStk, boundPackageId: pkgB._id, version: 2 };
+  const pkgA2: OrderPackageDoc = { ...pkgA, version: pkgA.version + 1 };
+  const pkgBPre: OrderPackageDoc = { ...pkgB, bagQrCode: undefined };
+  const hasViolation = (substr: string) => (err: unknown) =>
+    err instanceof AppError && err.code === ERROR_CODES.INVARIANT_CAGE_TRIPPED && err.message.includes(substr);
+  assert.throws(
+    () => assertTxCommitInvariants({
+      preDocs: new Map([
+        [COLLECTIONS.ORDER_PACKAGES, new Map<string, BaseDoc | null>([[pkgA._id, pkgA], [pkgB._id, pkgBPre]])],
+        [COLLECTIONS.BAG_STICKERS, new Map<string, BaseDoc | null>([[preBoundStk._id, preBoundStk]])],
+      ]),
+      postDocs: new Map([
+        [COLLECTIONS.ORDER_PACKAGES, new Map<string, BaseDoc | null>([[pkgA._id, pkgA2], [pkgB._id, pkgB]])],
+        [COLLECTIONS.BAG_STICKERS, new Map<string, BaseDoc | null>([[reboundStk._id, reboundStk]])],
+      ]),
+    }),
+    hasViolation("rebound to"),
+    "Law5 rejects rebinding sticker from active pkgA to pkgB while pkgA still holds bagQrCode",
+  );
+  assert.throws(
+    () => assertTxCommitInvariants({
+      preDocs: new Map([
+        [COLLECTIONS.ORDER_PACKAGES, new Map<string, BaseDoc | null>([[pkgA._id, pkgA]])],
+        [COLLECTIONS.BAG_STICKERS, new Map<string, BaseDoc | null>([[preBoundStk._id, preBoundStk]])],
+      ]),
+      postDocs: new Map([
+        [COLLECTIONS.ORDER_PACKAGES, new Map<string, BaseDoc | null>([[pkgA._id, pkgA2]])],
+        [COLLECTIONS.BAG_STICKERS, new Map<string, BaseDoc | null>([[preBoundStk._id, null]])],
+      ]),
+    }),
+    hasViolation("was deleted"),
+    "Law5 rejects deleting bound sticker while active pkgA still holds bagQrCode",
   );
 });
 

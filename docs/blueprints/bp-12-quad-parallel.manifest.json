@@ -386,9 +386,9 @@
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-E1",
       "acceptanceSummary": "降熵专项：消除 txInvariantCage.ts、alertExit.ts、adminSessionService.ts、adminDispatch.ts 内重复校验/映射/outbox/投影样板（不弱化任何不变量、错误码或 DTO 字段，禁压单行或删无关注释），将 txInvariantCage.ts 从 1,014 行压至 <= 920 行、netProdLines <= -120，将 dist/cloud/wxtz-api 压至 <= 1,000,000 B，并将 pr00_role_baseline_and_build.test.ts:747 单测顶从 1000 * 1024 收紧至 990 * 1024（1,013,760 B）；check:formal-drift 6/6 零漂移。",
-      "netProdLines": -212,
-      "cloudBundleBytes": 999388,
-      "note": "txInvariantCage.ts 1014->720 (-294), alertExit.ts 660->660 (0), adminSessionService.ts 482->504 (+22), adminDispatch.ts 246->306 (+60, unwrapped long route lines and kept B14 return anchor); dist/cloud/wxtz-api 1,007,753 B -> 999,388 B (-8,365 B, 975.96 KiB, smoke:cloud coldStartMs=0.54ms); check:formal-drift 6/6 clean; pr00_role_baseline_and_build.test.ts:747 tightened to 990 * 1024 (1,013,760 B); architecture-guards.test.ts:2456 PR-20d negative fixture anchor updated for auditedCall."
+      "netProdLines": -210,
+      "cloudBundleBytes": 999662,
+      "note": "txInvariantCage.ts 1014->722 (-292, also closed preexisting Law5 sticker rebind/delete orphan bagQrCode hole flagged in review F02), alertExit.ts 660->660 (0), adminSessionService.ts 482->504 (+22), adminDispatch.ts 246->306 (+60, unwrapped long route lines and kept B14 return anchor); dist/cloud/wxtz-api 999,662 B (976.23 KiB, -8,091 B vs 1,007,753 B at 7397eaa); check:formal-drift 6/6 clean; pr00_role_baseline_and_build.test.ts:747 tightened to 990 * 1024 (1,013,760 B); architecture-guards.test.ts:2456 PR-20d negative fixture anchor updated for auditedCall."
     },
     {
       "id": "BP12-D3",

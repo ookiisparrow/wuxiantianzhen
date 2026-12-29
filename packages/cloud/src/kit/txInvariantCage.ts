@@ -675,22 +675,24 @@ function checkLaw5OffersAndBagStickers(snap: TxMutationSnapshot, violations: str
   }
 
   if (postStickers) {
+    const checkPrevBoundPkg = (stkId: string, preStk: BagStickerDoc | null | undefined, code: string, reason: string) => {
+      if (preStk?.status !== "bound" || !preStk.boundPackageId) return;
+      const prev = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, preStk.boundPackageId);
+      if (prev && !INACTIVE_PACKAGE_STATUSES.has(prev.status) && prev.bagQrCode === code) {
+        f5(`bag sticker ${stkId} ${reason} while active package ${prev._id} still holds bagQrCode ${code}`);
+      }
+    };
     for (const [stkId, raw] of postStickers) {
-      if (raw === null) continue;
+      const preStk = readPre<BagStickerDoc>(snap, C.BAG_STICKERS, stkId);
+      if (raw === null) { checkPrevBoundPkg(stkId, preStk, preStk?.code ?? "", "was deleted"); continue; }
       const stk = raw as BagStickerDoc, stkRef = scoped(f5, "bound bag sticker", stkId);
       if (!isSafeId(stk.code)) { f5(`bag sticker ${stkId} has missing or unsafe code`); continue; }
       checkCanonicalId(f5, "BagStickerId", stkId, bagStickerId(stk.code), `code ${stk.code}`);
-      const preStk = readPre<BagStickerDoc>(snap, C.BAG_STICKERS, stkId);
-      if (stk.status !== "bound") {
-        if (preStk?.status === "bound" && preStk.boundPackageId) {
-          const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, preStk.boundPackageId);
-          if (pkg && !INACTIVE_PACKAGE_STATUSES.has(pkg.status) && pkg.bagQrCode === stk.code) {
-            f5(`bag sticker ${stkId} left bound status (${stk.status}) while active package ${pkg._id} still holds bagQrCode ${stk.code}`);
-          }
-        }
-        continue;
-      }
+      if (stk.status !== "bound") { checkPrevBoundPkg(stkId, preStk, stk.code, `left bound status (${stk.status})`); continue; }
       if (!isSafeId(stk.boundPackageId)) { stkRef("missing or unsafe boundPackageId"); continue; }
+      if (preStk?.boundPackageId && (preStk.boundPackageId !== stk.boundPackageId || preStk.code !== stk.code)) {
+        checkPrevBoundPkg(stkId, preStk, preStk.code, `rebound to ${stk.boundPackageId}`);
+      }
       const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, stk.boundPackageId);
       if (!pkg) { stkRef(`references missing package ${stk.boundPackageId}`); continue; }
       if (pkg.bagQrCode !== stk.code) stkRef(`(code=${stk.code}) disagrees with package ${pkg._id} bagQrCode=${String(pkg.bagQrCode)}`);
