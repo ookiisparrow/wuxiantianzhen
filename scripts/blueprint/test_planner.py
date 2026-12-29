@@ -170,11 +170,11 @@ class TestValidateManifest(unittest.TestCase):
         )
         self.assertEqual(
             planner.resolve_card_budget(_make_card("S")),
-            {"maxTokens": 35_000_000, "maxSeconds": 2700},
+            {"maxTokens": 35_000_000, "maxSeconds": 3600},
         )
         self.assertEqual(
             planner.resolve_card_budget(_make_card("H", profile="heavy")),
-            {"maxTokens": 50_000_000, "maxSeconds": 3600},
+            {"maxTokens": 50_000_000, "maxSeconds": 5400},
         )
 
     def test_rejects_bad_schema_version_and_bool_numbers(self) -> None:
@@ -564,6 +564,8 @@ class TestPromptAndTsv(unittest.TestCase):
         self.assertNotIn("上一张实测云产物", light_prompt)
         self.assertNotIn("余量", light_prompt)
         self.assertIn("仅允许改动本卡 touchPaths", light_prompt)
+        self.assertIn("[ -f .git ] && git checkout -f -B", light_prompt)
+        self.assertIn("Draft PR 落盘远端检查点", light_prompt)
         self.assertIn("严禁为凑行数或腾包体修改无关文件", light_prompt)
         self.assertIn("如实上报净行数与包体", light_prompt)
         self.assertIn("跳过重复 `/architect` 与重型 `/interrogate`", light_prompt)
@@ -860,7 +862,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
             self.assertIn("SCOPE_DRIFT_EXCEEDED", summary)
             self.assertEqual(verify_calls, [301, 302])
             self.assertIn(("A", 20_000_000, 1800), recorded_budgets)
-            self.assertIn(("B", 50_000_000, 3600), recorded_budgets)
+            self.assertIn(("B", 50_000_000, 5400), recorded_budgets)
 
             tsv_file = Path(tmp) / ".local-dev" / "blueprint-runs" / "test-bp.tsv"
             lines = tsv_file.read_text(encoding="utf-8").splitlines()

@@ -23,7 +23,7 @@
 - 结构约束见 [blueprint-manifest.schema.json](./blueprint-manifest.schema.json)。
 - 每次新增蓝图时，同时新建 `docs/blueprints/<id>.manifest.json`，填写每张卡的 `id`、`mode`（`required`/`optional`）、`status`、`dependsOn`、`touchPaths`、`formalModels`、`localTests`、`branch`、`requiresHumanGate`、`specRef` 与 `acceptanceSummary`。
 - 可选卡片扩展字段（v3.1）：
-  - `profile`：`light`（20M tokens / 30m，跳过重复 `/architect` 与重型 `/interrogate`）、`standard`（35M / 45m，默认）、`heavy`（50M / 60m，保留全套 `/architect` + `/interrogate` + 形式化验证）。
+  - `profile`：`light`（20M tokens / 30m，跳过重复 `/architect` 与重型 `/interrogate`）、`standard`（35M / 60m，默认）、`heavy`（50M / 90m，保留全套 `/architect` + `/interrogate` + 形式化验证）。
   - `allowNetGrowth`：布尔值，显式声明本卡允许净增生产代码（不计入 `CONSECUTIVE_NET_LINE_GROWTH` 连续膨胀计数）。
   - `referenceFiles`：只读参考文件列表（仅用于对齐风格，不属于可编辑白名单）。
 - 迭代开发期优先用 `./scripts/with-node.sh npm run verify:fast -- <tests>` 快检（`guard:env` + `lint` + `typecheck` + `check:formal-drift` + 指定单测），提交前只跑 1 次全量 `npm run verify`。

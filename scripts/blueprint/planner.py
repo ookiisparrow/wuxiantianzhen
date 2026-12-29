@@ -25,8 +25,8 @@ VALID_PROFILES = frozenset({"light", "standard", "heavy"})
 DEFAULT_PROFILE = "standard"
 PROFILE_BUDGETS: dict[str, dict[str, int]] = {
     "light": {"maxTokens": 20_000_000, "maxSeconds": 1800},
-    "standard": {"maxTokens": 35_000_000, "maxSeconds": 2700},
-    "heavy": {"maxTokens": 50_000_000, "maxSeconds": 3600},
+    "standard": {"maxTokens": 35_000_000, "maxSeconds": 3600},
+    "heavy": {"maxTokens": 50_000_000, "maxSeconds": 5400},
 }
 
 HUMAN_GATE_RECEIPT_STATUSES = frozenset({"needs_human_merge", "needs_human_decision"})
@@ -1534,13 +1534,13 @@ def render_card_prompt(
         reason_line = f"（原因：{resume_reason}）" if resume_reason else ""
         branch_step = (
             f"1. **续接已有 Open PR #{pr_num}**{reason_line}（{pr_url}），切勿重置丢弃已有提交：\n"
-            f"   `git fetch origin main {card['branch']} && git checkout -B {card['branch']} origin/{card['branch']}`\n"
+            f"   `git fetch origin main {card['branch']} && ([ -f .git ] && git checkout -f -B {card['branch']} origin/{card['branch']} && git clean -fd || git checkout -B {card['branch']} origin/{card['branch']})`\n"
             f"   基准 SHA 参考：`{base_sha}`（先查看 PR #{pr_num} 失败日志与审查评论，最小改动修复并推回同分支）。"
         )
     else:
         branch_step = (
-            f"1. 先同步远端主干并切目标分支：\n"
-            f"   `git fetch origin main && git checkout -B {card['branch']} origin/main`\n"
+            f"1. 先同步远端主干并切目标分支（在链接工作树内自动清理继承自父目录的未跟踪文件）：\n"
+            f"   `git fetch origin main && ([ -f .git ] && git checkout -f -B {card['branch']} origin/main && git clean -fd || git checkout -B {card['branch']} origin/main)`\n"
             f"   基准 SHA 参考：`{base_sha}`（若远端已前进以最新 `origin/main` 为准）。"
         )
 
@@ -1585,7 +1585,7 @@ def render_card_prompt(
 2. 先确认隔离工作区依赖就绪：
    - 云端 Devbox：`./scripts/with-node.sh npm run bootstrap:cloud:check`（缺项跑 `bootstrap:cloud`）。
    - 本机 macOS：检查 `node_modules` 与 `.tools/formal/tla2tools.jar`；缺 `node_modules` 时执行 `./scripts/with-node.sh pnpm install --prefer-offline --frozen-lockfile && ./scripts/with-node.sh npm run link:workspaces`；缺 `.tools/formal/tla2tools.jar` 且主仓已有时执行 `MAIN_REPO=$(dirname "$(git rev-parse --git-common-dir)") && [ -d "$MAIN_REPO/.tools/formal" ] && mkdir -p .tools && ln -sfn "$MAIN_REPO/.tools/formal" .tools/formal`。
-3. **退出前必推送**：无论成功合入、遇到审核误报、还是失败，只要产生了有效提交，结束前必须 `git push -u origin {card['branch']}` 并保持 GitHub PR 存在（禁止丢代码在临时工作区）。
+3. **防丢码检查点与退出前必推送**：首次跑通本地 `npm run verify` 后，必须**立刻** `git commit`、`git push -u origin {card['branch']}` 并创建 Draft PR 落盘远端检查点，然后再启动 `/interrogate` 对抗挑刺、追加修复提交并转 Ready 合入；无论成功合入、遇到审核误报、还是失败，只要产生了有效提交，结束前必须 `git push -u origin {card['branch']}` 并保持 GitHub PR 存在（严禁把改动一直留在未提交临时工作区）。
 
 任务范围与边界硬约束：
 - 规范来源：{card['specRef']}
