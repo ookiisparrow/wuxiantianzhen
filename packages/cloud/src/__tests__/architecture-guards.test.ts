@@ -305,6 +305,7 @@ type RatchetCheckResult = {
     watchedFileLines: Record<string, number>;
     allFileLines: Record<string, number>;
     r6ClassBans: Record<string, number>;
+    suppressionViolations: string[];
   };
   baseline: {
     defaultMaxFileLines: number;
@@ -331,17 +332,24 @@ async function loadRatchetModule(): Promise<RatchetModule> {
   return (await import(url)) as RatchetModule;
 }
 
+let cachedRatchetPromise: Promise<RatchetCheckResult> | null = null;
+function getLiveRatchetResult(): Promise<RatchetCheckResult> {
+  if (!cachedRatchetPromise) {
+    cachedRatchetPromise = loadRatchetModule().then(({ checkRatchet }) => checkRatchet({ checkR6: true }));
+  }
+  return cachedRatchetPromise;
+}
+
 test("Ratchet guard (shared+cloud): swallowed-error counts stay <= scripts/audit/ratchet-baseline.json", async () => {
-  const { checkRatchet } = await loadRatchetModule();
-  const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: false });
+  const res = await getLiveRatchetResult();
   const swallowedViolations = res.violations.filter((v) => v.startsWith("swallowedErrors."));
   assert.deepEqual(swallowedViolations, [], swallowedViolations.join("\n"));
 });
 
 test("Ratchet guard (shared+cloud): watched file line counts and 1200-line ceiling stay <= scripts/audit/ratchet-baseline.json", async () => {
-  const { WATCHED_FILES, checkRatchet } = await loadRatchetModule();
+  const { WATCHED_FILES } = await loadRatchetModule();
   assert.equal(WATCHED_FILES.length, 0, "WATCHED_FILES must stay empty — all 6 packages enforce defaultMaxFileLines=1200 globally");
-  const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: false });
+  const res = await getLiveRatchetResult();
   assert.deepEqual(Object.keys(res.baseline.watchedFileLines), [], "ratchet-baseline.json watchedFileLines must stay empty");
   const lineViolations = res.violations.filter(
     (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
@@ -350,8 +358,7 @@ test("Ratchet guard (shared+cloud): watched file line counts and 1200-line ceili
 });
 
 test("Ratchet guard (R6 class bans): ORDER_PACKAGES status $in literals outside stateWatch.ts and direct postAlertWebhook calls stay <= baseline", async () => {
-  const { checkRatchet } = await loadRatchetModule();
-  const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: true });
+  const res = await getLiveRatchetResult();
   const r6Violations = res.violations.filter((v) => v.startsWith("r6ClassBans."));
   assert.deepEqual(r6Violations, [], r6Violations.join("\n"));
 });
@@ -499,6 +506,14 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
     assert.ok(res2.violations.some((v) => v.includes("swallowedErrors.cloud")), `Expected .mts catch{} to trip swallowedErrors.cloud; got ${JSON.stringify(res2.violations)}`);
     assert.equal(res2.measured.r6ClassBans.directPostAlertWebhookOutsideAlertExit, 2, "Expected both spoofed postAlertWebhook and real formatAlertWebhookRequest to be caught");
     assert.equal(res2.measured.r6ClassBans.orderPackageStatusInLiteralOutsideRegistry, 2, "Expected both inline and local-var ORDER_PACKAGES status $in to be caught");
+
+    fs.mkdirSync(path.join(tmpRoot, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, "packages/cloud/src/services/supBypass.ts"), "// @ts-ignore\nexport const c = 1;\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "scripts/supBypass.mjs"), "// @ts-ignore\nexport const s = 1;\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/kit/supBypass.ts"), "// @ts-ignore\nexport const w = 1;\n", "utf8");
+    const scoped = checkRatchet({ rootDir: tmpRoot, baseline: zeroBaseline, packages: ["workstation"], checkR6: false });
+    assert.ok(scoped.measured.suppressionViolations.some((v) => v.startsWith("packages/workstation/src/kit/supBypass.ts:")));
+    assert.equal(scoped.measured.suppressionViolations.some((v) => v.startsWith("packages/cloud/") || v.startsWith("scripts/")), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -588,10 +603,10 @@ test("Architecture guard: zero static or dynamic import() dependency cycles acro
 });
 
 test("Ratchet guard (all 6 packages): swallowed-error scanner catches silent return/void/object-fallback catches, template-literal .catch, and expired exemptions", async () => {
-  const { checkRatchet, scanSwallowedErrors } = await loadRatchetModule();
+  const { scanSwallowedErrors } = await loadRatchetModule();
 
   // 1) Live repo stays <= baseline across ALL 6 packages (including admin, mp-weaver, mp-buyer)
-  const live = checkRatchet({ checkR6: false });
+  const live = await getLiveRatchetResult();
   const liveSwallow = live.violations.filter((v) => v.startsWith("swallowedErrors.") || v.startsWith("swallowExemption:"));
   assert.deepEqual(liveSwallow, [], liveSwallow.join("\n"));
 
@@ -679,20 +694,14 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
   const os = await import("node:os");
   const hygieneUrl = pathToFileURL(path.join(ROOT, "scripts/audit/test-hygiene.mjs")).href;
   const runnerUrl = pathToFileURL(path.join(ROOT, "scripts/run-tests.mjs")).href;
-  const { checkTestHygiene, scanTestFileHygiene } = (await import(hygieneUrl)) as {
-    checkTestHygiene: () => { ok: boolean; scannedFiles: number; violations: string[] };
+  const { scanTestFileHygiene } = (await import(hygieneUrl)) as {
     scanTestFileHygiene: (src: string, rel?: string) => string[];
   };
   const { runStrictTests } = (await import(runnerUrl)) as {
     runStrictTests: (files: string[], opts?: { quiet?: boolean }) => { ok: boolean; summary: { skipped: number | null; pass: number | null }; reasons: string[] };
   };
 
-  // 1) Live repo passes cleanly
-  const live = checkTestHygiene();
-  assert.equal(live.ok, true, live.violations.join("\n"));
-  assert.ok(live.scannedFiles >= 100);
-
-  // 2) Static RED proofs on real historical patterns from wip/pre-correct-20261216 + interrogate bypasses
+  // 1) Synthetic RED proofs (live repo scan runs in verify gate 6: check:test-hygiene)
   assert.ok(scanTestFileHygiene(`test.skip("bug", () => { assert.equal(1, 2); });`, "a.test.ts").length >= 1);
   assert.ok(scanTestFileHygiene(`const re = /\\/*$/;\ntest.skip("after regex", () => { assert.equal(1, 1); });`, "a2.test.ts").length >= 1);
   assert.ok(scanTestFileHygiene(`import { suite } from "node:test"; suite.skip("s", () => {});`, "a3.test.ts").length >= 1);

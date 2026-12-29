@@ -819,7 +819,7 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
     }
   }
 
-  const suppressionReport = checkSuppressionGuard({ rootDir, todayIso: opts.todayIso });
+  const suppressionReport = checkSuppressionGuard({ rootDir, todayIso: opts.todayIso, packages: opts.packages });
 
   return {
     swallowedErrors,
@@ -967,7 +967,7 @@ export function checkRatchet(opts = {}) {
   const pkgSet = new Set(packages);
   const checkR6 = opts.checkR6 !== false;
 
-  const measured = measureRatchetMetrics(rootDir, maxFileLines, { todayIso: opts.todayIso });
+  const measured = measureRatchetMetrics(rootDir, maxFileLines, { todayIso: opts.todayIso, packages: opts.packages });
   const violations = [];
   const warnings = [];
   const improvements = [];
