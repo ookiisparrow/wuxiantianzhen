@@ -435,7 +435,7 @@ export async function invokeOpenAiCompatibleChunk(opts) {
 
     if (!retriedSchema) {
       retriedSchema = true;
-      if (parsed.error === "model returned empty content" && finishReason === "length") {
+      if (finishReason === "length") {
         if (isReasoningModelName(opts.model)) {
           currentMaxTokens = Math.min(Math.max(currentMaxTokens * 2, DEFAULT_REASONER_MAX_TOKENS), MAX_REASONER_RETRY_TOKENS);
         }
@@ -525,7 +525,7 @@ export async function runCiAiReview(diffContext, opts) {
     if (
       !res.ok &&
       /^deepseek-reasoner$/i.test(opts.model) &&
-      /model returned empty content.*finish_reason=length/i.test(String(res.error ?? ""))
+      /\bfinish_reason=length\b/i.test(String(res.error ?? ""))
     ) {
       chunkModel = "deepseek-chat";
       res = await invokeChunk({

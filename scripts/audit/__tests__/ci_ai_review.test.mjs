@@ -650,6 +650,45 @@ test("parseCiReviewArgs uses smaller default chunk bytes for reasoning models an
     { model: "deepseek-reasoner", maxTokens: 16384 },
     { model: "deepseek-chat", maxTokens: 4096 },
   ]);
+
+  const partialJsonCalls = [];
+  const partialVerdict = await mod.runCiAiReview(makeDiffContext(1), {
+    apiKey: "sk-fallback-partial-555",
+    apiBase: "https://api.deepseek.com/v1",
+    model: "deepseek-reasoner",
+    async fetchImpl(_url, init) {
+      const body = JSON.parse(init.body);
+      partialJsonCalls.push(body);
+      if (partialJsonCalls.length <= 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "length",
+                message: { reasoning_content: "long trace", content: '{"summary":"cut mid-str' },
+              },
+            ],
+            usage: { prompt_tokens: 400, completion_tokens: 32768, completion_tokens_details: { reasoning_tokens: 32598 } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ summary: "chat fallback ok", findings: [] }) } }],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(partialVerdict.kind, "reviewed");
+  assert.equal(partialVerdict.status, "pass");
+  assert.equal(partialVerdict.meta.model, "deepseek-chat");
+  assert.equal(partialJsonCalls.length, 3);
+  assert.equal(partialJsonCalls[0].max_tokens, 16384);
+  assert.equal(partialJsonCalls[1].max_tokens, 32768);
+  assert.equal(partialJsonCalls[1].messages.some((m) => m.role === "assistant"), false);
+  assert.equal(partialJsonCalls[2].model, "deepseek-chat");
 });
 
 test("runCiAiReview executes chunks with bounded concurrency, preserves deterministic order, and fails closed on chunk error", async () => {
