@@ -55,10 +55,12 @@ const syncWsMeta = (src) => {
   if (obj.snapshot && typeof obj.snapshot === "object") STATE.wsSnapshot = /** @type {import("../adminTypes.d.ts").WorkstationSnapshot} */ (obj.snapshot);
   if (obj.selfCheck && typeof obj.selfCheck === "object") STATE.selfCheckReport = /** @type {import("../adminTypes.d.ts").SelfCheckReport} */ (obj.selfCheck);
 };
-/** @param {{ isCurrent: () => boolean }} guard */
+/** @param {{ isCurrent: () => boolean }} guard @returns {Promise<boolean>} */
 const refreshAndRender = async (guard) => {
   await refreshOverview();
-  if (guard.isCurrent()) safeRenderAll();
+  if (!guard.isCurrent()) return false;
+  safeRenderAll();
+  return true;
 };
 /** @param {HTMLElement} btn @param {string} kind @param {string} [weaverId] */
 const findExcId = (btn, kind, weaverId = "") =>
@@ -218,8 +220,8 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
   if (dispatched > 0 && blocked === 0) {
     await resolveAndDropWsExc(excId, guard);
     if (!guard.isCurrent()) return;
-    await refreshAndRender(guard);
-    return showToast(toastMsg);
+    if (await refreshAndRender(guard)) showToast(toastMsg);
+    return;
   }
   await callWsSnap("/api/workstation/status").catch(warnCatch("wsStatus"));
   if (!guard.isCurrent()) return;
@@ -232,8 +234,7 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
       if (Number.isFinite(Number(detail.suggestedFreightFen)) && Number(detail.suggestedFreightFen) > 0) targetExc.suggestedFreightFen = Number(detail.suggestedFreightFen);
     }
   }
-  await refreshAndRender(guard);
-  if (!guard.isCurrent()) return;
+  if (!(await refreshAndRender(guard))) return;
   const reason = detail?.reason || (blocked > 0 ? `仍有 ${blocked} 项拦截未放行，已保留异常卡片` : "未能发出包裹，已保留异常卡片，请核对最新状态");
   addLog(`放行发件未完成：${reason}`);
   showToast(`未能发出：${reason}`, 5000);
