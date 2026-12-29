@@ -20,6 +20,7 @@ const {
   maybeSyncOldestBehindStitchPr,
   parseCodeownersPatterns,
   parseStitchAutoMergeArgs,
+  queryOpenPrimaryPrs,
   resolveCandidatePrNumbers,
 } = autoMergeMod;
 const { loadRequiredCiChecks } = remoteCiMod;
@@ -167,7 +168,10 @@ test("stitch-auto-merge workflow contract: triggers, trusted checkout, permissio
   assert.match(wfText, /-\s*AI PR Review\b/);
   assert.match(wfText, /types:\s*\n\s*-\s*completed/);
   assert.match(wfText, /github\.event\.workflow_run\.conclusion\s*==\s*'success'/);
-  assert.match(wfText, /github\.event\.workflow_run\.event\s*==\s*'pull_request'/);
+  assert.match(
+    wfText,
+    /\(github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*\|\|\s*github\.event\.workflow_run\.event\s*==\s*'pull_request_target'\)/,
+  );
   assert.match(wfText, /github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/);
   assert.match(wfText, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
   assert.match(wfText, /node scripts\/stitch-auto-merge\.mjs/);
@@ -373,6 +377,26 @@ test("resolveCandidatePrNumbers accepts success/failure workflow_run, skips fork
   assert.deepEqual(fallbackRes.prNumbers, [301]);
   assert.equal(fallbackCalls.length, 1);
   assert.match(fallbackCalls[0][3], /head=ookiisparrow:feat%2Fstitch-ui/);
+
+  const prtRun = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "AI PR Review",
+        conclusion: "success",
+        event: "pull_request_target",
+        head_sha: BASE_SHA,
+        head_branch: "main",
+        head_repository: { full_name: OWNER_REPO },
+        pull_requests: [{ number: 412, head: { sha: HEAD_SHA } }],
+      },
+    },
+    execGh: () => {
+      throw new Error("should not call gh when pull_requests payload lists PR");
+    },
+  });
+  assert.deepEqual(prtRun.prNumbers, [412]);
 });
 
 test("evaluateAndMaybeMergePr squash-merges eligible PR with --match-head-commit and retries lazy mergeable=null", () => {
@@ -595,4 +619,144 @@ test("evaluateAndMaybeMergePr enforces Stitch identity, auto-closes violations, 
   });
   assert.equal(staleConflictRes.action, "closed-stale-conflict");
   assert.equal(staleConflictRes.deletedBranch, true);
+});
+
+test("BP13-03 hardening: yield-to-primary fails closed on API error, non-Stitch actor on stitch/* is never closed/deleted, and Stitch rejects PASS_WITH_ARBITRATION", async () => {
+  const ciMod = await import(pathToFileURL(path.join(ROOT, "scripts/ci-ai-review.mjs")).href);
+  const gateMod = await import(pathToFileURL(path.join(ROOT, "scripts/ai-review-gate.mjs")).href);
+
+  const failedYield = queryOpenPrimaryPrs({
+    ownerRepo: OWNER_REPO,
+    defaultBranch: "main",
+    execGh: () => {
+      throw new Error("HTTP 502 Bad Gateway");
+    },
+  });
+  assert.equal(failedYield.ok, false);
+  assert.equal(failedYield.openPrimaryPrs, null);
+
+  const yieldFailMock = createMockGh();
+  const blockedOnYieldError = evaluateAndMaybeMergePr(ROOT, {
+    ownerRepo: OWNER_REPO,
+    prNumber: 201,
+    openPrimaryPrs: failedYield.openPrimaryPrs,
+    execGh: yieldFailMock.execGh,
+    sleep: () => {},
+  });
+  assert.equal(blockedOnYieldError.ok, false);
+  assert.equal(blockedOnYieldError.merged, false);
+  assert.equal(blockedOnYieldError.stage, "yield-to-primary");
+  assert.equal(yieldFailMock.calls.some((c) => c[0] === "pr" && c[1] === "merge"), false);
+
+  const syncBlockedOnYieldError = maybeSyncOldestBehindStitchPr({
+    ownerRepo: OWNER_REPO,
+    behindCandidates: [{ prNumber: 204, headSha: HEAD_SHA, headRef: "stitch/a" }],
+    openPrimaryPrs: failedYield.openPrimaryPrs,
+    execGh: () => "{}",
+    execSyncGh: () => {
+      throw new Error("must not sync when yield query failed");
+    },
+  });
+  assert.equal(syncBlockedOnYieldError.ok, false);
+  assert.equal(syncBlockedOnYieldError.synced, false);
+
+  for (const branch of ["stitch/human-experiment", "stitch/pr-assets"]) {
+    const humanStitchMock = createMockGh({
+      prResponses: makePr({
+        user: { login: "ookiisparrow", type: "User" },
+        head: { sha: HEAD_SHA, ref: branch, repo: { full_name: OWNER_REPO, fork: false } },
+      }),
+    });
+    const humanRes = evaluateAndMaybeMergePr(ROOT, {
+      ownerRepo: OWNER_REPO,
+      prNumber: 255,
+      execGh: humanStitchMock.execGh,
+      sleep: () => {},
+    });
+    assert.equal(humanRes.action, "skip");
+    assert.equal(humanRes.stage, "stitch-identity");
+    assert.equal(humanRes.merged, false);
+    assert.equal(humanRes.deletedBranch, false);
+    assert.equal(
+      humanStitchMock.calls.some((c) => c[0] === "api" && c[1] === "-X" && (c[2] === "PATCH" || c[2] === "DELETE")),
+      false,
+      `Human PR on ${branch} must NEVER be auto-closed or have its branch deleted`,
+    );
+
+    const humanDryRes = evaluateAndMaybeMergePr(ROOT, {
+      ownerRepo: OWNER_REPO,
+      prNumber: 255,
+      dryRun: true,
+      execGh: humanStitchMock.execGh,
+      sleep: () => {},
+    });
+    assert.equal(humanDryRes.action, "skip");
+  }
+
+  const gated = gateMod.applyAiReviewGate([
+    {
+      scope: "introduced",
+      severity: "blocker",
+      file: "packages/admin/src/views/demo.js",
+      line: 1,
+      category: "correctness",
+      title: "Blocker on stitch PR",
+      detail: "Detail.",
+      suggestion: "Fix.",
+    },
+  ]);
+  const fid = gated.findings[0].findingId;
+  const ownerComment = {
+    id: 700,
+    user: { login: "ookiisparrow", type: "User" },
+    author_association: "OWNER",
+    body: `/wxtz-arbitrate head_sha=${HEAD_SHA} finding_id=${fid} verdict=false_positive evidence_type=code_ref evidence_ref=packages/admin/src/styles.css:1 reason="Even a valid owner comment cannot auto-merge a Stitch Bot PR via PASS_WITH_ARBITRATION."`,
+  };
+  const arbEval = ciMod.evaluateOwnerArbitrationComments([ownerComment], {
+    headSha: HEAD_SHA,
+    verifyBlobInCommit: () => true,
+  });
+  const arbVerdict = ciMod.applyOwnerArbitrationsToVerdict(
+    {
+      kind: "reviewed",
+      ok: false,
+      exitCode: 1,
+      status: "block",
+      summary: "blocked",
+      baseFindings: gated.findings,
+      findings: gated.findings,
+      blockers: gated.blockers,
+      warnings: [],
+      meta: {
+        model: "deepseek-reasoner",
+        chunkCount: 1,
+        reviewedChunkCount: 1,
+        cappedChunkCount: 0,
+        truncatedBytes: 0,
+        downgradedCount: 0,
+        outsideDiffFileCount: 0,
+      },
+    },
+    arbEval,
+  );
+  const arbBotComment = {
+    id: 701,
+    user: { login: "github-actions[bot]", type: "Bot" },
+    body: ciMod.formatPrReviewComment(arbVerdict, { model: "deepseek-reasoner", headSha: HEAD_SHA }),
+  };
+  const stitchArbMock = createMockGh({
+    comments: [ownerComment, arbBotComment],
+  });
+  const stitchArbRes = evaluateAndMaybeMergePr(ROOT, {
+    ownerRepo: OWNER_REPO,
+    prNumber: 201,
+    expectedHeadSha: HEAD_SHA,
+    execGh: stitchArbMock.execGh,
+    sleep: () => {},
+  });
+  assert.equal(stitchArbRes.action, "skip");
+  assert.equal(stitchArbRes.merged, false);
+  assert.equal(stitchArbRes.stage, "deepseek-review");
+  assert.match(stitchArbRes.reason, /PASS_WITH_ARBITRATION/);
+  assert.equal(stitchArbMock.calls.some((c) => c[0] === "pr" && c[1] === "merge"), false);
 });

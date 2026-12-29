@@ -308,6 +308,42 @@ function postCommentAndClosePr({ execGh, ownerRepo, prNumber, comment, headRef, 
   return { closed, deletedBranch: delRes.deleted, branchError: delRes.deleted ? null : delRes.reason };
 }
 
+export function queryOpenPrimaryPrs({
+  ownerRepo,
+  defaultBranch = "main",
+  territoryConfig,
+  execGh,
+}) {
+  try {
+    const rawOpen = parseJsonOrFail(
+      execGh([
+        "api",
+        "--paginate",
+        "--slurp",
+        `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`,
+      ]),
+      "open pulls for yield guard",
+    );
+    const openPrimaryPrs = flattenPaginatedArray(rawOpen).filter((p) => {
+      if (p?.draft) return false;
+      if (String(p?.head?.repo?.full_name ?? "").toLowerCase() !== ownerRepo.toLowerCase()) return false;
+      if (p?.head?.repo?.fork === true) return false;
+      return !classifyPrActorAndBranch({
+        authorLogin: p?.user?.login,
+        headRef: p?.head?.ref,
+        config: territoryConfig,
+      }).isStitch;
+    });
+    return { ok: true, openPrimaryPrs, reason: null };
+  } catch (err) {
+    return {
+      ok: false,
+      openPrimaryPrs: null,
+      reason: `查询在途主线 PR 失败（yield-to-primary 按 fail-closed 阻断合入）：${String(err)}`,
+    };
+  }
+}
+
 export function maybeSyncOldestBehindStitchPr({
   ownerRepo,
   behindCandidates = [],
@@ -316,12 +352,15 @@ export function maybeSyncOldestBehindStitchPr({
   execSyncGh,
   dryRun = false,
 }) {
-  if (!execSyncGh) return { synced: false, reason: "no-sync-token" };
-  if (Array.isArray(openPrimaryPrs) && openPrimaryPrs.length > 0) {
-    return { synced: false, reason: "yield-to-primary" };
+  if (!Array.isArray(openPrimaryPrs)) {
+    return { ok: false, synced: false, reason: "yield-to-primary-query-failed" };
+  }
+  if (!execSyncGh) return { ok: true, synced: false, reason: "no-sync-token" };
+  if (openPrimaryPrs.length > 0) {
+    return { ok: true, synced: false, reason: "yield-to-primary" };
   }
   if (!Array.isArray(behindCandidates) || behindCandidates.length === 0) {
-    return { synced: false, reason: "no-behind-candidates" };
+    return { ok: true, synced: false, reason: "no-behind-candidates" };
   }
   const sorted = [...behindCandidates].sort((a, b) => a.prNumber - b.prNumber);
   for (const cand of sorted) {
@@ -402,11 +441,11 @@ export function resolveCandidatePrNumbers({
         skipReason: `触发工作流 ${String(wfRun.name ?? "unknown")} 结论为 ${String(wfRun.conclusion)}（非 success/failure），跳过`,
       };
     }
-    if (wfRun.event !== "pull_request") {
+    if (wfRun.event !== "pull_request" && wfRun.event !== "pull_request_target") {
       return {
         ok: true,
         prNumbers: [],
-        skipReason: `触发事件为 ${String(wfRun.event)}（非 pull_request），跳过`,
+        skipReason: `触发事件为 ${String(wfRun.event)}（非 pull_request/pull_request_target），跳过`,
       };
     }
     const headRepoFull = String(wfRun.head_repository?.full_name ?? "").trim();
@@ -420,12 +459,39 @@ export function resolveCandidatePrNumbers({
 
     const headSha = String(wfRun.head_sha ?? "").trim().toLowerCase();
     const headBranch = String(wfRun.head_branch ?? "").trim();
-    const fromEvent = (Array.isArray(wfRun.pull_requests) ? wfRun.pull_requests : [])
+    const rawEventPrs = Array.isArray(wfRun.pull_requests) ? wfRun.pull_requests : [];
+    const exactShaMatches = rawEventPrs
       .filter((p) => Number.isInteger(p?.number) && String(p?.head?.sha ?? "").toLowerCase() === headSha)
       .map((p) => p.number);
+    const fromEvent =
+      exactShaMatches.length > 0
+        ? exactShaMatches
+        : wfRun.event === "pull_request_target"
+          ? rawEventPrs.filter((p) => Number.isInteger(p?.number)).map((p) => p.number)
+          : [];
 
     if (fromEvent.length > 0) {
       return { ok: true, prNumbers: [...new Set(fromEvent)], skipReason: null };
+    }
+
+    if (wfRun.event === "pull_request_target" && (!headBranch || headBranch === defaultBranch)) {
+      const baseQuery = `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`;
+      const basePulls = flattenPaginatedArray(
+        parseJsonOrFail(execGh(["api", "--paginate", "--slurp", baseQuery]), "open pulls by base"),
+      );
+      const candidates = basePulls
+        .filter(
+          (p) =>
+            Number.isInteger(p?.number) &&
+            !p?.draft &&
+            String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
+            p?.head?.repo?.fork !== true,
+        )
+        .map((p) => p.number);
+      if (candidates.length === 0) {
+        return { ok: true, prNumbers: [], skipReason: `主仓无指向 ${defaultBranch} 的非 Draft Open PR，跳过` };
+      }
+      return { ok: true, prNumbers: [...new Set(candidates)], skipReason: null };
     }
 
     if (!headBranch) {
@@ -438,7 +504,7 @@ export function resolveCandidatePrNumbers({
       .filter(
         (p) =>
           Number.isInteger(p?.number) &&
-          String(p?.head?.sha ?? "").toLowerCase() === headSha &&
+          (wfRun.event === "pull_request_target" || String(p?.head?.sha ?? "").toLowerCase() === headSha) &&
           String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
           p?.head?.repo?.fork !== true,
       )
@@ -549,6 +615,13 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     return skip("not-stitch-pr", `PR #${prNumber} 非 Stitch PR（author=${authorLogin || "(empty)"}, head=${headRef || "(empty)"}），跳过`);
   }
   if (!actorRes.ok) {
+    if (!actorRes.isStitch) {
+      return skip(
+        "stitch-identity",
+        `非 Stitch 账号误用 stitch/* 分支，仅阻断自动合入（绝不自动关单或删分支）：${actorRes.reason}`,
+        { deletedBranch: false },
+      );
+    }
     const closeMsg = `Closing PR #${prNumber} automatically under Strict Territory Hard-Wall policy: ${actorRes.reason}.`;
     if (dryRun) {
       return {
@@ -643,7 +716,52 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     };
   }
 
-  const openPrimaryPrs = Array.isArray(opts.openPrimaryPrs) ? opts.openPrimaryPrs : [];
+  let openPrimaryPrs = [];
+  if (opts.openPrimaryPrs === null || opts.yieldQueryError) {
+    return {
+      ok: false,
+      action: "error",
+      merged: false,
+      prNumber,
+      ownerRepo,
+      headSha,
+      stage: "yield-to-primary",
+      reason: String(opts.yieldQueryError ?? "查询在途主线 PR 失败，按 fail-closed 拒绝自动合入"),
+    };
+  }
+  if (typeof opts.loadOpenPrimaryPrs === "function") {
+    const yieldRes = opts.loadOpenPrimaryPrs();
+    if (!yieldRes || yieldRes.ok === false || !Array.isArray(yieldRes.openPrimaryPrs)) {
+      return {
+        ok: false,
+        action: "error",
+        merged: false,
+        prNumber,
+        ownerRepo,
+        headSha,
+        stage: "yield-to-primary",
+        reason: String(yieldRes?.reason ?? "查询在途主线 PR 失败，按 fail-closed 拒绝自动合入"),
+      };
+    }
+    openPrimaryPrs = yieldRes.openPrimaryPrs;
+  } else if (opts.queryOpenPrimaryPrs === true) {
+    const yieldRes = queryOpenPrimaryPrs({ ownerRepo, defaultBranch, territoryConfig, execGh });
+    if (!yieldRes.ok) {
+      return {
+        ok: false,
+        action: "error",
+        merged: false,
+        prNumber,
+        ownerRepo,
+        headSha,
+        stage: "yield-to-primary",
+        reason: yieldRes.reason,
+      };
+    }
+    openPrimaryPrs = yieldRes.openPrimaryPrs;
+  } else if (Array.isArray(opts.openPrimaryPrs)) {
+    openPrimaryPrs = opts.openPrimaryPrs;
+  }
   if (openPrimaryPrs.length > 0) {
     return skip(
       "yield-to-primary",
@@ -799,7 +917,7 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     return skip("deepseek-review", `读取 PR #${prNumber} 评论失败：${String(err)}`, { headSha });
   }
 
-  const deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns });
+  const deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns, allowArbitration: false });
   if (!deepseekRes.ok) {
     return skip("deepseek-review", deepseekRes.reason, { headSha });
   }
@@ -992,10 +1110,20 @@ function main() {
     process.exit(0);
   }
 
-  const expectedHeadSha =
-    eventName === "workflow_run" && !opts.prNumber
-      ? String(eventPayload?.workflow_run?.head_sha ?? "").trim()
-      : "";
+  const resolveExpectedHeadShaForPr = (prNum) => {
+    if (eventName !== "workflow_run" || opts.prNumber) return "";
+    const wfRun = eventPayload?.workflow_run;
+    if (!wfRun) return "";
+    if (wfRun.event === "pull_request_target") {
+      const matched = (Array.isArray(wfRun.pull_requests) ? wfRun.pull_requests : []).find(
+        (p) => Number(p?.number) === Number(prNum) && FULL_SHA_RE.test(String(p?.head?.sha ?? "").trim()),
+      );
+      if (matched) return String(matched.head.sha).trim();
+      const wfBranch = String(wfRun.head_branch ?? "").trim();
+      return wfBranch && wfBranch !== defaultBranch ? String(wfRun.head_sha ?? "").trim() : "";
+    }
+    return String(wfRun.head_sha ?? "").trim();
+  };
   let territoryConfig;
   try {
     territoryConfig = loadStitchTerritoryConfig(rootDir);
@@ -1011,25 +1139,28 @@ function main() {
   const syncToken = String(process.env.STITCH_SYNC_TOKEN ?? "").trim();
   const execSyncGh = syncToken ? (args) => defaultExec(ghBin, args, rootDir, { GH_TOKEN: syncToken }) : null;
 
-  let openPrimaryPrs = [];
-  try {
-    const rawOpen = parseJsonOrFail(
-      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`]),
-      "open pulls for yield guard",
-    );
-    openPrimaryPrs = flattenPaginatedArray(rawOpen).filter((p) => {
-      if (p?.draft) return false;
-      if (String(p?.head?.repo?.full_name ?? "").toLowerCase() !== ownerRepo.toLowerCase()) return false;
-      if (p?.head?.repo?.fork === true) return false;
-      return classifyPrActorAndBranch({
-        authorLogin: p?.user?.login,
-        headRef: p?.head?.ref,
-        config: territoryConfig,
-      }).mode === "non-stitch";
-    });
-  } catch {
-    openPrimaryPrs = [];
+  const yieldQueryRes = queryOpenPrimaryPrs({
+    ownerRepo,
+    defaultBranch,
+    territoryConfig,
+    execGh,
+  });
+  if (!yieldQueryRes.ok) {
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          { ok: false, stage: "yield-to-primary", reason: yieldQueryRes.reason, results: [] },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.error(`[stitch-auto-merge] ERROR (yield-to-primary) — ${yieldQueryRes.reason}`);
+    }
+    appendStepSummary([`- **ERROR** (yield-to-primary): ${yieldQueryRes.reason}`]);
+    process.exit(1);
   }
+  const openPrimaryPrs = yieldQueryRes.openPrimaryPrs;
 
   const results = [];
   const behindCandidates = [];
@@ -1039,7 +1170,7 @@ function main() {
       ownerRepo,
       prNumber,
       defaultBranch,
-      expectedHeadSha,
+      expectedHeadSha: resolveExpectedHeadShaForPr(prNumber),
       dryRun: opts.dryRun,
       execGh,
       openPrimaryPrs,

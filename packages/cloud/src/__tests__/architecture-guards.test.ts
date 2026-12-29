@@ -2459,3 +2459,20 @@ test("Architecture guard: PR-20d enforces explicit allowlist projections across 
     assert.ok(scan([bad]).length >= 1, `expected PR-20d guard violation for ${bad.rel}`);
   }
 });
+
+test("Architecture guard: BP13-03 isolates ai-review.yml to trusted pull_request_target + OWNER /wxtz-arbitrate and locks Stitch Territory S shell exclusions", () => {
+  const aiReviewYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/ai-review.yml"), "utf8");
+  assert.doesNotMatch(aiReviewYaml, /^\s*pull_request:\s*$/m, "ai-review.yml must not expose secrets on pull_request");
+  assert.doesNotMatch(aiReviewYaml, /continue-on-error:\s*true/, "ai-review.yml must propagate real Check Run conclusions");
+  assert.doesNotMatch(aiReviewYaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/, "ai-review.yml must never run package install hooks");
+  assert.match(aiReviewYaml, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
+  assert.match(aiReviewYaml, /persist-credentials:\s*false/);
+  assert.match(aiReviewYaml, /github\.event\.comment\.author_association\s*==\s*'OWNER'/);
+
+  const stitchTerritory = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "scripts/stitch-territory.json"), "utf8"),
+  ) as { allowedExactPaths: string[]; deniedExactPaths: string[] };
+  assert.equal(stitchTerritory.allowedExactPaths.includes("packages/admin/index.html"), false);
+  assert.equal(stitchTerritory.deniedExactPaths.includes("packages/admin/index.html"), true);
+  assert.equal(stitchTerritory.deniedExactPaths.includes("packages/admin/src/f3b3Core.js"), true);
+});

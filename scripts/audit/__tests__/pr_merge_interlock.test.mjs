@@ -304,7 +304,7 @@ test("evaluateDeepseekPrComment accepts only fresh bot DeepSeek PASS/WARN commen
   }
 });
 
-test("detectFormalSyncCommitAdvance identifies SYNC_COMMIT bumps only", () => {
+test("detectFormalSyncCommitAdvance identifies SYNC_COMMIT additions/bumps only and ignores pure deletions", () => {
   const bumpDiff = [
     "diff --git a/scripts/formal/check-dispatch-reship.mjs b/scripts/formal/check-dispatch-reship.mjs",
     "@@ -1,3 +1,3 @@",
@@ -312,6 +312,13 @@ test("detectFormalSyncCommitAdvance identifies SYNC_COMMIT bumps only", () => {
     '+export const SYNC_COMMIT = "2222222";',
   ].join("\n");
   assert.equal(detectFormalSyncCommitAdvance(bumpDiff), true);
+  const pureDeleteDiff = [
+    "diff --git a/scripts/formal/check-dispatch-reship.mjs b/scripts/formal/check-dispatch-reship.mjs",
+    "@@ -1,3 +1,2 @@",
+    '-export const SYNC_COMMIT = "1111111";',
+    "+export const MODEL_SLUG = 'dispatch-reship';",
+  ].join("\n");
+  assert.equal(detectFormalSyncCommitAdvance(pureDeleteDiff), false);
   assert.equal(detectFormalSyncCommitAdvance("diff --git a/scripts/a.mjs b/scripts/a.mjs\n+export const X = 1;\n"), false);
 });
 
@@ -1080,6 +1087,152 @@ test("BP12-A2: withCrossWorktreeLock creates locks atomically, reaps dead/aged-c
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("evaluateDeepseekPrComment and runPrMerge validate PASS_WITH_ARBITRATION against real OWNER /wxtz-arbitrate comments and git tree blobs", async () => {
+  const ciMod = await import(pathToFileURL(path.join(ROOT, "scripts/ci-ai-review.mjs")).href);
+  const gateMod = await import(pathToFileURL(path.join(ROOT, "scripts/ai-review-gate.mjs")).href);
+  const { dir, base1, featSha } = initTempRepo();
+  const requiredChecks = ["check-a", "check-b"];
+  try {
+    const gated = gateMod.applyAiReviewGate([
+      {
+        scope: "introduced",
+        severity: "blocker",
+        file: "app.ts",
+        line: 1,
+        category: "correctness",
+        title: "False positive on app.ts",
+        detail: "Detail.",
+        suggestion: "Suggestion.",
+      },
+    ]);
+    const fid = gated.findings[0].findingId;
+    const baseVerdict = {
+      kind: "reviewed",
+      ok: false,
+      exitCode: 1,
+      status: "block",
+      summary: "1 blocker",
+      baseFindings: gated.findings,
+      findings: gated.findings,
+      blockers: gated.blockers,
+      warnings: [],
+      meta: {
+        model: "deepseek-reasoner",
+        chunkCount: 1,
+        reviewedChunkCount: 1,
+        cappedChunkCount: 0,
+        truncatedBytes: 0,
+        downgradedCount: 0,
+        outsideDiffFileCount: 0,
+      },
+    };
+    const validOwnerComment = {
+      id: 201,
+      user: { login: "ookiisparrow", type: "User" },
+      author_association: "OWNER",
+      body: `/wxtz-arbitrate head_sha=${featSha} finding_id=${fid} verdict=false_positive evidence_type=code_ref evidence_ref=app.ts:1 reason="Verified constant export v=1 in app.ts matches contract."`,
+    };
+    const arbEval = ciMod.evaluateOwnerArbitrationComments([validOwnerComment], {
+      headSha: featSha,
+      rootDir: dir,
+    });
+    const arbVerdict = ciMod.applyOwnerArbitrationsToVerdict(baseVerdict, arbEval);
+    const botBody = ciMod.formatPrReviewComment(arbVerdict, { model: "deepseek-reasoner", headSha: featSha });
+    const botComment = {
+      id: 202,
+      user: { login: "github-actions[bot]", type: "Bot" },
+      author_association: "NONE",
+      body: botBody,
+    };
+
+    const greenChecks = makeGreenCheckRuns(requiredChecks);
+    const okEval = evaluateDeepseekPrComment({
+      comments: [validOwnerComment, botComment],
+      headSha: featSha,
+      checkRuns: greenChecks,
+      rootDir: dir,
+    });
+    assert.equal(okEval.ok, true, JSON.stringify(okEval));
+    assert.equal(okEval.status, "pass_with_arbitration");
+    assert.equal(okEval.arbitratedBlockers, 1);
+
+    const stitchBlocked = evaluateDeepseekPrComment({
+      comments: [validOwnerComment, botComment],
+      headSha: featSha,
+      checkRuns: greenChecks,
+      rootDir: dir,
+      allowArbitration: false,
+    });
+    assert.equal(stitchBlocked.ok, false);
+    assert.match(stitchBlocked.reason, /Stitch/);
+
+    assert.equal(
+      evaluateDeepseekPrComment({
+        comments: [botComment],
+        headSha: featSha,
+        checkRuns: greenChecks,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      evaluateDeepseekPrComment({
+        comments: [{ ...validOwnerComment, author_association: "MEMBER" }, botComment],
+        headSha: featSha,
+        checkRuns: greenChecks,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+    const badPathOwner = {
+      ...validOwnerComment,
+      body: `/wxtz-arbitrate head_sha=${featSha} finding_id=${fid} verdict=false_positive evidence_type=code_ref evidence_ref=missing-file.ts:1 reason="Pointing to nonexistent file in commit tree must fail."`,
+    };
+    assert.equal(
+      evaluateDeepseekPrComment({
+        comments: [badPathOwner, botComment],
+        headSha: featSha,
+        checkRuns: greenChecks,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+
+    const mergeRes = runPrMerge(dir, {
+      prNumber: 95,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      dryRun: true,
+      execGh: (args) => {
+        if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/95") {
+          return JSON.stringify({
+            number: 95,
+            state: "open",
+            draft: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            title: "feat(ci): merge with owner arbitration",
+            body: makeValidPrBody(),
+            head: { sha: featSha, ref: "feat/sample" },
+            base: { sha: base1, ref: "main" },
+          });
+        }
+        if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+          return JSON.stringify({ check_runs: greenChecks });
+        }
+        if (args[0] === "api" && args[1] === "--paginate") {
+          return JSON.stringify([[validOwnerComment, botComment]]);
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      },
+    });
+    assert.equal(mergeRes.ok, true, JSON.stringify(mergeRes));
+    assert.equal(mergeRes.deepseek.status, "pass_with_arbitration");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

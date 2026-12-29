@@ -3,8 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  EXCLUDED_REVIEW_LOCKFILES,
+  EXCLUDED_SYNCED_GENERATED_FILES,
+  FINDING_ID_RE,
   applyAiReviewGate,
+  computeFindingId,
   extractChangedFilesFromSummary,
+  isExcludedReviewFilePath,
+  normalizeRepoPath,
 } from "./ai-review-gate.mjs";
 import {
   AI_REVIEW_RECEIPT_REL_PATH,
@@ -39,13 +45,18 @@ export {
   AI_REVIEW_RECEIPT_REL_PATH,
   AI_REVIEW_RECEIPT_SCHEMA_VERSION,
   DEFAULT_EFFORT,
+  EXCLUDED_REVIEW_LOCKFILES,
+  EXCLUDED_SYNCED_GENERATED_FILES,
+  FINDING_ID_RE,
   applyAiReviewGate,
   computeAiReviewReceiptDigest,
   computeDiffPatchId,
+  computeFindingId,
   evaluateAiReviewReceipt,
   evaluateAgyReviewOutput as evaluateAiReviewOutput,
   evaluateClaudeReviewOutput,
   getAiReviewReceiptPath,
+  isExcludedReviewFilePath,
   resolveActiveRunner,
   writeAiReviewReceipt,
 };
@@ -563,10 +574,39 @@ export function chunkDiffEntries(entries, filesSummary, maxDiffBytes = DEFAULT_M
   return { chunks, totalBytes, coveredBytes, truncatedBytes };
 }
 
+function filterSummaryPartForExcludedFiles(rawPart, includeExcludedFiles, excludedSet) {
+  if (includeExcludedFiles) return String(rawPart ?? "").trim();
+  const rawLines = String(rawPart ?? "").split("\n");
+  let pendingHeader = null;
+  const keptLines = [];
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("#")) {
+      pendingHeader = trimmed;
+      continue;
+    }
+    const cols = trimmed.split("\t");
+    const targetRaw = cols[cols.length - 1] ?? "";
+    if (isExcludedReviewFilePath(targetRaw)) {
+      const norm = normalizeRepoPath(targetRaw);
+      if (norm) excludedSet.add(norm);
+      continue;
+    }
+    if (pendingHeader) {
+      keptLines.push(pendingHeader);
+      pendingHeader = null;
+    }
+    keptLines.push(trimmed);
+  }
+  return keptLines.join("\n").trim();
+}
+
 export function collectDiffContext(rootDir, opts = {}) {
   const maxDiffBytes = opts.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
-  const summaryParts = [];
-  const diffEntries = [];
+  const includeExcludedFiles = Boolean(opts.includeExcludedFiles);
+  const rawSummaryParts = [];
+  const rawDiffEntries = [];
   let scopeLabel = "working-tree (HEAD + untracked)";
 
   if (opts.cached && opts.base !== undefined && opts.base !== null) {
@@ -581,8 +621,8 @@ export function collectDiffContext(rootDir, opts = {}) {
     scopeLabel = "staged (--cached)";
     const stat = runGit(rootDir, ["diff", "--cached", "--name-status"]).trim();
     const diff = runGit(rootDir, ["diff", "--cached", "--no-color"]);
-    if (stat) summaryParts.push(stat);
-    if (diff.trim()) diffEntries.push(...splitDiffIntoFileEntries(diff, 0, null));
+    if (stat) rawSummaryParts.push(stat);
+    if (diff.trim()) rawDiffEntries.push(...splitDiffIntoFileEntries(diff, 0, null));
   } else if (opts.base !== undefined && opts.base !== null) {
     const baseRef = String(opts.base).trim();
     if (!baseRef || baseRef.startsWith("-")) {
@@ -604,14 +644,14 @@ export function collectDiffContext(rootDir, opts = {}) {
       scopeLabel = `base (${baseRef}...${headRef})`;
       const rangeStat = runGit(rootDir, ["diff", "--name-status", `${resolvedBase}...${resolvedHead}`]).trim();
       const rangeDiff = runGit(rootDir, ["diff", "--no-color", `${resolvedBase}...${resolvedHead}`]);
-      if (rangeStat) summaryParts.push(rangeStat);
-      if (rangeDiff.trim()) diffEntries.push(...splitDiffIntoFileEntries(rangeDiff, 0, null));
+      if (rangeStat) rawSummaryParts.push(rangeStat);
+      if (rangeDiff.trim()) rawDiffEntries.push(...splitDiffIntoFileEntries(rangeDiff, 0, null));
     } else {
       scopeLabel = `base (${baseRef}...HEAD)`;
       const baseStat = runGit(rootDir, ["diff", "--name-status", `${resolvedBase}...HEAD`]).trim();
       const baseDiff = runGit(rootDir, ["diff", "--no-color", `${resolvedBase}...HEAD`]);
-      if (baseStat) summaryParts.push(baseStat);
-      if (baseDiff.trim()) diffEntries.push(...splitDiffIntoFileEntries(baseDiff, 0, null));
+      if (baseStat) rawSummaryParts.push(baseStat);
+      if (baseDiff.trim()) rawDiffEntries.push(...splitDiffIntoFileEntries(baseDiff, 0, null));
 
       const dirtyStat = hasGitHead(rootDir) ? runGit(rootDir, ["diff", "--name-status", "HEAD"]).trim() : "";
       const dirtyDiff = hasGitHead(rootDir) ? runGit(rootDir, ["diff", "--no-color", "HEAD"]) : "";
@@ -619,9 +659,9 @@ export function collectDiffContext(rootDir, opts = {}) {
       if (dirtyStat || untracked.summaryLines.length > 0) {
         scopeLabel = `base (${baseRef}...HEAD + dirty working tree)`;
         const wtLines = [dirtyStat, ...untracked.summaryLines].filter(Boolean).join("\n");
-        if (wtLines) summaryParts.push(`# Uncommitted working tree changes\n${wtLines}`);
+        if (wtLines) rawSummaryParts.push(`# Uncommitted working tree changes\n${wtLines}`);
         const wtDiff = [dirtyDiff.trim(), ...untracked.diffChunks].filter(Boolean).join("\n");
-        if (wtDiff) diffEntries.push(...splitDiffIntoFileEntries(wtDiff, 1, "Uncommitted working tree diff"));
+        if (wtDiff) rawDiffEntries.push(...splitDiffIntoFileEntries(wtDiff, 1, "Uncommitted working tree diff"));
       }
     }
   } else {
@@ -634,15 +674,33 @@ export function collectDiffContext(rootDir, opts = {}) {
       : runGit(rootDir, ["diff", "--cached", "--no-color"]);
     const untracked = collectUntrackedContext(rootDir);
 
-    if (trackedStat) summaryParts.push(trackedStat);
-    if (untracked.summaryLines.length > 0) summaryParts.push(untracked.summaryLines.join("\n"));
-    if (trackedDiff.trim()) diffEntries.push(...splitDiffIntoFileEntries(trackedDiff, 0, null));
+    if (trackedStat) rawSummaryParts.push(trackedStat);
+    if (untracked.summaryLines.length > 0) rawSummaryParts.push(untracked.summaryLines.join("\n"));
+    if (trackedDiff.trim()) rawDiffEntries.push(...splitDiffIntoFileEntries(trackedDiff, 0, null));
     if (untracked.diffChunks.length > 0) {
-      diffEntries.push(...splitDiffIntoFileEntries(untracked.diffChunks.join("\n"), 0, null));
+      rawDiffEntries.push(...splitDiffIntoFileEntries(untracked.diffChunks.join("\n"), 0, null));
     }
   }
 
+  const rawFilesSummary = rawSummaryParts.join("\n").trim();
+  const allChangedFiles = [...extractChangedFilesFromSummary(rawFilesSummary)].sort();
+  const excludedSet = new Set();
+  const summaryParts = rawSummaryParts
+    .map((part) => filterSummaryPartForExcludedFiles(part, includeExcludedFiles, excludedSet))
+    .filter(Boolean);
+  const diffEntries = includeExcludedFiles
+    ? rawDiffEntries
+    : rawDiffEntries.filter((entry) => {
+        if (isExcludedReviewFilePath(entry.filePath)) {
+          const norm = normalizeRepoPath(entry.filePath);
+          if (norm) excludedSet.add(norm);
+          return false;
+        }
+        return true;
+      });
+
   const filesSummary = summaryParts.join("\n").trim();
+  const excludedFiles = [...excludedSet].sort();
   const hasChanges = filesSummary.length > 0 || diffEntries.length > 0;
   const { chunks, totalBytes, truncatedBytes } = chunkDiffEntries(diffEntries, filesSummary, maxDiffBytes);
   const diffText = chunks.length > 0 ? chunks[0].diffText : "";
@@ -651,6 +709,8 @@ export function collectDiffContext(rootDir, opts = {}) {
     hasChanges,
     scopeLabel,
     filesSummary,
+    allChangedFiles,
+    excludedFiles,
     diffText,
     truncated: truncatedBytes > 0,
     truncatedBytes,
@@ -867,9 +927,11 @@ export function runReviewChunks(diffContext, opts = {}) {
     });
   }
 
-  const changedFiles = diffContext.filesSummary
-    ? extractChangedFilesFromSummary(diffContext.filesSummary)
-    : null;
+  const changedFiles = Array.isArray(diffContext.allChangedFiles) && diffContext.allChangedFiles.length > 0
+    ? new Set(diffContext.allChangedFiles)
+    : diffContext.filesSummary
+      ? extractChangedFilesFromSummary(diffContext.filesSummary)
+      : null;
   const gated = applyAiReviewGate(findings, { changedFiles });
   const singlePrimary = usedModels.length <= 1 && !fallbackUsed;
   const reviewerVendor = singlePrimary

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { hasGitHead, runGit } from "./ai-review-receipt.mjs";
 import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-receipt.mjs";
@@ -6,6 +7,24 @@ import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-rec
 export const VALID_SCOPES = new Set(["introduced", "preexisting"]);
 export const VALID_SEVERITIES = new Set(["blocker", "warning"]);
 export const VALID_CATEGORIES = new Set(["security", "correctness", "data-integrity", "ux-copy", "test-or-docs", "other"]);
+export const FINDING_ID_RE = /^F-[0-9a-f]{8}$/;
+
+export const EXCLUDED_REVIEW_LOCKFILES = Object.freeze([
+  "pnpm-lock.yaml",
+  "package-lock.json",
+]);
+export const EXCLUDED_REVIEW_LOCKFILE_SET = new Set(EXCLUDED_REVIEW_LOCKFILES);
+
+export const EXCLUDED_SYNCED_GENERATED_FILES = Object.freeze([
+  "packages/admin/src/sharedDoudianRules.js",
+  "packages/admin/src/sharedDoudianRules.d.ts",
+  "packages/admin/src/sharedDoudianCsvParse.js",
+  "packages/admin/src/sharedDoudianCsvParse.d.ts",
+  "packages/workstation/src/ego/sharedRulesSnippet.ts",
+  "packages/mp-weaver/utils/sharedPrimitives.ts",
+  "packages/mp-buyer/utils/sharedPrimitives.ts",
+]);
+export const EXCLUDED_SYNCED_GENERATED_FILE_SET = new Set(EXCLUDED_SYNCED_GENERATED_FILES);
 
 export function normalizeRepoPath(raw) {
   let normalized = String(raw ?? "").trim().replace(/\\/g, "/");
@@ -15,6 +34,30 @@ export function normalizeRepoPath(raw) {
     normalized = normalized.slice(2);
   }
   return normalized;
+}
+
+export function isExcludedReviewFilePath(rawPath) {
+  const rel = normalizeRepoPath(rawPath);
+  if (!rel) return false;
+  if (EXCLUDED_SYNCED_GENERATED_FILE_SET.has(rel)) return true;
+  const base = rel.includes("/") ? rel.slice(rel.lastIndexOf("/") + 1) : rel;
+  return EXCLUDED_REVIEW_LOCKFILE_SET.has(base);
+}
+
+export function computeFindingId(finding, occurrence = 1) {
+  const file = normalizeRepoPath(finding?.file ?? "");
+  const line = Number.isInteger(finding?.line) && finding.line > 0 ? String(finding.line) : "";
+  const scope = String(finding?.scope ?? "").trim().toLowerCase();
+  const effectiveSeverity = String(
+    finding?.originalSeverity ?? finding?.preArbitrationSeverity ?? finding?.severity ?? "",
+  )
+    .trim()
+    .toLowerCase();
+  const category = String(finding?.category ?? "").trim().toLowerCase();
+  const title = String(finding?.title ?? "").trim().replace(/\s+/g, " ");
+  const canonical = `${scope}|${effectiveSeverity}|${category}|${file}|${line}|${title}`;
+  const seed = occurrence > 1 ? `${canonical}#${occurrence}` : canonical;
+  return `F-${crypto.createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 8)}`;
 }
 
 export function extractChangedFilesFromSummary(filesSummary) {
@@ -66,6 +109,7 @@ export function validateGateFinding(item, index) {
     detail: item.detail,
     suggestion: item.suggestion,
     ...(item.line !== undefined ? { line: item.line } : {}),
+    ...(typeof item.findingId === "string" && FINDING_ID_RE.test(item.findingId) ? { findingId: item.findingId } : {}),
   };
   return { ok: true, finding: normalized };
 }
@@ -75,6 +119,7 @@ export function applyAiReviewGate(findings, opts = {}) {
     ? new Set([...opts.changedFiles].map((p) => normalizeRepoPath(p)).filter(Boolean))
     : null;
   const gated = [];
+  const usedFindingIds = new Set();
   let downgradedCount = 0;
   let outsideDiffFileCount = 0;
 
@@ -96,6 +141,18 @@ export function applyAiReviewGate(findings, opts = {}) {
       } else {
         delete next.outsideDiffFile;
       }
+    }
+    if (typeof next.findingId === "string" && FINDING_ID_RE.test(next.findingId) && !usedFindingIds.has(next.findingId)) {
+      usedFindingIds.add(next.findingId);
+    } else {
+      let occurrence = 1;
+      let candidate = computeFindingId(next, occurrence);
+      while (usedFindingIds.has(candidate)) {
+        occurrence += 1;
+        candidate = computeFindingId(next, occurrence);
+      }
+      usedFindingIds.add(candidate);
+      next.findingId = candidate;
     }
     gated.push(next);
   }

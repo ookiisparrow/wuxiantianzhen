@@ -14,7 +14,11 @@ import {
   parseGithubOwnerRepo,
   resolveGhBinary,
 } from "./check-remote-ci.mjs";
-import { PR_COMMENT_MARKER } from "./ci-ai-review.mjs";
+import {
+  PR_COMMENT_MARKER,
+  evaluateOwnerArbitrationComments,
+  extractReviewStateFromCommentBody,
+} from "./ci-ai-review.mjs";
 import {
   classifyPrActorAndBranch,
   isTerritorySAllowedPath,
@@ -26,10 +30,10 @@ import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-rec
 export const DEEPSEEK_CHECK_RUN_NAME = "AI PR 自动审查（Advisory）";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const FORMAL_SYNC_COMMIT_DIFF_RE = /^[+-]\s*export\s+const\s+SYNC_COMMIT\s*=/m;
-const DEEPSEEK_HEADING_RE = /^### AI PR Review — (PASS|WARN)\s*$/m;
+const FORMAL_SYNC_COMMIT_DIFF_RE = /^\+\s*export\s+const\s+SYNC_COMMIT\s*=/m;
+const DEEPSEEK_HEADING_RE = /^### AI PR Review — (PASS|WARN|PASS_WITH_ARBITRATION)\s*$/m;
 const DEEPSEEK_META_RE =
-  /^- model=`([^`]+)` \| chunks=(\d+)\/(\d+) \| truncatedBytes=(\d+) \| blockers=(\d+) \| warnings=(\d+) \| downgraded=(\d+) \| commit=`([0-9a-f]{7,40})`\s*$/m;
+  /^- model=`([^`]+)` \| chunks=(\d+)\/(\d+) \| truncatedBytes=(\d+) \| blockers=(\d+) \| warnings=(\d+) \| downgraded=(\d+)(?: \| arbitratedBlockers=(\d+))? \| commit=`([0-9a-f]{7,40})`\s*$/m;
 const DEEPSEEK_CAPPED_NOTE_RE = /exceeded `--max-chunks` cap/i;
 
 export function detectFormalSyncCommitAdvance(diffText) {
@@ -62,7 +66,14 @@ function pickLatestById(items) {
   return chosen;
 }
 
-export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
+export function evaluateDeepseekPrComment({
+  comments,
+  headSha,
+  checkRuns,
+  rootDir = null,
+  allowArbitration = true,
+  verifyBlobInCommit = null,
+}) {
   const normalizedHead = String(headSha ?? "").trim().toLowerCase();
   if (!FULL_SHA_RE.test(normalizedHead)) {
     return { ok: false, reason: `非法 PR HEAD SHA：${String(headSha)}` };
@@ -105,9 +116,12 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
 
   const headingMatch = DEEPSEEK_HEADING_RE.exec(body);
   if (!headingMatch) {
-    return { ok: false, reason: "DeepSeek 审查结果不是 PASS 或 WARN（阻断、报错或跳过）" };
+    return { ok: false, reason: "DeepSeek 审查结果不是 PASS、WARN 或 PASS_WITH_ARBITRATION（阻断、报错或跳过）" };
   }
   const verdict = headingMatch[1];
+  if (verdict === "PASS_WITH_ARBITRATION" && !allowArbitration) {
+    return { ok: false, reason: "Stitch 自动合入仅接受原生 DeepSeek PASS 或 WARN，拒绝人工仲裁 PASS_WITH_ARBITRATION" };
+  }
 
   const metaMatch = DEEPSEEK_META_RE.exec(body);
   if (!metaMatch) {
@@ -121,7 +135,8 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
   const blockers = Number(metaMatch[5]);
   const warnings = Number(metaMatch[6]);
   const downgraded = Number(metaMatch[7]);
-  const commitPrefix = metaMatch[8].toLowerCase();
+  const arbitratedBlockers = metaMatch[8] !== undefined ? Number(metaMatch[8]) : 0;
+  const commitPrefix = metaMatch[9].toLowerCase();
 
   const modelTokens = model
     .split("+")
@@ -139,15 +154,57 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
   if (blockers !== 0) {
     return { ok: false, reason: `DeepSeek 审查存在 ${blockers} 个 blocker` };
   }
-  const consistentCounts = (verdict === "PASS" && warnings === 0) || (verdict === "WARN" && warnings > 0);
+  const consistentCounts =
+    (verdict === "PASS" && warnings === 0 && arbitratedBlockers === 0) ||
+    (verdict === "WARN" && warnings > 0 && arbitratedBlockers === 0) ||
+    (verdict === "PASS_WITH_ARBITRATION" && Number.isInteger(arbitratedBlockers) && arbitratedBlockers >= 1);
   if (!consistentCounts) {
-    return { ok: false, reason: `DeepSeek 审查结论 ${verdict} 与 warnings=${warnings} 不一致` };
+    return {
+      ok: false,
+      reason: `DeepSeek 审查结论 ${verdict} 与 warnings=${warnings}、arbitratedBlockers=${arbitratedBlockers} 不一致`,
+    };
   }
   if (!normalizedHead.startsWith(commitPrefix)) {
     return {
       ok: false,
       reason: `DeepSeek 审查评论对应提交 ${commitPrefix} 与当前 PR HEAD ${normalizedHead.slice(0, 7)} 不一致`,
     };
+  }
+
+  if (verdict === "PASS_WITH_ARBITRATION") {
+    const arbEval = evaluateOwnerArbitrationComments(comments, {
+      headSha: normalizedHead,
+      rootDir,
+      verifyBlobInCommit,
+    });
+    if (!arbEval.ok || arbEval.acceptedByFindingId.size < arbitratedBlockers) {
+      return {
+        ok: false,
+        reason: `PASS_WITH_ARBITRATION 缺少匹配当前 40 位 HEAD 的合法 OWNER /wxtz-arbitrate 证据评论（需 >= ${arbitratedBlockers} 条，实得 ${arbEval.acceptedByFindingId.size} 条）`,
+      };
+    }
+    const embeddedState = extractReviewStateFromCommentBody(body);
+    if (embeddedState) {
+      const stateHead = String(embeddedState.headSha ?? "").trim().toLowerCase();
+      if (FULL_SHA_RE.test(stateHead) && stateHead !== normalizedHead) {
+        return {
+          ok: false,
+          reason: `DeepSeek 仲裁评论内嵌状态提交 ${stateHead.slice(0, 7)} 与当前 PR HEAD ${normalizedHead.slice(0, 7)} 不一致`,
+        };
+      }
+      const stateBlockerIds = (embeddedState.baseFindings ?? [])
+        .filter((f) => f && f.severity === "blocker" && typeof f.findingId === "string")
+        .map((f) => `F-${f.findingId.slice(2).toLowerCase()}`);
+      if (
+        stateBlockerIds.length !== arbitratedBlockers ||
+        stateBlockerIds.some((fid) => !arbEval.acceptedByFindingId.has(fid))
+      ) {
+        return {
+          ok: false,
+          reason: "PASS_WITH_ARBITRATION 内嵌 blocker 清单未被 OWNER /wxtz-arbitrate 完整覆盖",
+        };
+      }
+    }
   }
 
   return {
@@ -158,6 +215,7 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
     totalChunks,
     warnings,
     downgraded,
+    arbitratedBlockers,
     commitPrefix,
     commentId: latestComment.id ?? null,
   };
@@ -607,7 +665,7 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
           // Retain previous checkRuns snapshot on transient poll failure
         }
       }
-      deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns });
+      deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns, rootDir });
       if (deepseekRes.ok || !didUpdateBranch || !isDeepseekPendingReason(deepseekRes.reason) || i + 1 >= maxReviewPolls) {
         break;
       }
@@ -739,7 +797,7 @@ export function maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBran
         p?.head?.repo?.fork !== true,
     );
     const hasPrimaryOpen = sameRepoOpen.some(
-      (p) => classifyPrActorAndBranch({ authorLogin: p?.user?.login, headRef: p?.head?.ref, config }).mode === "non-stitch",
+      (p) => !classifyPrActorAndBranch({ authorLogin: p?.user?.login, headRef: p?.head?.ref, config }).isStitch,
     );
     if (hasPrimaryOpen) return { advanced: false, reason: "primary-open" };
 

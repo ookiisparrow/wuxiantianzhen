@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isMainModule, resolveGitToplevel } from "./verify-receipt.mjs";
@@ -57,7 +57,7 @@ export function classifyPrActorAndBranch({ authorLogin, headRef, config }) {
   if (isPreservedBranch) {
     return {
       mode: "preserved-branch",
-      isStitch: true,
+      isStitch: isStitchAuthor,
       ok: false,
       reason: `${branch} 仅用于静态截图资源，禁止作为 PR 分支`,
     };
@@ -106,6 +106,19 @@ export function isTerritoryTestFile(rawPath, config) {
   return testPrefixes.some((p) => matchesDirPrefix(rel, p)) || TEST_FILE_RE.test(rel);
 }
 
+export function scanForbiddenStitchLines(rawText) {
+  const hits = [];
+  if (!rawText || typeof rawText !== "string") return hits;
+  for (const line of rawText.split(/\r?\n/)) {
+    for (const entry of FORBIDDEN_ADDITION_RULES) {
+      if (entry.test(line)) {
+        hits.push({ rule: entry.rule, detail: line.trim().slice(0, 120) });
+      }
+    }
+  }
+  return hits;
+}
+
 export function scanForbiddenStitchPatchAdditions(patchText) {
   const hits = [];
   if (!patchText || typeof patchText !== "string") return hits;
@@ -121,6 +134,49 @@ export function scanForbiddenStitchPatchAdditions(patchText) {
   return hits;
 }
 
+const SYMLINK_PATCH_MODE_RE = /(?:^|\r?\n)(?:new file|deleted file|old|new) mode 120000\b|(?:^|\r?\n)index [0-9a-f]+\.\.[0-9a-f]+ 120000\b/;
+const FULL_OR_SHORT_HEX_SHA_RE = /^[0-9a-f]{7,64}$/i;
+
+function readGitTreeEntryAtCommit(rootDir, headSha, relPath) {
+  if (!rootDir || !headSha || !relPath || !FULL_OR_SHORT_HEX_SHA_RE.test(String(headSha))) {
+    return { found: false };
+  }
+  const lsProc = spawnSync("git", ["-c", "core.quotepath=false", "ls-tree", String(headSha), "--", relPath], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (lsProc.status !== 0) return { found: false };
+  const firstLine = String(lsProc.stdout ?? "").trim().split(/\r?\n/)[0] ?? "";
+  const m = /^([0-7]{6})\s+(blob|tree|commit)\s+([0-9a-f]+)\t/.exec(firstLine);
+  if (!m) return { found: false };
+  const [, mode, objType, blobSha] = m;
+  if (mode === "120000") {
+    return { found: true, mode, objType, isSymlink: true };
+  }
+  if (objType !== "blob") {
+    return { found: false };
+  }
+  const catProc = spawnSync("git", ["cat-file", "blob", blobSha], {
+    cwd: rootDir,
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (catProc.status !== 0 || !Buffer.isBuffer(catProc.stdout)) {
+    return { found: false };
+  }
+  const buf = catProc.stdout;
+  return {
+    found: true,
+    mode,
+    objType,
+    isSymlink: false,
+    isBinary: buf.subarray(0, Math.min(buf.length, 8192)).includes(0),
+    text: buf.toString("utf8"),
+    byteLength: buf.length,
+  };
+}
+
 export function parseConventionalCommitType(title) {
   const m = COMMIT_TYPE_RE.exec(String(title ?? "").trim());
   return m ? m[1].toLowerCase() : null;
@@ -128,6 +184,7 @@ export function parseConventionalCommitType(title) {
 
 export function evaluateStitchTerritoryDiff({
   rootDir,
+  headSha = "",
   title = "",
   authorLogin = "",
   headRef = "",
@@ -224,14 +281,63 @@ export function evaluateStitchTerritoryDiff({
       );
     }
 
-    const patchHits = scanForbiddenStitchPatchAdditions(entry?.patch);
-    for (const hit of patchHits) {
-      pushViolation(filename || String(entry?.filename ?? "(unknown)"), hit.rule, hit.detail);
+    const displayPath = filename || String(entry?.filename ?? "(unknown)");
+    const isRemoved = statusLower === "removed" || statusLower === "deleted" || statusLower === "d";
+    const entryMode = String(entry?.mode ?? entry?.newMode ?? "").trim();
+    const entryOldMode = String(entry?.oldMode ?? "").trim();
+    const patchStr = typeof entry?.patch === "string" ? entry.patch : "";
+    let isSymlink =
+      entryMode === "120000" ||
+      entryOldMode === "120000" ||
+      SYMLINK_PATCH_MODE_RE.test(patchStr);
+    let treeEntry = null;
+    if (!isSymlink && !isRemoved && !patchStr && rootDir && headSha && filename) {
+      treeEntry = readGitTreeEntryAtCommit(rootDir, headSha, filename);
+      if (treeEntry.found && treeEntry.isSymlink) {
+        isSymlink = true;
+      }
+    } else if (!isSymlink && !isRemoved && rootDir && headSha && filename && !entryMode) {
+      const probe = readGitTreeEntryAtCommit(rootDir, headSha, filename);
+      if (probe.found && probe.isSymlink) {
+        isSymlink = true;
+      }
+    }
+
+    if (isSymlink) {
+      pushViolation(displayPath, "symlink-disallowed", "禁止在 Territory S 提交或修改 Git 软链接（mode 120000）");
+    }
+
+    const isBinaryStat = entry?.additions === null || entry?.deletions === null;
+    if (patchStr.length > 0) {
+      const patchHits = scanForbiddenStitchPatchAdditions(patchStr);
+      for (const hit of patchHits) {
+        pushViolation(displayPath, hit.rule, hit.detail);
+      }
+    } else if (!isRemoved && !isSymlink && !isBinaryStat) {
+      const blobInfo = treeEntry ?? (rootDir && headSha && filename ? readGitTreeEntryAtCommit(rootDir, headSha, filename) : { found: false });
+      if (blobInfo.found && !blobInfo.isSymlink) {
+        if (blobInfo.isBinary) {
+          pushViolation(displayPath, "binary-file-disallowed", "禁止提交二进制文件");
+        } else {
+          for (const hit of scanForbiddenStitchLines(blobInfo.text)) {
+            pushViolation(displayPath, hit.rule, hit.detail);
+          }
+        }
+      } else {
+        const explicitZeroEmpty = entry?.size === 0 && Number(entry?.additions) === 0 && Number(entry?.deletions) === 0;
+        if (!explicitZeroEmpty) {
+          pushViolation(
+            displayPath,
+            "missing-patch-fail-closed",
+            "缺少 entry.patch 且无法从本地 Git blob 回退扫描禁用标记，按 fail-closed 拒绝",
+          );
+        }
+      }
     }
 
     if (!isTest) {
-      if (entry?.additions === null || entry?.deletions === null) {
-        pushViolation(filename || String(entry?.filename ?? "(unknown)"), "binary-file-disallowed", "禁止提交二进制文件");
+      if (isBinaryStat) {
+        pushViolation(displayPath, "binary-file-disallowed", "禁止提交二进制文件");
       } else {
         netProdLines += (Number(entry?.additions) || 0) - (Number(entry?.deletions) || 0);
       }
@@ -303,7 +409,7 @@ function parseUnifiedPatchesByFile(diffText) {
 
 export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
   const range = `${baseRef}...${headRef}`;
-  const nameStatusRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--name-status", "-M", "-z", range]);
+  const rawDiff = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--raw", "-M", "-z", range]);
   const numstatRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--numstat", "-M", "-z", range]);
   const patchRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "-M", "-U0", range]);
 
@@ -321,8 +427,8 @@ export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
     const rest = tok.slice(secondTab + 1);
     let targetPath = rest;
     if (rest === "") {
-      i += 1; // old path token
-      i += 1; // new path token
+      i += 1;
+      i += 1;
       targetPath = numTokens[i] ?? "";
     }
     if (!targetPath) continue;
@@ -334,16 +440,19 @@ export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
 
   const patchesByFile = parseUnifiedPatchesByFile(patchRaw);
   const files = [];
-  const nsTokens = nameStatusRaw.split("\0");
-  for (let i = 0; i < nsTokens.length; i += 1) {
-    const statusTok = nsTokens[i];
-    if (!statusTok) continue;
-    const code = statusTok[0];
+  const rawTokens = rawDiff.split("\0");
+  const statusMap = { A: "added", M: "modified", D: "removed", R: "renamed", C: "copied", T: "typechange" };
+  for (let i = 0; i < rawTokens.length; i += 1) {
+    const metaTok = rawTokens[i];
+    if (!metaTok || !metaTok.startsWith(":")) continue;
+    const m = /^:([0-7]{6})\s+([0-7]{6})\s+[0-9a-f]+\s+[0-9a-f]+\s+([A-Z][0-9]*)$/.exec(metaTok);
+    if (!m) continue;
+    const [, oldMode, mode, statusFull] = m;
+    const code = statusFull[0];
     const isRenameOrCopy = code === "R" || code === "C";
-    const previous_filename = isRenameOrCopy ? (nsTokens[++i] ?? "") : undefined;
-    const filename = nsTokens[++i] ?? "";
+    const previous_filename = isRenameOrCopy ? (rawTokens[++i] ?? "") : undefined;
+    const filename = rawTokens[++i] ?? "";
     if (!filename) continue;
-    const statusMap = { A: "added", M: "modified", D: "removed", R: "renamed", C: "copied" };
     if (!statByFile.has(filename)) {
       throw new Error(`Missing git numstat entry for ${filename}`);
     }
@@ -360,6 +469,8 @@ export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
       filename,
       ...(previous_filename ? { previous_filename } : {}),
       status: statusMap[code] ?? code,
+      mode,
+      oldMode,
       additions: stat.additions,
       deletions: stat.deletions,
       patch,
@@ -445,6 +556,7 @@ function main() {
 
   const res = evaluateStitchTerritoryDiff({
     rootDir,
+    headSha,
     title,
     authorLogin: authorLogin ?? "",
     headRef: headRef ?? "",
