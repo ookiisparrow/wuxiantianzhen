@@ -6,6 +6,7 @@ import inspect
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -2028,10 +2029,11 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                 budget_exc_cls=FakeBudgetExceeded,
                 tokens_fn=lambda: {"total_tokens": spent["total"]},
             )
-            brake, _, _ = ns["_check_run_budget"](0.0, 100_000.0, 1_500_000)
+            now_mono = time.monotonic()
+            brake, _, _ = ns["_check_run_budget"](now_mono, 100_000.0, 1_500_000)
             self.assertIsNone(brake)
             spent["total"] = 600_000
-            brake_low_tok, _, _ = ns["_check_run_budget"](0.0, 100_000.0, 1_500_000)
+            brake_low_tok, _, _ = ns["_check_run_budget"](now_mono, 100_000.0, 1_500_000)
             self.assertIsNotNone(brake_low_tok)
             self.assertEqual(brake_low_tok["code"], "RUN_BUDGET_REACHED")
 

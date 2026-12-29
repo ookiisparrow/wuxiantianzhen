@@ -10,7 +10,7 @@ import * as browserSessionMod from "../browserSession.ts";
 import { BrowserSession } from "../browserSession.ts";
 import { evalInPage } from "../ego/in-page/pageCommon.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
-import * as archGuardsMod from "./architecture-guards.test.ts";
+import * as archGuardsMod from "./_archGuardHelpers.ts";
 import { createFakeEgoBin, makeDraftSpec, withTempDir } from "./_helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");

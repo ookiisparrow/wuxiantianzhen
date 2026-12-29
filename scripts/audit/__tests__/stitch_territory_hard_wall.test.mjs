@@ -21,7 +21,12 @@ const {
 } = territoryMod;
 const { compileCodeownersPattern, parseCodeownersPatterns } = autoMergeMod;
 const { EXACT_SYNCED_GENERATED_FILES } = hygieneMod;
-const { buildBlueprintCardsFromInsights, loadFormalModelFileMap } = insightsMod;
+const {
+  buildBlueprintCardsFromInsights,
+  buildBlueprintManifestFromInsights,
+  inferFormalModelsForFiles,
+  loadFormalModelFileMap,
+} = insightsMod;
 
 function resolveLocalImport(fromFile, spec) {
   if (!spec.startsWith(".")) return null;
@@ -279,6 +284,100 @@ test("stitch-intake-insights infers formalModels and sets allowNetGrowth=false f
   assert.equal(cards[0].requiresHumanGate, true);
   assert.ok(cards[0].formalModels.includes("order-split-stock"));
   assert.ok(cards[0].formalModels.includes("webhook-out-of-order"));
+  assert.equal(
+    cards[0].formalModels.includes("blind-qc-sla"),
+    false,
+    "buyerMall.ts must not receive spurious blind-qc-sla tag from broad directory prefix",
+  );
+  assert.ok(
+    inferFormalModelsForFiles(["packages/cloud/src/services/fulfillment/keptStock.ts"], modelMap).includes("blind-qc-sla"),
+    "Transitively imported keptStock.ts must infer blind-qc-sla",
+  );
+  assert.ok(
+    inferFormalModelsForFiles(["packages/cloud/src/services/fulfillment"], modelMap).includes("blind-qc-sla"),
+    "Directory prefix touchPath packages/cloud/src/services/fulfillment must infer blind-qc-sla",
+  );
+});
+
+test("stitch-intake-insights manifest export and CLI output conform to blueprint-manifest.schema.json and planner.validate_manifest()", () => {
+  const sampleInsights = [
+    {
+      id: "ent-buyer-1",
+      title: "Remove dead helpers in buyerMall",
+      summary: "Shrink wxtz-api bundle",
+      files: ["packages/cloud/src/services/buyerMall.ts"],
+      category: "entropy",
+    },
+    {
+      id: "ui-admin-2",
+      title: "Polish settings view focus ring",
+      summary: "Keep keyboard focus visible on settings cards",
+      files: ["packages/admin/src/views/settingsViews.js"],
+      category: "a11y",
+    },
+  ];
+  const manifest = buildBlueprintManifestFromInsights(ROOT, sampleInsights, {
+    blueprintId: "stitch-intake-check",
+  });
+  const cliStdout = execFileSync(
+    process.execPath,
+    [path.join(ROOT, "scripts/stitch-intake-insights.mjs"), "--stdin", "--blueprint-id", "stitch-intake-check"],
+    {
+      cwd: ROOT,
+      input: JSON.stringify({ insights: sampleInsights }),
+      encoding: "utf8",
+    },
+  );
+  const cliManifest = JSON.parse(cliStdout);
+  assert.deepEqual(cliManifest, manifest);
+
+  const schema = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "docs/blueprints/blueprint-manifest.schema.json"), "utf8"),
+  );
+  const allowedRootKeys = new Set(Object.keys(schema.properties));
+  for (const k of Object.keys(manifest)) {
+    assert.ok(allowedRootKeys.has(k), `Unexpected root property not in blueprint-manifest.schema.json: ${k}`);
+  }
+  for (const reqKey of schema.required) {
+    assert.ok(reqKey in manifest, `Missing required root property: ${reqKey}`);
+  }
+  const allowedBrakeKeys = new Set(Object.keys(schema.properties.brakes.properties));
+  for (const k of Object.keys(manifest.brakes)) {
+    assert.ok(allowedBrakeKeys.has(k), `Unexpected brakes property: ${k}`);
+  }
+  const allowedCardKeys = new Set(Object.keys(schema.properties.cards.items.properties));
+  for (const card of manifest.cards) {
+    for (const k of Object.keys(card)) {
+      assert.ok(allowedCardKeys.has(k), `Unexpected card property violating additionalProperties:false: ${k}`);
+    }
+    for (const reqCardKey of schema.properties.cards.items.required) {
+      assert.ok(reqCardKey in card, `Card ${card.id} missing required property: ${reqCardKey}`);
+    }
+    assert.ok(Array.isArray(card.localTests) && card.localTests.length >= 1);
+    assert.match(String(card.note ?? ""), /category=/);
+  }
+
+  const pyValidatorOut = execFileSync(
+    "python3",
+    [
+      "-c",
+      [
+        "import json, sys",
+        "from pathlib import Path",
+        "sys.path.insert(0, 'scripts/blueprint')",
+        "import planner",
+        "manifest = json.loads(sys.stdin.read())",
+        "errs = planner.validate_manifest(manifest, Path('.').resolve())",
+        "print(json.dumps(errs))",
+      ].join("\n"),
+    ],
+    {
+      cwd: ROOT,
+      input: JSON.stringify(manifest),
+      encoding: "utf8",
+    },
+  ).trim();
+  assert.deepEqual(JSON.parse(pyValidatorOut), [], `planner.validate_manifest rejected manifest: ${pyValidatorOut}`);
 });
 
 test("stitch-intake-insights deduplicates ids/branches, fails closed on zero-path formal scripts, and preserves normalized category", () => {

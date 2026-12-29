@@ -714,7 +714,16 @@ class CmdWatchdogSweep implements fc.AsyncCommand<ReadyStockModel, ReadyStockRea
       "cron.fiveMinuteWatchdog",
       {},
     );
-    assert.equal(res.ok, true, `cron.fiveMinuteWatchdog failed: ${res.ok ? "" : res.message}`);
+    assert.ok(res.ok, `cron.fiveMinuteWatchdog failed: ${res.ok ? "" : res.message}`);
+    const watchdogErrors =
+      res.data !== null && typeof res.data === "object" && "errors" in res.data
+        ? res.data.errors
+        : undefined;
+    assert.equal(
+      watchdogErrors,
+      undefined,
+      `cron.fiveMinuteWatchdog reported sub-step errors: ${JSON.stringify(watchdogErrors)}`,
+    );
     await verifyReadyStockConformance(m, r);
   }
   toString(): string {

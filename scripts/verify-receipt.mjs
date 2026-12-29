@@ -33,6 +33,7 @@ export const REQUIRED_VERIFY_STEPS = Object.freeze([
   "check:indexes",
   "check:html-preview",
   "test",
+  "test:blueprint",
   "audit:bypass-range",
 ]);
 

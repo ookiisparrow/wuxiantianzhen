@@ -19,7 +19,7 @@ import {
 } from "../ego/in-page/pageCommon.ts";
 import { DOM_HELPERS_JS } from "../ego/inPageSnippets.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
-import * as archGuardsMod from "./architecture-guards.test.ts";
+import * as archGuardsMod from "./_archGuardHelpers.ts";
 import { createFakeEgoBin, withTempDir } from "./_helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
