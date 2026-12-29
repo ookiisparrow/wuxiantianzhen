@@ -14,6 +14,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONTRACT_COMPAT_BYPASS_PROBES } from "../check-contract-compat.mjs";
 import { isMainModule } from "../verify-receipt.mjs";
+import { collectDriftErrors } from "../formal/formal-runner-common.mjs";
+import { candidateFormalToolsDirs } from "../formal/java-locator.mjs";
 import { evaluateFormalDrift } from "../formal/check-dispatch-reship.mjs";
 import { evaluateOrderSplitStockDrift } from "../formal/check-order-split-stock.mjs";
 import { evaluatePayoutSettlementDrift } from "../formal/check-payout-settlement.mjs";
@@ -179,10 +181,18 @@ function linkSandboxNodeModules(rootDir, sandboxDir) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const srcTools = path.join(rootDir, ".tools");
-  const dstTools = path.join(sandboxDir, ".tools");
-  if (fs.existsSync(srcTools) && !fs.existsSync(dstTools)) {
-    fs.symlinkSync(srcTools, dstTools, "dir");
+  const candidateDirs = candidateFormalToolsDirs(rootDir);
+  const srcJar = candidateDirs.map((d) => path.join(d, "tla2tools.jar")).find((f) => fs.existsSync(f));
+  const srcJdk = candidateDirs.map((d) => path.join(d, "jdk")).find((d) => fs.existsSync(d));
+  if (srcJar || srcJdk) {
+    const dstFormal = path.join(sandboxDir, ".tools/formal");
+    fs.mkdirSync(dstFormal, { recursive: true });
+    if (srcJar && !fs.existsSync(path.join(dstFormal, "tla2tools.jar"))) {
+      fs.symlinkSync(fs.realpathSync(srcJar), path.join(dstFormal, "tla2tools.jar"), "file");
+    }
+    if (srcJdk && !fs.existsSync(path.join(dstFormal, "jdk"))) {
+      fs.symlinkSync(fs.realpathSync(srcJdk), path.join(dstFormal, "jdk"), "dir");
+    }
   }
 }
 
@@ -702,32 +712,12 @@ async function runPhaseP3Runtime(sandboxDir, threadCap, bucket) {
   }
 }
 
-function formatInProcessDriftReport(which, report) {
-  if (which === "dispatch") {
-    const errs = [
-      report.coveredHashMismatch,
-      ...report.sidecarMismatches,
-      ...report.tier2Failures,
-      ...report.constantMismatches,
-      ...report.skillMismatches,
-      ...report.cfgMismatches,
-      report.gitError,
-    ].filter(Boolean);
-    return { status: report.ok ? 0 : 1, output: errs.join("\n") };
-  }
-  const errs = [
-    report.coveredHashMismatch,
-    ...(report.sidecarMismatches ?? []),
-    ...(report.tier2Failures ?? []),
-    ...(report.skillMismatches ?? []),
-    ...report.cfgValidation.errors,
-    ...report.sany.errors,
-    report.gitError,
-  ].filter(Boolean);
-  return { status: report.ok ? 0 : 1, output: errs.join("\n") };
+function formatInProcessDriftReport(report) {
+  return { status: report.ok ? 0 : 1, output: collectDriftErrors(report).join("\n") };
 }
 
 const IN_PROCESS_FORMAL_EVALUATORS = Object.freeze({
+  dispatch: evaluateFormalDrift,
   "order-split": evaluateOrderSplitStockDrift,
   "payout-settlement": evaluatePayoutSettlementDrift,
   "cron-lease-watchdog": evaluateCronLeaseWatchdogDrift,
@@ -746,17 +736,12 @@ async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
     await withSandboxMutationsAsync(sandboxDir, d.mutations, async () => {
       const touchesTla = d.mutations.some((m) => String(m.relPath ?? "").endsWith(".tla"));
       let res;
-      if (touchesTla) {
+      if (touchesTla || !IN_PROCESS_FORMAL_EVALUATORS[d.which]) {
         res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
-      } else if (d.which === "dispatch") {
-        res = formatInProcessDriftReport("dispatch", evaluateFormalDrift({ rootDir: sandboxDir, skipGit: true }));
-      } else if (IN_PROCESS_FORMAL_EVALUATORS[d.which]) {
-        res = formatInProcessDriftReport(
-          d.which,
-          IN_PROCESS_FORMAL_EVALUATORS[d.which]({ rootDir: sandboxDir, skipGit: true, skipSany: true }),
-        );
       } else {
-        res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
+        res = formatInProcessDriftReport(
+          IN_PROCESS_FORMAL_EVALUATORS[d.which]({ rootDir: sandboxDir, skipSany: true }),
+        );
       }
       const blocked = d.expectExitZero
         ? res.status === 0
@@ -775,7 +760,7 @@ async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
   for (const r of runContractCompatSubVectors(sandboxDir)) {
     recordResult(bucket, "B38", r.id, r.blocked, r.detail, "P0");
   }
-  await withSandboxMutationsAsync(sandboxDir, [{ kind: "remove", relPath: ".tools" }], async () => {
+  await withSandboxMutationsAsync(sandboxDir, [{ kind: "remove", relPath: ".tools/formal" }], async () => {
     const res = await runNodeAsync(
       sandboxDir,
       ["--test", "packages/cloud/src/__tests__/formal_order_split_stock.test.ts"],

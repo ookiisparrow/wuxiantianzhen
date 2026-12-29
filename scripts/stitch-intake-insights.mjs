@@ -109,16 +109,6 @@ export function loadFormalModelFileMap(rootDir) {
         }
       }
     }
-    for (const blockMatch of src.matchAll(/\bTIER1_ALLOWED_SUPPORT_IMPORTS\s*=[\s\S]*?\[([\s\S]*?)\]/g)) {
-      for (const strMatch of blockMatch[1].matchAll(/["']([^"']+)["']/g)) {
-        const norm = normalizeTerritoryPath(strMatch[1]);
-        if (norm) files.add(norm);
-      }
-    }
-    for (const tier2Match of src.matchAll(/(?:file\s*:\s*|tier2Shell\(\s*)["']([^"']+)["']/g)) {
-      const norm = normalizeTerritoryPath(tier2Match[1]);
-      if (norm) files.add(norm);
-    }
 
     const transBlockMatch = /TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/.exec(src);
     if (transBlockMatch) {

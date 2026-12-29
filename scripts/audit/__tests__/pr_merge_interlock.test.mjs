@@ -311,14 +311,33 @@ test("detectFormalSyncCommitAdvance identifies SYNC_COMMIT additions/bumps only 
     '-export const SYNC_COMMIT = "1111111";',
     '+export const SYNC_COMMIT = "2222222";',
   ].join("\n");
-  assert.equal(detectFormalSyncCommitAdvance(bumpDiff), true);
+  const retireOnlyDiff = [
+    "diff --git a/scripts/formal/check-dispatch-reship.mjs b/scripts/formal/check-dispatch-reship.mjs",
+    "@@ -1,3 +1,2 @@",
+    '-export const SYNC_COMMIT = "7d6be97";',
+  ].join("\n");
+  const blankLineAboveContextDiff = [
+    "diff --git a/scripts/formal/check-demo.mjs b/scripts/formal/check-demo.mjs",
+    "@@ -1,2 +1,3 @@",
+    "+",
+    ' export const SYNC_COMMIT = "7d6be97";',
+  ].join("\n");
+  const fileHeaderDiff = [
+    "diff --git a/export const SYNC_COMMIT = 1 b/export const SYNC_COMMIT = 1",
+    "--- a/export const SYNC_COMMIT = 1",
+    "+++ b/export const SYNC_COMMIT = 1",
+  ].join("\n");
   const pureDeleteDiff = [
     "diff --git a/scripts/formal/check-dispatch-reship.mjs b/scripts/formal/check-dispatch-reship.mjs",
     "@@ -1,3 +1,2 @@",
     '-export const SYNC_COMMIT = "1111111";',
     "+export const MODEL_SLUG = 'dispatch-reship';",
   ].join("\n");
+  assert.equal(detectFormalSyncCommitAdvance(bumpDiff), true);
+  assert.equal(detectFormalSyncCommitAdvance(retireOnlyDiff), false);
   assert.equal(detectFormalSyncCommitAdvance(pureDeleteDiff), false);
+  assert.equal(detectFormalSyncCommitAdvance(blankLineAboveContextDiff), false);
+  assert.equal(detectFormalSyncCommitAdvance(fileHeaderDiff), false);
   assert.equal(detectFormalSyncCommitAdvance("diff --git a/scripts/a.mjs b/scripts/a.mjs\n+export const X = 1;\n"), false);
 });
 

@@ -7,15 +7,13 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 
 本技能用 **TLA+ / TLC** 穷举单包裹成品提交（常规/疑重/免审）、留货入库质检、绑定织女的自审账号与两名独立审核员并发读快照/落锤/版本冲突重试、管理员仲裁、审核 SLA 超时幂等告警与取消包裹并发竞态的全部可达状态。
 
-- **SYNC_COMMIT**：`7d6be97`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`09eb783c82475e019f03f8ada3659ad82a1cbb04b5ab4e0f432121cab1c06cfd`（仅在确认 `formal/blind-qc-sla/BlindQcSla.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---
 
 ## 1. 触发范围与一键命令
 
-漂移校验、SANY 语法校验与 `SKILL.md` 一致性（`SYNC_COMMIT`、`SYNC_COVERED_SHA256` 与全部 `COVERED_FILES` 根文件）由 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 作为唯一代码真源：
+结构化边界漂移校验（`COVERED_FILES` 磁盘存在性、传递覆盖集与 AST 模块导入边界、主配置/突变体完整性）、SANY 语法校验与 `SKILL.md` `COVERED_FILES` 一致性由 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 作为唯一代码真源：
 
 **根覆盖文件（`COVERED_FILES`）**：
 - `packages/cloud/src/services/fulfillment/photoReviewOps.ts`
@@ -28,8 +26,6 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 - `formal/blind-qc-sla/mutants/drop_photo_review_cas.cfg`
 - `formal/blind-qc-sla/mutants/sla_timeout_auto_approves.cfg`
 
-`--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md`）。
-
 完整模型检验命令：
 
 ```bash
@@ -37,10 +33,10 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 ```
 
 常用调试参数：
-- `node scripts/formal/check-blind-qc-sla.mjs --bootstrap-only`：下载并校验固定版本 JDK 与 `tla2tools.jar`。
-- `node scripts/formal/check-blind-qc-sla.mjs --drift-only`：仅跑传递文件哈希、配置/突变体完整性、`SKILL.md` 一致性、`SYNC_COMMIT` 新鲜度与 SANY 语法检查。
-- `node scripts/formal/check-blind-qc-sla.mjs --cfg-only`：仅校验 `BlindQcSla.cfg` 与 `mutants/*.cfg`（及突变体 `.tla` 结束分隔符）。
-- `node scripts/formal/check-blind-qc-sla.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略漂移。
+- `node scripts/formal/check-blind-qc-sla.mjs --bootstrap-only`：优先离线复用主工作树 JDK / `tla2tools.jar`，缺失时下载并校验固定版本工具链。
+- `node scripts/formal/check-blind-qc-sla.mjs --drift-only`：仅跑 `COVERED_FILES` 存在性、AST 导入边界、配置/突变体完整性、`SKILL.md` 一致性与 SANY 语法检查。
+- `node scripts/formal/check-blind-qc-sla.mjs --cfg-only`：仅校验 `BlindQcSla.cfg` 与 `mutants/*.cfg`（及 `.tla` 结束分隔符）。
+- `node scripts/formal/check-blind-qc-sla.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略结构漂移。
 - `node scripts/formal/check-blind-qc-sla.mjs --main-only --trace` / `--mutant <name> --trace`：打印原始反例轨迹。
 
 ---
@@ -78,7 +74,6 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 
 ## 4. 更新流程
 
-1. 审阅 `git log <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`，确认所有变更未削弱模型守卫；
-2. 跑 `./scripts/with-node.sh node scripts/formal/check-blind-qc-sla.mjs --allow-drift` 获取全量 TLC 结果与最新 `covered files SHA-256`；
-3. 如有语义变化，同步更新 `formal/blind-qc-sla/BlindQcSla.tla`、`mutants/` 与 `formal/blind-qc-sla/view.mjs`（并重跑 `view.mjs --write`）；
-4. 同步更新本文件与 `scripts/formal/check-blind-qc-sla.mjs` 中的 `SYNC_COMMIT` 与 `SYNC_COVERED_SHA256`（以及 `COVERED_FILES`），再跑完整校验与 `npm run verify`。
+1. 核对受覆盖源码变更，确认所有改动未削弱模型守卫；
+2. 如有语义或新增依赖边界变化，同步更新 `formal/blind-qc-sla/BlindQcSla.tla`、`mutants/`、`formal/blind-qc-sla/view.mjs`（并重跑 `view.mjs --write`）、`COVERED_FILES` / `UNRELATED_HUB_IMPORTS` 与本文件；
+3. 运行 `./scripts/with-node.sh npm run formal:blind-qc-sla` 与 `./scripts/with-node.sh npm run verify`，确认主模型、全部突变体与结构漂移门禁全绿。
