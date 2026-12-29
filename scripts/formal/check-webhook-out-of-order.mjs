@@ -38,7 +38,7 @@ const SKILL_REL = ".agents/skills/verify-webhook-out-of-order-formal/SKILL.md";
 const TLA_SHA256 = DEFAULT_TLA_SHA256;
 
 export const SYNC_COMMIT = "f0e3a28";
-export const SYNC_COVERED_SHA256 = "3c4ab0fb1da7b720c9e327a8b8bad2853ca2ffa48a2d5199a634a0444155178d";
+export const SYNC_COVERED_SHA256 = "b7d98b84da6609a38d507bf8197d47e95f92c8442dc8c66d2329a7f95581a059";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",

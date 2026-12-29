@@ -8,8 +8,8 @@ import { handleFunnelSampleLogisticsWebhook, parseFunnelSampleThirdOrderId } fro
 import { shipmentId } from "../../kit/ids.ts";
 import { accrueYarnOnShippedTx, syncShipFeeLedgerTx } from "../../kit/ledger.ts";
 import {
-  casPatchDoc, escalateAftersaleOnLogisticsAdvance, hasActiveAftersaleFreeze, isStaleCourierCallback,
-  markPackageOrdersFulfilledTx, mustCasPatchDoc, sumPackageCraftAndYarn, voidedTrackingPatch,
+  casPatchDoc, escalateAftersaleOnLogisticsAdvance, getPickupGeneration, hasActiveAftersaleFreeze, isStaleCourierCallback,
+  markPackageOrdersFulfilledTx, mustCasPatchDoc, parsePickupGeneration, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { applyShippedWeaverStatsBatch } from "../../kit/speed.ts";
 import { reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
@@ -298,7 +298,7 @@ export async function handleKuaidi100Webhook(
   if (params.state === "settled_fee") {
     const costFen = params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
     let latestShip = ship;
-    if (costFen !== undefined && costFen > 0) {
+    if (costFen !== undefined) {
       let committed = false, staleFee = false;
       for (let attempt = 0; attempt < 5; attempt++) {
         const legacyEntries = await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: pkg._id });
@@ -315,12 +315,15 @@ export async function handleKuaidi100Webhook(
                 memoBase: `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`, nowUtcMs: now, legacyEntries,
               })
             : undefined;
+          const isPrePickup = freshShip.status === "ready_to_ship" || freshShip.status === "pickup_scheduled";
           const parsedTrack = cleanTrack ? asTrackingNo(cleanTrack) : undefined;
-          const nextTrack = parsedTrack ?? freshShip.trackingNo;
+          const canReplaceTrack = Boolean(parsedTrack && parsedTrack !== freshShip.trackingNo && (isPrePickup || !freshShip.trackingNo || freshShip.wxShippingSyncStatus !== "uploaded"));
+          const nextTrack = canReplaceTrack ? parsedTrack : freshShip.trackingNo;
+          const trackChanged = nextTrack !== freshShip.trackingNo;
           const updated = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
             shippingCostFen: costFen, trackingNo: nextTrack,
-            ...(parsedTrack && parsedTrack !== freshShip.trackingNo ? voidedTrackingPatch(freshShip, { activeTrackingNo: nextTrack }) : {}),
-            carrierCode: mergeCarrierCode(params.carrierCode, freshShip.carrierCode),
+            ...(trackChanged ? { labelVerifiedAt: undefined, ...voidedTrackingPatch(freshShip, { activeTrackingNo: nextTrack }) } : {}),
+            carrierCode: !parsedTrack || parsedTrack === nextTrack ? mergeCarrierCode(params.carrierCode, freshShip.carrierCode) : freshShip.carrierCode,
             ...(led ? { shipFeeLedgerSeq: led.nextSeq, shipFeeLedgerNetFen: led.nextNetFen } : {}),
             ...wxPatch,
           }, now, "settled_fee 并发冲突，触发重试");
@@ -359,7 +362,15 @@ export async function handleKuaidi100Webhook(
   }
   let curMetaShip = ship;
   for (let attempt = 0; attempt < 5; attempt++) {
-    if (isStaleCourierCallback(curMetaShip, staleMeta)) return staleResult(curMetaShip, pkg);
+    if (
+      isStaleCourierCallback(curMetaShip, staleMeta) ||
+      pkg.channel !== "mp_wechat" ||
+      curMetaShip.fulfillMode !== "kuaidi100_pickup" ||
+      (curMetaShip.status === "ready_to_ship" &&
+        !curMetaShip.kuaidi100TaskId &&
+        getPickupGeneration(curMetaShip) > 0 &&
+        parsePickupGeneration(cleanThirdOrderId) === undefined)
+    ) return staleResult(curMetaShip, pkg);
     if (curMetaShip.status === "cancelled" || curMetaShip.status === "lost_or_damaged") break;
     const nextCarrier = mergeCarrierCode(params.carrierCode, curMetaShip.carrierCode);
     const isPrePickup = curMetaShip.status === "ready_to_ship" || curMetaShip.status === "pickup_scheduled";

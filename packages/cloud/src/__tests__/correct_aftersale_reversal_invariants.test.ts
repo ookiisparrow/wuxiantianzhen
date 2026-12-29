@@ -48,8 +48,19 @@ test("#68: reversePackageInTx and splitPackageForPartialReturnTx invariants", as
       [COLLECTIONS.SHIPMENTS, mkShipment(pkgRet._id, { status: "signed", trackingNo: "KD_68_R1" })],
     ]);
 
+    await assert.rejects(
+      () => h.db.transaction((tx) => reversePackageInTx(tx, pkgFull, { toStatus: "cancelled_full", nowUtcMs: T0 })),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    await assert.rejects(
+      () => h.db.transaction((tx) => reversePackageInTx(tx, pkgFull, { toStatus: "cancelled_full", releaseStock: false, nowUtcMs: T0 })),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgFull._id))?.status, "waiting_dispatch");
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgFull._id))?.reservedStockDocId, pkgFull.reservedStockDocId);
+
     const revFull = await h.db.transaction((tx) =>
-      reversePackageInTx(tx, pkgFull, { toStatus: "cancelled_full", nowUtcMs: T0 }),
+      reversePackageInTx(tx, pkgFull, { toStatus: "cancelled_full", releaseStock: true, nowUtcMs: T0 }),
     );
     assert.equal(revFull.moved, true);
     assert.equal(revFull.doc?.queueSeq, undefined);
@@ -143,11 +154,29 @@ test("#68: reversePackageInTx and splitPackageForPartialReturnTx invariants", as
       [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_68_SF1"), orderId: asOrderId("ord_68_sf1"), packageId: pkgSplitFull._id, createdAt: T0 }],
       [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_68_SF2"), orderId: asOrderId("ord_68_sf2"), packageId: pkgSplitFull._id, createdAt: T0 }],
     ]);
+    await assert.rejects(
+      () => h.db.transaction((tx) => splitPackageForPartialReturnTx(tx, pkgSplitFull, {
+        returnedOrderIds: [asOrderId("ord_68_sf1")], survivingOrderIds: [asOrderId("ord_68_sf2")],
+        returnedExternalIds: ["DY_68_SF1"], survivingExternalIds: ["DY_68_SF2"],
+        returnedItems: [oneItem], survivingItems: [oneItem],
+      }, { splitStatus: "cancelled_full", nowUtcMs: T0 })),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    await assert.rejects(
+      () => h.db.transaction((tx) => splitPackageForPartialReturnTx(tx, pkgSplitFull, {
+        returnedOrderIds: [asOrderId("ord_68_sf1")], survivingOrderIds: [asOrderId("ord_68_sf2")],
+        returnedExternalIds: ["DY_68_SF1"], survivingExternalIds: ["DY_68_SF2"],
+        returnedItems: [oneItem], survivingItems: [oneItem],
+      }, { splitStatus: "cancelled_full", releaseDetachedStock: false, nowUtcMs: T0 })),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgSplitFull._id))?.version, 1);
+
     const splitRes = await h.db.transaction((tx) => splitPackageForPartialReturnTx(tx, pkgSplitFull, {
       returnedOrderIds: [asOrderId("ord_68_sf1")], survivingOrderIds: [asOrderId("ord_68_sf2")],
       returnedExternalIds: ["DY_68_SF1"], survivingExternalIds: ["DY_68_SF2"],
       returnedItems: [oneItem], survivingItems: [oneItem],
-    }, { splitStatus: "cancelled_full", nowUtcMs: T0 }));
+    }, { splitStatus: "cancelled_full", releaseDetachedStock: true, nowUtcMs: T0 }));
     assert.equal(splitRes.split, true);
     assert.equal(splitRes.splitPkg?.assignedWeaverId, undefined);
     assert.equal(splitRes.splitPkg?.reservedStockDocId, undefined);

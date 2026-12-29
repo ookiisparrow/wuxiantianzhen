@@ -36,7 +36,7 @@ const TLA_SHA256 = TLA_JAR_SHA256;
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES (Tier-1) in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
 export const SYNC_COMMIT = "685dce1";
-export const SYNC_COVERED_SHA256 = "f89a33932e3ca02f9884280d83dda3b879154dd65b86cdeca917b9b3ef1872cb";
+export const SYNC_COVERED_SHA256 = "5de54852d45a1e181deeb12b04f688295df8b5e44f2d53c99cc34fc31d8484b6";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/workstation/src/ego/bookingOutcome.ts",

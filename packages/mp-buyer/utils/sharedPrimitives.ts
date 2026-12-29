@@ -1,4 +1,4 @@
-// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts — DO NOT EDIT.
+// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts — DO NOT EDIT.
 // Run: node scripts/sync-shared-browser.mjs
 
 export const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -36,3 +36,11 @@ export const normalizePhoneDigits = (raw: string): string => {
 
 export const fenToYuanText = (fen: number | undefined | null): string =>
   (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
+
+export const BUYER_REFUND_TRIGGERS = Object.freeze([
+  "buyer_pre_dispatch",
+  "buyer_in_making",
+  "in_transit_intercept",
+  "buyer_return_7d",
+  "quality_defect",
+] as const);

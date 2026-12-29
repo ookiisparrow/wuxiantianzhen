@@ -98,7 +98,12 @@ export async function resolveDouyinExternalOrderIndices(
       const cls = classifyExternalOrderIndex(doc);
       if (cls.kind === "fulfillment") pushToMapList(resolved, parentId, doc);
       else if (cls.kind === "resale_dedup") parentResaleHits.add(parentId);
-      else { parentAmbigHits.add(parentId); ambiguous.set(extractDouyinExternalOrderId(doc), { doc, reason: cls.reason }); }
+      else {
+        parentAmbigHits.add(parentId);
+        const entry = { doc, reason: cls.reason };
+        ambiguous.set(extractDouyinExternalOrderId(doc), entry);
+        if (!ambiguous.has(parentId)) ambiguous.set(parentId, entry);
+      }
     }
     for (const pid of parentResaleHits) if (!resolved.has(pid) && !parentAmbigHits.has(pid)) resaleIds.add(pid);
   }

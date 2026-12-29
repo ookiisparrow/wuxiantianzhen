@@ -37,7 +37,7 @@ const SKILL_REL = ".agents/skills/verify-order-split-stock-formal/SKILL.md";
 const TLA_SHA256 = DEFAULT_TLA_SHA256;
 
 export const SYNC_COMMIT = "f0e3a28";
-export const SYNC_COVERED_SHA256 = "02a9bb0c3bdf1aae9dd698c3c5cc60ee6147d0c0b647d79fb90125948c4916c0";
+export const SYNC_COVERED_SHA256 = "a3f78888e1696b37ea47cfc6e0c055de52e2a00db5f5900f2008e152d271c695";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
   "packages/shared/src/outcome.ts",
