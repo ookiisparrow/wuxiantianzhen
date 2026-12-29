@@ -69,9 +69,11 @@
       "id": "BP14-B1",
       "title": "sync-shared-browser.mjs 升级为 oxc-parser AST 自动推导导出与依赖",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
+      "netProdLines": 339,
+      "cloudBundleBytes": 1001608,
       "dependsOn": [],
       "touchPaths": [
         "scripts/sync-shared-browser.mjs"
