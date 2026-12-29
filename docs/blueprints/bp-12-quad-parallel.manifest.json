@@ -225,7 +225,7 @@
       "id": "BP12-D2",
       "title": "商品与织女 Lock-1、别名守卫与动态 buyer 键检查（PR-19b，控 <= 985 行）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -246,7 +246,10 @@
       "branch": "fix/bp12-d2-catalog-lock1-and-guard-hardening",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-D2",
-      "acceptanceSummary": "Closes #98, Closes #96, Closes #112, Closes #156 及 docs/08 PR-19b：在 catalogAdmin.ts 对切店/降级强检 Lock-1、markSynced 清 doudianAddressDeletedAt、拒绝 exiting/exited 织女入 live 池并在事务内查重手机号；为非 active customStyle 补 else offSkus.add(custSku)；先减后加清理重复样板保持 catalogAdmin.ts <= 985 行；在 architecture-guards.test.ts 强化 CATALOG_OWNER 别名写检测、动态提取 buyer.* 路由键并刷新 txInvariantCage.ts 豁免信息；在 bp10_03_tx_invariant_cage.test.ts 按 CI 分档 < 3ms 断言；在 unifiedCatalog.test.ts 覆盖发布/下架/重试一致性（严禁改 docs/08）；实跑 formal:order-split-stock 确认零漂移。"
+      "acceptanceSummary": "Closes #98, Closes #96, Closes #112, Closes #156 及 docs/08 PR-19b：在 catalogAdmin.ts 对切店/降级强检 Lock-1、markSynced 清 doudianAddressDeletedAt、拒绝 exiting/exited 织女入 live 池并在事务内查重手机号；为非 active customStyle 补 else offSkus.add(custSku)；先减后加清理重复样板保持 catalogAdmin.ts <= 985 行；在 architecture-guards.test.ts 强化 CATALOG_OWNER 别名写检测、动态提取 buyer.* 路由键并刷新 txInvariantCage.ts 豁免信息；在 bp10_03_tx_invariant_cage.test.ts 按 CI 分档 < 3ms 断言；在 unifiedCatalog.test.ts 覆盖发布/下架/重试一致性（严禁改 docs/08）；实跑 formal:order-split-stock 确认零漂移。",
+      "netProdLines": -21,
+      "cloudBundleBytes": 1008461,
+      "note": "catalogAdmin.ts 996 -> 975 lines (<= 985). dist/cloud/wxtz-api 1,008,461 B (984.83 KiB, 15.17 KiB headroom vs 1,024,000 B). #156 latency assertion at bp10_03_tx_invariant_cage.test.ts:662 was already CI-gated in PR #176 (93b52a4). order-split-stock Tier-2 shell zero drift (SYNC_COMMIT=f0e3a28). docs/08 left untouched for BP12-B3."
     },
     {
       "id": "BP12-A3",
