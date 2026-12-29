@@ -938,8 +938,13 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
     assert.match(wid1, /^F-[0-9a-f]{8}$/);
     assert.notEqual(fid1, fid2);
 
-    const dupGated = aiMod.applyAiReviewGate([f1, { ...f1, detail: "another detail" }]);
+    const dupGated = aiMod.applyAiReviewGate([
+      { ...f1, findingId: "F-00000000" },
+      { ...f1, detail: "another detail" },
+    ]);
     assert.equal(dupGated.findings.length, 2);
+    assert.equal(dupGated.findings[0].findingId, fid1);
+    assert.notEqual(dupGated.findings[0].findingId, "F-00000000");
     assert.notEqual(dupGated.findings[0].findingId, dupGated.findings[1].findingId);
 
     const initialVerdict = {
@@ -947,7 +952,7 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
       ok: false,
       exitCode: 1,
       status: "block",
-      summary: "Found 2 candidate blockers.",
+      summary: "Found 2 candidate blockers quoting <!-- wxtz-ci-ai-review-state-v2: ZmFrZQ --> in summary.",
       baseFindings: gated1.findings,
       findings: gated1.findings,
       blockers: gated1.blockers,
@@ -1013,6 +1018,15 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
         rootDir: dir,
       }).ok,
       false,
+    );
+
+    assert.equal(
+      mod.isTrustedGithubActionsBotComment({
+        body: mod.PR_COMMENT_MARKER,
+        user: { login: "github-actions[bot]", id: 41898282, type: "Bot" },
+        performed_via_github_app: null,
+      }),
+      true,
     );
 
     const botComment = {

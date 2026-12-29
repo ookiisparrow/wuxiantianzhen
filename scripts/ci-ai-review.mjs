@@ -717,6 +717,7 @@ export function parseArbitrateDirectivesFromBody(body) {
 
     const cmdMatch = /^\/wxtz-arbitrate(?:\s+(.*))?$/.exec(trimmed);
     if (!cmdMatch) continue;
+    const commandLineNumber = idx + 1;
 
     const chunkLines = [];
     if (cmdMatch[1] && cmdMatch[1].trim()) {
@@ -734,7 +735,7 @@ export function parseArbitrateDirectivesFromBody(body) {
     }
 
     const { fields, errors } = tokenizeArbitrateBlock(chunkLines.join("\n"));
-    directives.push({ fields, parseErrors: errors, lineNumber: idx + 1 });
+    directives.push({ fields, parseErrors: errors, lineNumber: commandLineNumber });
   }
   return directives;
 }
@@ -1130,8 +1131,9 @@ export function verifyEmbeddedStateMatchesVisibleBody(body, state) {
 
 export function extractReviewStateEnvelopeFromCommentBody(body) {
   if (typeof body !== "string" || !body.includes(PR_COMMENT_STATE_V2_PREFIX)) return null;
-  const match = /<!-- wxtz-ci-ai-review-state-v2:\s*([A-Za-z0-9_-]+)\s*-->/.exec(body);
-  if (!match) return null;
+  const matches = [...body.matchAll(/<!-- wxtz-ci-ai-review-state-v2:\s*([A-Za-z0-9_-]+)\s*-->/g)];
+  if (matches.length === 0) return null;
+  const match = matches[matches.length - 1];
   const token = match[1];
   try {
     const jsonText = Buffer.from(token, "base64url").toString("utf8");
@@ -1181,9 +1183,9 @@ export function isTrustedGithubActionsBotComment(c) {
   if (c.user?.id !== undefined && c.user?.id !== null && Number(c.user.id) !== GITHUB_ACTIONS_BOT_USER_ID) {
     return false;
   }
-  if (c.performed_via_github_app !== undefined) {
-    const app = c.performed_via_github_app;
-    if (!app || app.slug !== GITHUB_ACTIONS_APP_SLUG) return false;
+  const app = c.performed_via_github_app;
+  if (app !== undefined && app !== null) {
+    if (app.slug !== GITHUB_ACTIONS_APP_SLUG) return false;
     if (app.id !== undefined && app.id !== null && Number(app.id) !== GITHUB_ACTIONS_APP_ID) return false;
   }
   return true;

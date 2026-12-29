@@ -222,7 +222,7 @@ jobs:
 
       - name: Enforce Stitch Loop territory hard-wall (Gate 0)
         id: gate-zero
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true' && github.event_name == 'workflow_run'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         env:
           PR_AUTHOR: ${{ steps.start-check.outputs.pr_author }}
           PR_HEAD_REF: ${{ steps.start-check.outputs.pr_head_ref }}
@@ -338,7 +338,8 @@ jobs:
             const commentPath = process.env.COMMENT_PATH;
             if (commentPath && fs.existsSync(commentPath)) {
               const body = fs.readFileSync(commentPath, "utf8");
-              const m = /<!-- wxtz-ci-ai-review-state-v2:\s*([A-Za-z0-9_-]+)\s*-->/.exec(body);
+              const matches = [...body.matchAll(/<!-- wxtz-ci-ai-review-state-v2:\s*([A-Za-z0-9_-]+)\s*-->/g)];
+              const m = matches[matches.length - 1];
               if (m) {
                 const sha = crypto.createHash("sha256").update(m[1], "utf8").digest("hex");
                 external_id = `wxtz-ai-review-state:${sha}`;

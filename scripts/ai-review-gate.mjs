@@ -109,7 +109,6 @@ export function validateGateFinding(item, index) {
     detail: item.detail,
     suggestion: item.suggestion,
     ...(item.line !== undefined ? { line: item.line } : {}),
-    ...(typeof item.findingId === "string" && FINDING_ID_RE.test(item.findingId) ? { findingId: item.findingId } : {}),
   };
   return { ok: true, finding: normalized };
 }
@@ -142,18 +141,14 @@ export function applyAiReviewGate(findings, opts = {}) {
         delete next.outsideDiffFile;
       }
     }
-    if (typeof next.findingId === "string" && FINDING_ID_RE.test(next.findingId) && !usedFindingIds.has(next.findingId)) {
-      usedFindingIds.add(next.findingId);
-    } else {
-      let occurrence = 1;
-      let candidate = computeFindingId(next, occurrence);
-      while (usedFindingIds.has(candidate)) {
-        occurrence += 1;
-        candidate = computeFindingId(next, occurrence);
-      }
-      usedFindingIds.add(candidate);
-      next.findingId = candidate;
+    let occurrence = 1;
+    let candidate = computeFindingId(next, occurrence);
+    while (usedFindingIds.has(candidate)) {
+      occurrence += 1;
+      candidate = computeFindingId(next, occurrence);
     }
+    usedFindingIds.add(candidate);
+    next.findingId = candidate;
     gated.push(next);
   }
 

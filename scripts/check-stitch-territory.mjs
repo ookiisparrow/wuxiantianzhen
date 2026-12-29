@@ -459,9 +459,13 @@ export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
   for (let i = 0; i < rawTokens.length; i += 1) {
     const metaTok = rawTokens[i];
     if (!metaTok || !metaTok.startsWith(":")) continue;
-    const m = /^:([0-7]{6})\s+([0-7]{6})\s+[0-9a-f]+\s+[0-9a-f]+\s+([A-Z][0-9]*)$/.exec(metaTok);
-    if (!m) continue;
-    const [, oldMode, mode, statusFull] = m;
+    const m = /^:(?:[0-7]{6}\s+)+([0-7]{6})\s+(?:[0-9a-f]+\s+)+([A-Z][A-Z0-9]*)$/.exec(metaTok);
+    if (!m) {
+      throw new Error(`Unrecognized git diff --raw metadata entry: ${metaTok}`);
+    }
+    const oldModeMatch = /^:([0-7]{6})\s+/.exec(metaTok);
+    const oldMode = oldModeMatch ? oldModeMatch[1] : "";
+    const [, mode, statusFull] = m;
     const code = statusFull[0];
     const isRenameOrCopy = code === "R" || code === "C";
     const previous_filename = isRenameOrCopy ? (rawTokens[++i] ?? "") : undefined;

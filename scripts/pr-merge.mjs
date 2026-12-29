@@ -662,6 +662,16 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
       };
     }
 
+    const stitchConfigPath = path.join(rootDir, "scripts/stitch-territory.json");
+    const stitchActor = fs.existsSync(stitchConfigPath)
+      ? classifyPrActorAndBranch({
+          authorLogin: String(pr?.user?.login ?? ""),
+          headRef,
+          config: loadStitchTerritoryConfig(rootDir),
+        })
+      : { ok: true, isStitch: false };
+    const allowArbitration = !stitchActor.isStitch && stitchActor.ok;
+
     const maxReviewPolls = didUpdateBranch ? Math.max(1, Math.ceil(reviewTimeoutMs / Math.max(1, reviewPollMs))) : 1;
     let deepseekRes = null;
     for (let i = 0; i < maxReviewPolls; i += 1) {
@@ -686,7 +696,13 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
           // Retain previous checkRuns snapshot on transient poll failure
         }
       }
-      deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns, rootDir });
+      deepseekRes = evaluateDeepseekPrComment({
+        comments,
+        headSha,
+        checkRuns,
+        rootDir,
+        allowArbitration,
+      });
       if (deepseekRes.ok || !didUpdateBranch || !isDeepseekPendingReason(deepseekRes.reason) || i + 1 >= maxReviewPolls) {
         break;
       }

@@ -1264,6 +1264,44 @@ test("evaluateDeepseekPrComment and runPrMerge validate PASS_WITH_ARBITRATION ag
     });
     assert.equal(mergeRes.ok, true, JSON.stringify(mergeRes));
     assert.equal(mergeRes.deepseek.status, "pass_with_arbitration");
+
+    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    fs.copyFileSync(
+      path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.."), "scripts/stitch-territory.json"),
+      path.join(dir, "scripts/stitch-territory.json"),
+    );
+    const stitchPrMergeBlocked = runPrMerge(dir, {
+      prNumber: 96,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      dryRun: true,
+      execGh: (args) => {
+        if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/96") {
+          return JSON.stringify({
+            number: 96,
+            state: "open",
+            draft: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            user: { login: "google-labs-stitch[bot]", type: "Bot" },
+            title: "feat(admin): stitch ui tweak",
+            body: makeValidPrBody(),
+            head: { sha: featSha, ref: "stitch/auto-ui" },
+            base: { sha: base1, ref: "main" },
+          });
+        }
+        if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+          return JSON.stringify({ check_runs: pinnedChecks });
+        }
+        if (args[0] === "api" && args[1] === "--paginate") {
+          return JSON.stringify([[validOwnerComment, botComment]]);
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      },
+    });
+    assert.equal(stitchPrMergeBlocked.ok, false);
+    assert.equal(stitchPrMergeBlocked.stage, "deepseek-review");
+    assert.match(stitchPrMergeBlocked.summary, /PASS_WITH_ARBITRATION/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
