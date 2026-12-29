@@ -285,14 +285,15 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     "learnedProductIdBySku",
   ]);
 
+  const setOrDeleteSlot = <T extends object>(map: Partial<Record<EnvRuntimeSlotKey, T>>, key: EnvRuntimeSlotKey, slot: T) => {
+    if (Object.keys(slot).length > 0) map[key] = slot;
+    else delete map[key];
+  };
+
   const syncActiveEnvSlot = (explicitKey?: EnvRuntimeSlotKey) => {
     const key = explicitKey ?? toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl);
-    const slot = buildEnvRuntimeSlotFromSource(state);
-    if (Object.keys(slot).length > 0) state.envSlots[key] = slot;
-    else delete state.envSlots[key];
-    const extSlot = buildExtSlotFromFields(state);
-    if (Object.keys(extSlot).length > 0) state.envExtSlots[key] = extSlot;
-    else delete state.envExtSlots[key];
+    setOrDeleteSlot(state.envSlots, key, buildEnvRuntimeSlotFromSource(state));
+    setOrDeleteSlot(state.envExtSlots, key, buildExtSlotFromFields(state));
   };
 
   const syncProdProfileFromLiveConfig = (
@@ -325,7 +326,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   };
 
   const pendingStateSaveErrors: Array<{ statePath: string; reason: string }> = [];
+  let lastSavedExtJson: string | undefined;
+  let deferPersistDepth = 0;
+  let persistDeferred = false;
   const persistNow = (cfgOverride?: WorkstationConfig) => {
+    if (deferPersistDepth > 0) {
+      persistDeferred = true;
+      return true;
+    }
     const ok = saveWorkstationState(resolvedStatePath, {
       config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken, alertWebhookUrl: initialAlertWebhookUrl },
       ...(state.prodProfile ? { prodProfile: state.prodProfile } : {}),
@@ -346,19 +354,36 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         else pendingStateSaveErrors.push(info);
       },
     });
-    if (resolvedStatePath) {
-      try {
-        saveWorkstationExtState(resolvedStatePath, {
-          ...(Object.keys(state.platformShopIdByShop).length ? { platformShopIdByShop: state.platformShopIdByShop } : {}),
-          ...(Object.keys(state.envExtSlots).length ? { envExtSlots: state.envExtSlots } : {}),
-        });
-      } catch (err) {
-        const info = { statePath: `${resolvedStatePath}.ext.json`, reason: errMsg(err) };
-        if (engineRef) engineRef.recordPersistenceFailure("state_save", info.statePath, info.reason);
-        else pendingStateSaveErrors.push(info);
+    if (ok && resolvedStatePath) {
+      const extPayload = {
+        ...(Object.keys(state.platformShopIdByShop).length ? { platformShopIdByShop: state.platformShopIdByShop } : {}),
+        ...(Object.keys(state.envExtSlots).length ? { envExtSlots: state.envExtSlots } : {}),
+      };
+      const extJson = JSON.stringify(extPayload);
+      if (extJson !== lastSavedExtJson) {
+        try {
+          saveWorkstationExtState(resolvedStatePath, extPayload);
+          lastSavedExtJson = extJson;
+        } catch (err) {
+          const info = { statePath: `${resolvedStatePath}.ext.json`, reason: errMsg(err) };
+          if (engineRef) engineRef.recordPersistenceFailure("state_save", info.statePath, info.reason);
+          else pendingStateSaveErrors.push(info);
+        }
       }
     }
     return ok;
+  };
+  const withDeferredPersist = <T>(fn: () => T): T => {
+    deferPersistDepth++;
+    try {
+      return fn();
+    } finally {
+      deferPersistDepth--;
+      if (deferPersistDepth === 0 && persistDeferred) {
+        persistDeferred = false;
+        persistNow();
+      }
+    }
   };
   const patchState = <K extends keyof typeof state>(key: K, val: (typeof state)[K]) => {
     state[key] = val;
@@ -495,24 +520,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const buildProdSwitchStatus = (liveCfg: WorkstationConfig): ProdSwitchStatusSnapshot => {
     const isCurrentlyProd = inferStage(liveCfg.cloudEndpointUrl) === "prod";
     const profile = state.prodProfile;
+    const pick = (pVal: string | undefined, lVal: string | undefined) =>
+      (profile ? (pVal ?? "") : isCurrentlyProd ? (lVal ?? "") : "").trim();
     const prodEndpointUrl =
       profile?.cloudEndpointUrl ||
       (isCurrentlyProd ? liveCfg.cloudEndpointUrl.trim() : DEFAULT_PROD_CLOUD_ENDPOINT_URL);
-    const prodToken = profile
-      ? (profile.cloudAdminToken ?? "").trim()
-      : isCurrentlyProd
-        ? liveCfg.cloudAdminToken.trim()
-        : "";
-    const prodDevId = profile
-      ? (profile.deviceId ?? "").trim()
-      : isCurrentlyProd
-        ? (liveCfg.deviceId ?? "").trim()
-        : "";
-    const prodRefresh = profile
-      ? (profile.deviceRefreshToken ?? "").trim()
-      : isCurrentlyProd
-        ? (liveCfg.deviceRefreshToken ?? "").trim()
-        : "";
+    const prodToken = pick(profile?.cloudAdminToken, liveCfg.cloudAdminToken);
+    const prodDevId = pick(profile?.deviceId, liveCfg.deviceId);
+    const prodRefresh = pick(profile?.deviceRefreshToken, liveCfg.deviceRefreshToken);
     return {
       prodEndpointUrl,
       hasProdToken: Boolean(prodToken),
@@ -629,7 +644,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       });
     },
     onStop: () => { taskQueueRef?.pause("paused_manual"); },
-    onStateChange: (snap) => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) }); },
+    onStateChange: (snap) => { if (wsHub.clientCount > 0) wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) }); },
   });
   engineRef = engine;
   if (blastBreakerPersistence) engine.setBlastBreakerPersistence(blastBreakerPersistence);
@@ -664,7 +679,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     dispatchCheckpointPath: resolvedDispatchWalPath,
     getRiskPauseKind: () => engine.getSnapshot().riskPaused?.kind,
     isBusy: () => engine.isRunning() || Boolean(engine.getSnapshot().riskPaused) || engine.isManuallyStopped(),
-    onChange: () => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() }); },
+    onChange: () => { if (wsHub.clientCount > 0) wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() }); },
     onCorrupt: ({ queuePath, reason }) => engine.recordPersistenceFailure("queue_corrupt", queuePath, reason),
     onPersistError: ({ queuePath, reason }) => engine.recordPersistenceFailure("queue_persist", queuePath, reason),
     onDeadLetter: (task) => engine.recordTaskDeadLetter(task),
@@ -754,16 +769,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...exported,
       ...(Object.keys(egoDriver.getSyncCursors()).length ? { syncCursors: egoDriver.getSyncCursors() } : {}),
     });
-    if (Object.keys(outgoing).length > 0) state.envSlots[fromStage] = outgoing;
-    else delete state.envSlots[fromStage];
+    setOrDeleteSlot(state.envSlots, fromStage, outgoing);
     const outgoingExt = buildExtSlotFromFields({
       exportCooldownUntil: exported.exportCooldownUntil,
       pendingExportTasks: exported.pendingExportTasks,
       pendingExportTaskMeta: exported.pendingExportTaskMeta,
       learnedProductIdBySku: egoDriver.getLearnedProductIds(),
     });
-    if (Object.keys(outgoingExt).length > 0) state.envExtSlots[fromStage] = outgoingExt;
-    else delete state.envExtSlots[fromStage];
+    setOrDeleteSlot(state.envExtSlots, fromStage, outgoingExt);
     const incoming: PersistedEnvRuntimeSlot = state.envSlots[toStage] ?? {};
     const incomingExt: ExtendedEnvRuntimeSlot = state.envExtSlots[toStage] ?? {};
     egoDriver.setSyncCursors(incoming.syncCursors);
@@ -822,6 +835,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     setPreserveProdProfileCreds: (val: boolean) => { preserveProdProfileCredsInPersist = val; },
     swapEnvRuntimeSlot,
     persistNow,
+    withDeferredPersist,
     buildStatePayload: () => buildStatePayload(),
     runSharedRefreshSession,
     syncLocalWebhookToCloudIfMissing,
