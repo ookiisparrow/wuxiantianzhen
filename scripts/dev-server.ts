@@ -23,7 +23,10 @@ import {
   type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
 } from "@wxtz/cloud";
 import { seedDevBaseline } from "./dev/seed.ts";
+import { isPidAlive, tryAcquireFileLockWithReap, type FileLockDecision } from "./run-verify.mjs";
 import { MAIN_WORKTREE_PORTS, resolveWorktreeEnv, writeWorktreeEnvManifest } from "./worktree-env.mjs";
+
+export { isPidAlive };
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -69,97 +72,36 @@ export function resolveDevSecrets(env: NodeJS.ProcessEnv = process.env): { jwtSe
   };
 }
 
-function warnIfNotEnoent(err: unknown, context: string): void {
-  if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-    console.warn(`[wxtz-dev] ${context}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
-  }
-}
-
 export function acquireDevDataDirLock(
   dataDir: string,
   pid = process.pid,
   nowFn: () => number = Date.now,
+  opts?: { isPidAlive?: (p: number) => boolean; maxReapWaitMs?: number },
 ): { acquired: true; lockPath: string; release: () => void } | { acquired: false; lockPath: string; holderPid: number } {
   const lockPath = path.join(dataDir, "db.json.lock");
-  fs.mkdirSync(dataDir, { recursive: true });
-  const tempPath = `${lockPath}.tmp.${pid}.${crypto.randomBytes(6).toString("hex")}`;
-  try {
-    fs.writeFileSync(tempPath, `${pid}\n`, { encoding: "utf8", mode: 0o600 });
-    const myStat = fs.statSync(tempPath);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        fs.linkSync(tempPath, lockPath);
-        let released = false;
-        const release = () => {
-          if (released) return;
-          released = true;
-          try {
-            const curStat = fs.lstatSync(lockPath);
-            if (curStat.dev === myStat.dev && curStat.ino === myStat.ino) {
-              const cur = fs.readFileSync(lockPath, "utf8").trim();
-              if (cur === String(pid)) fs.unlinkSync(lockPath);
-            }
-          } catch (err) {
-            warnIfNotEnoent(err, `release lock ${lockPath} failed`);
-          }
-        };
-        return { acquired: true, lockPath, release };
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw err;
-        let rawPid = "";
-        let staleStat: fs.Stats | null = null;
-        try {
-          const st = fs.lstatSync(lockPath);
-          staleStat = st;
-          if (st.isSymbolicLink()) {
-            try {
-              const check = fs.lstatSync(lockPath);
-              if (check.dev === st.dev && check.ino === st.ino) fs.unlinkSync(lockPath);
-            } catch (unlinkErr) {
-              warnIfNotEnoent(unlinkErr, `remove symlink lock ${lockPath} failed`);
-            }
-            continue;
-          }
-          if (st.isFile()) rawPid = fs.readFileSync(lockPath, "utf8").trim();
-        } catch (statErr) {
-          warnIfNotEnoent(statErr, `inspect lock ${lockPath} failed`);
-          continue;
-        }
-        const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
-        if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
-          return { acquired: false, lockPath, holderPid: existingPid };
-        }
-        if (!rawPid && staleStat && staleStat.mtimeMs > 0 && nowFn() - staleStat.mtimeMs < 2_000) {
-          return { acquired: false, lockPath, holderPid: 0 };
-        }
-        try {
-          if (staleStat) {
-            const cur = fs.lstatSync(lockPath);
-            if (cur.dev === staleStat.dev && cur.ino === staleStat.ino) fs.unlinkSync(lockPath);
-          }
-        } catch (staleErr) {
-          warnIfNotEnoent(staleErr, `remove stale lock ${lockPath} failed`);
-        }
-      }
+  const isPidAliveFn = opts?.isPidAlive ?? isPidAlive;
+  const evaluateLock = (st: fs.Stats, raw: string): FileLockDecision => {
+    const rawPid = raw.trim();
+    const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
+    if (Number.isInteger(existingPid) && existingPid > 0 && isPidAliveFn(existingPid)) {
+      return { reapable: false, holderPid: existingPid };
     }
-    return { acquired: false, lockPath, holderPid: 0 };
-  } finally {
-    try {
-      fs.unlinkSync(tempPath);
-    } catch (err) {
-      warnIfNotEnoent(err, `remove temp lock ${tempPath} failed`);
+    if (!rawPid && st.mtimeMs > 0 && nowFn() - st.mtimeMs < 2_000) {
+      return { reapable: false, holderPid: 0 };
     }
-  }
+    return { reapable: true };
+  };
+  const res = tryAcquireFileLockWithReap(lockPath, {
+    payload: `${pid}\n`,
+    evaluateLock,
+    matchesOwner: (raw) => raw.trim() === String(pid),
+    label: path.basename(lockPath),
+    ...(opts?.maxReapWaitMs !== undefined ? { maxReapWaitMs: opts.maxReapWaitMs } : {}),
+    warn: (msg) => console.warn(`[wxtz-dev] ${msg}`),
+  });
+  return res.acquired
+    ? res
+    : { acquired: false, lockPath: res.lockPath, holderPid: res.holderPid };
 }
 
 export function isPrivilegedDevAction(action: string): boolean {
