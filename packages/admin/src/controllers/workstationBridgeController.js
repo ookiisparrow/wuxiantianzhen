@@ -26,22 +26,55 @@ export {
 
 /** @type {Record<string, "assist_fill" | "confirm_once" | "full_auto">} */
 export const MODE_TO_WS = { assist: "assist_fill", confirm: "confirm_once", full: "full_auto" };
+const WS_TO_MODE = /** @type {Record<string, string>} */ (Object.fromEntries(Object.entries(MODE_TO_WS).map(([k, v]) => [v, k])));
+const PROD_URL_MISSING_MSG = "正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）";
+const ASSIST_FILL_BLOCK_MSG = "当前为「只填单」档位，已禁止自动提交；请人工核对提交或切换为「确认后发 / 全自动」";
 
-let manualStopSeq = 0;
-let stopInFlight = false;
-let envSwitchSeq = 0;
+let manualStopSeq = 0, stopInFlight = false, envSwitchSeq = 0;
 let inFlightWakePromise = /** @type {Promise<boolean> | null} */ (null);
 let inFlightRestartPromise = /** @type {Promise<{ ok: boolean; message?: string }> | null} */ (null);
-let lastWsExcSig = "";
-let lastWsOnline = /** @type {boolean | null} */ (null);
-let lastWsCfgSig = "";
-let lastWsDualSig = "";
+let lastWsExcSig = "", lastWsOnline = /** @type {boolean | null} */ (null), lastWsCfgSig = "", lastWsDualSig = "";
 
 export function resetWsUpdateTracking() {
   lastWsExcSig = "";
   lastWsOnline = null;
   lastWsCfgSig = "";
   lastWsDualSig = "";
+}
+
+/** @param {string} msg @param {number | undefined} [ms] */
+const logAndToast = (msg, ms = undefined) => { addLog(msg); showToast(msg, ms); };
+const renderSelfCheckSurface = () => {
+  renderWorkstationRailOnly();
+  if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+};
+/** @param {unknown} src */
+const syncWsMeta = (src) => {
+  if (!src || typeof src !== "object") return;
+  const obj = /** @type {{ snapshot?: unknown; selfCheck?: unknown }} */ (src);
+  if (obj.snapshot && typeof obj.snapshot === "object") STATE.wsSnapshot = /** @type {import("../adminTypes.d.ts").WorkstationSnapshot} */ (obj.snapshot);
+  if (obj.selfCheck && typeof obj.selfCheck === "object") STATE.selfCheckReport = /** @type {import("../adminTypes.d.ts").SelfCheckReport} */ (obj.selfCheck);
+};
+/** @param {{ isCurrent: () => boolean }} guard @returns {Promise<boolean>} */
+const refreshAndRender = async (guard) => {
+  await refreshOverview();
+  if (!guard.isCurrent()) return false;
+  safeRenderAll();
+  return true;
+};
+/** @param {HTMLElement} btn @param {string} kind @param {string} [weaverId] */
+const findExcId = (btn, kind, weaverId = "") =>
+  btn.getAttribute("data-ws-exc-id")
+  || (kind ? (STATE.wsSnapshot?.exceptions || []).find((e) => e.kind === kind && (!weaverId || !e.weaverId || e.weaverId === weaverId))?.id : "")
+  || "";
+/** @param {string} excId @param {{ isCurrent: () => boolean } | null} [guard] @param {boolean} [catchWarn] */
+async function resolveAndDropWsExc(excId, guard = null, catchWarn = true) {
+  if (!excId && catchWarn) return;
+  const req = callWsSnap("/api/workstation/resolve-exception", { id: excId });
+  await (catchWarn ? req.catch(warnCatch("resolveException")) : req);
+  if ((!guard || guard.isCurrent()) && Array.isArray(STATE.wsSnapshot?.exceptions)) {
+    STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
+  }
 }
 
 /** @param {string} route @param {unknown} [body] @param {{ timeoutMs?: number; signal?: AbortSignal; dedupeKey?: string }} [opts] */
@@ -75,12 +108,10 @@ export const createWorkstationProduct = (spec) =>
   callWorkstation("/api/workstation/create-product", { spec }, { timeoutMs: 120_000 });
 
 /** @param {Record<string, unknown>} payload */
-export const pushWorkstationSafeStock = (payload) =>
-  callWorkstation("/api/workstation/sync-stock", payload);
+export const pushWorkstationSafeStock = (payload) => callWorkstation("/api/workstation/sync-stock", payload);
 
 /** @param {Record<string, unknown>} payload @param {{ timeoutMs?: number; signal?: AbortSignal }} [opts] */
-export const syncWorkstationAddress = (payload, opts = undefined) =>
-  callWorkstation("/api/workstation/address-sync", payload, opts);
+export const syncWorkstationAddress = (payload, opts = undefined) => callWorkstation("/api/workstation/address-sync", payload, opts);
 
 /** @param {"doudian_openapi" | "ego_cdp"} driver */
 export const syncWorkstationChannelDriver = (driver) =>
@@ -107,9 +138,7 @@ export function maybeAutoRetryBlockedWeaver(userId, weaverNo) {
     { singleWeaverId: userId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true },
     { timeoutMs: 120_000, dedupeKey: `dispatch:autoRetry:${userId || weaverNo || ""}` },
   ).then(async () => {
-    if (!guard.isCurrent()) return;
-    await refreshOverview();
-    if (guard.isCurrent()) safeRenderAll();
+    if (guard.isCurrent()) await refreshAndRender(guard);
   }).catch(warnCatch("autoRetryBlockedWeaver"));
 }
 
@@ -149,28 +178,23 @@ export async function handleDispatchWave(waveKind, singleWeaverId = undefined, e
     renderAll();
     return showToast("本机助手离线：已展开每位织女的手工复制发件三件套");
   }
-  const wsMode = MODE_TO_WS[STATE.mode] || "confirm_once";
   const basePayload = {
     ...(singleWeaverId ? { singleWeaverId } : {}),
     ...(isUrgent ? { urgentOnly: true, weaverIds: urgentIds } : {}),
     ...(isRetry ? { weaverIds: retryIds } : {}),
-    mode: wsMode,
+    mode: MODE_TO_WS[STATE.mode] || "confirm_once",
   };
-  const targetWeavers = singleWeaverId ? 1 : isUrgent ? urgentIds.length : isRetry ? retryIds.length : rs.weavers;
-  const dispatchT = { timeoutMs: computeDispatchWaveTimeoutMs(targetWeavers) };
+  const dispatchT = { timeoutMs: computeDispatchWaveTimeoutMs(singleWeaverId ? 1 : isUrgent ? urgentIds.length : isRetry ? retryIds.length : rs.weavers) };
   const runNow = async (humanConfirmed = false) => {
     const stopSeqAtStart = manualStopSeq, guard = captureEnvGuard();
-    const payload = humanConfirmed ? { ...basePayload, humanConfirmed: true } : basePayload;
-    const res = await callWorkstation("/api/workstation/dispatch", payload, dispatchT);
+    const res = await callWorkstation("/api/workstation/dispatch", humanConfirmed ? { ...basePayload, humanConfirmed: true } : basePayload, dispatchT);
     if (!guard.isCurrent()) return;
     await refreshOverview();
     if (!guard.isCurrent()) return;
     if (manualStopSeq !== stopSeqAtStart) return safeRenderAll();
     const blk = Number(res?.blockedExceptions || 0), done = Number(res?.dispatchedWeavers || 0), wb = Number(res?.capturedWaybills || 0);
     const reason = res?.details?.find((/** @type {{ outcome?: string; reason?: string }} */ d) => d.outcome === "blocked")?.reason;
-    const summary = blk > 0 ? `发件波次完成：成功 ${done} 人 / 拦截 ${blk} 项${reason ? `（${reason}）` : ""}` : `发件波次完成：成功 ${done} 人，回读运单 ${wb} 笔`;
-    addLog(summary);
-    showToast(summary, blk > 0 ? 6000 : 3600);
+    logAndToast(blk > 0 ? `发件波次完成：成功 ${done} 人 / 拦截 ${blk} 项${reason ? `（${reason}）` : ""}` : `发件波次完成：成功 ${done} 人，回读运单 ${wb} 笔`, blk > 0 ? 6000 : 3600);
     safeRenderAll();
   };
   if (STATE.mode === "full") return runNow(false);
@@ -192,20 +216,11 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
   const timeoutMs = payload?.singleWeaverId ? 120_000 : computeDispatchWaveTimeoutMs(readyStats().weavers);
   const res = await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs });
   if (!guard.isCurrent()) return;
-  const dispatched = Number(res?.dispatchedWeavers || 0);
-  const blocked = Number(res?.blockedExceptions || 0);
+  const dispatched = Number(res?.dispatchedWeavers || 0), blocked = Number(res?.blockedExceptions || 0);
   if (dispatched > 0 && blocked === 0) {
-    if (excId) {
-      await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(warnCatch("resolveException"));
-      if (guard.isCurrent() && Array.isArray(STATE.wsSnapshot?.exceptions)) {
-        STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
-      }
-    }
+    await resolveAndDropWsExc(excId, guard);
     if (!guard.isCurrent()) return;
-    await refreshOverview();
-    if (!guard.isCurrent()) return;
-    safeRenderAll();
-    showToast(toastMsg);
+    if (await refreshAndRender(guard)) showToast(toastMsg);
     return;
   }
   await callWsSnap("/api/workstation/status").catch(warnCatch("wsStatus"));
@@ -216,14 +231,10 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
     const targetExc = STATE.wsSnapshot.exceptions.find((e) => e.id === excId);
     if (targetExc && (!detail.weaverId || !targetExc.weaverId || detail.weaverId === targetExc.weaverId)) {
       if (detail.reason) targetExc.detail = detail.reason;
-      if (Number.isFinite(Number(detail.suggestedFreightFen)) && Number(detail.suggestedFreightFen) > 0) {
-        targetExc.suggestedFreightFen = Number(detail.suggestedFreightFen);
-      }
+      if (Number.isFinite(Number(detail.suggestedFreightFen)) && Number(detail.suggestedFreightFen) > 0) targetExc.suggestedFreightFen = Number(detail.suggestedFreightFen);
     }
   }
-  await refreshOverview();
-  if (!guard.isCurrent()) return;
-  safeRenderAll();
+  if (!(await refreshAndRender(guard))) return;
   const reason = detail?.reason || (blocked > 0 ? `仍有 ${blocked} 项拦截未放行，已保留异常卡片` : "未能发出包裹，已保留异常卡片，请核对最新状态");
   addLog(`放行发件未完成：${reason}`);
   showToast(`未能发出：${reason}`, 5000);
@@ -232,10 +243,7 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
 export async function performAdminLogout() {
   envSwitchSeq++;
   bumpAuthSessionEpoch();
-  storageSet(JWT_SESSION_KEY, "");
-  storageSet(PROD_JWT_SESSION_KEY, "");
-  storageSet("wxtz_admin_staging_jwt_v2", "");
-  storageSet("wxtz_admin_cloud_jwt_v2", "");
+  for (const k of [JWT_SESSION_KEY, PROD_JWT_SESSION_KEY, "wxtz_admin_staging_jwt_v2", "wxtz_admin_cloud_jwt_v2"]) storageSet(k, "");
   resetSensitiveAdminState();
   syncAdminUserFromToken();
   closeDialog("authModal");
@@ -260,10 +268,9 @@ async function finishAuthedSession(logMsg, toastMsg, opts = {}) {
 /** @param {{ purged?: { clearedExceptionsCount?: number; resetDailySlots?: boolean }; heartbeatOk?: boolean; selfCheck?: { summaryText?: string } } | null | undefined} res */
 function buildProdRecoveredBannerText(res) {
   const cleared = Number(res?.purged?.clearedExceptionsCount || 0);
-  const resetSlots = Boolean(res?.purged?.resetDailySlots);
   const parts = [
     cleared > 0 ? `已清扫 ${cleared} 条测试残留报错` : "",
-    resetSlots ? "已重置今日对账停跑锁" : "",
+    res?.purged?.resetDailySlots ? "已重置今日对账停跑锁" : "",
     res?.heartbeatOk ? "正式云端心跳已恢复" : "",
     res?.selfCheck?.summaryText ? `自检：${res.selfCheck.summaryText}` : "",
   ].filter(Boolean);
@@ -290,9 +297,7 @@ async function requestLoopbackWorkstationRestart() {
     });
     const json = await res.json().catch((err) => { console.warn("[admin] restart json parse failed:", errMsg(err)); return {}; });
     return { ok: Boolean(res.ok && json?.ok), message: typeof json?.message === "string" ? json.message : "" };
-  })().finally(() => {
-    if (inFlightRestartPromise === req) inFlightRestartPromise = null;
-  });
+  })().finally(() => { if (inFlightRestartPromise === req) inFlightRestartPromise = null; });
   inFlightRestartPromise = req;
   return req;
 }
@@ -312,9 +317,8 @@ export async function probeLoopbackWorkstationStatus(timeoutMs = 1800, { markOnl
       if (markOnline) STATE.wsOnline = true;
       STATE.wsSnapshot = snap;
       if (snap.lastSelfCheck) STATE.selfCheckReport = snap.lastSelfCheck;
-      if (snap.config.autopilotMode === "assist_fill") STATE.mode = "assist";
-      else if (snap.config.autopilotMode === "full_auto") STATE.mode = "full";
-      else if (snap.config.autopilotMode === "confirm_once") STATE.mode = "confirm";
+      const mappedMode = WS_TO_MODE[snap.config.autopilotMode];
+      if (mappedMode) STATE.mode = mappedMode;
       return snap;
     }
   } catch (err) {
@@ -337,8 +341,7 @@ async function ensureLoopbackWorkstationOnline() {
       return true;
     }
     try {
-      const restarted = await requestLoopbackWorkstationRestart();
-      if (!restarted.ok) return false;
+      if (!(await requestLoopbackWorkstationRestart()).ok) return false;
     } catch (err) {
       console.warn("[admin] restart-workstation failed:", errMsg(err));
       return false;
@@ -346,9 +349,7 @@ async function ensureLoopbackWorkstationOnline() {
     await refreshLoopbackWorkstationToken(true);
     connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
     return Boolean(await probeLoopbackWorkstationStatus(5000, { markOnline: true }));
-  })().finally(() => {
-    if (inFlightWakePromise === wake) inFlightWakePromise = null;
-  });
+  })().finally(() => { if (inFlightWakePromise === wake) inFlightWakePromise = null; });
   inFlightWakePromise = wake;
   return wake;
 }
@@ -366,38 +367,58 @@ function applyStageSession({ endpointUrl, token, stageForToken = "", dbModeToPer
   STATE.adminToken = token;
   storageSet(JWT_SESSION_KEY, token);
   if (stageForToken === "prod") storageSet(PROD_JWT_SESSION_KEY, token);
-  if (snapshot && typeof snapshot === "object") STATE.wsSnapshot = /** @type {import("../adminTypes.d.ts").WorkstationSnapshot} */ (snapshot);
-  if (selfCheck && typeof selfCheck === "object") STATE.selfCheckReport = /** @type {import("../adminTypes.d.ts").SelfCheckReport} */ (selfCheck);
+  syncWsMeta({ snapshot, selfCheck });
   syncAdminUserFromToken();
+}
+
+/** @param {string} cloudEndpointUrl @param {string} cloudAdminToken @param {Record<string, unknown>} [extra] */
+const buildProdSwitchBody = (cloudEndpointUrl, cloudAdminToken, extra = {}) => ({
+  target: "prod", cloudEndpointUrl, ...(cloudAdminToken ? { cloudAdminToken } : {}), lockProdEndpoint: true, ...extra,
+});
+
+/** @template T @param {string} stepText @param {() => Promise<T>} fn @param {boolean} [hidePopover] */
+async function withEnvSwitching(stepText, fn, hidePopover = false) {
+  STATE.envSwitching = true;
+  if (stepText) {
+    if (hidePopover) STATE.envPopoverOpen = false;
+    STATE.envSwitchStepText = stepText;
+    renderAll();
+  }
+  try { return await fn(); }
+  finally {
+    STATE.envSwitching = false;
+    if (stepText) STATE.envSwitchStepText = "";
+  }
+}
+
+/** @param {string} toastMsg @param {number | undefined} [ms] */
+function openAuthModalForPasscode(toastMsg, ms = undefined) {
+  renderAll();
+  openModal("authModal", renderAuthModalBody);
+  setTimeout(() => $("inpAuthPasscode")?.focus(), 40);
+  showToast(toastMsg, ms);
+}
+
+/** @param {string} msg @param {string} [focusId] */
+function failAuthInline(msg, focusId = "inpAuthPasscode") {
+  STATE.authInlineError = msg;
+  renderAuthModalBody();
+  $(focusId)?.focus();
 }
 
 /** @param {{ runSelfCheck?: boolean; ensureAutopilot?: boolean; ignoreStoredJwt?: boolean; snapOverride?: import("../adminTypes.d.ts").WorkstationSnapshot | null }} [opts] */
 export async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false, ensureAutopilot = false, ignoreStoredJwt = false, snapOverride = null } = {}) {
   if (!isLoopbackOriginPage() || !STATE.prodApiUrl) return false;
   const snap = snapOverride || (STATE.wsOnline ? STATE.wsSnapshot : null);
-  if (!snap) return false;
-  const ps = snap.prodSwitchStatus;
-  const hasProdCreds = Boolean(
-    ps?.hasProdDeviceRefreshToken
-    || ps?.hasProdToken
-    || (snap.cloudEnvStage === "prod" && snap.config?.hasCloudToken),
-  );
-  if (!hasProdCreds) return false;
+  const ps = snap?.prodSwitchStatus;
+  if (!snap || !(ps?.hasProdDeviceRefreshToken || ps?.hasProdToken || (snap.cloudEnvStage === "prod" && snap.config?.hasCloudToken))) return false;
   const switchSeq = envSwitchSeq;
   try {
     if (ignoreStoredJwt) storageSet(PROD_JWT_SESSION_KEY, "");
     const storedProdJwt = ignoreStoredJwt ? "" : getStoredStageJwt("prod");
-    const res = await callWorkstation("/api/workstation/switch-env", {
-      target: "prod",
-      cloudEndpointUrl: STATE.prodApiUrl,
-      ...(storedProdJwt ? { cloudAdminToken: storedProdJwt } : {}),
-      lockProdEndpoint: true,
-      runSelfCheck,
-      ...(ensureAutopilot ? { ensureAutopilot: true } : {}),
-    }, { timeoutMs: 20_000 });
+    const res = await callWorkstation("/api/workstation/switch-env", buildProdSwitchBody(STATE.prodApiUrl, storedProdJwt, { runSelfCheck, ...(ensureAutopilot ? { ensureAutopilot: true } : {}) }), { timeoutMs: 20_000 });
     if (switchSeq !== envSwitchSeq) return false;
-    const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
-    const nextTok = res?.cloudAdminToken || storedProdJwt || "";
+    const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl, nextTok = res?.cloudAdminToken || storedProdJwt || "";
     if (!isValidHttpUrl(nextUrl) || !nextTok) return false;
     applyStageSession({ endpointUrl: nextUrl, token: nextTok, stageForToken: "prod", dbModeToPersist: "prod", snapshot: res?.snapshot, selfCheck: res?.selfCheck });
     return isAdminAuthed();
@@ -410,49 +431,25 @@ export async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false
 /** @returns {Promise<void>} */
 export async function handleOneClickSwitchToProd() {
   if (STATE.envSwitching || STATE.busy) return;
-  if (!STATE.prodApiUrl) {
-    return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
-  }
+  if (!STATE.prodApiUrl) return showToast(PROD_URL_MISSING_MSG, 4500);
   const switchSeq = envSwitchSeq;
   if (!STATE.wsOnline && isLoopbackOriginPage()) {
-    STATE.envSwitching = true;
-    STATE.envPopoverOpen = false;
-    STATE.envSwitchStepText = "正在自动唤醒本机电脑助手…";
-    renderAll();
-    try {
-      await ensureLoopbackWorkstationOnline();
-    } finally {
-      STATE.envSwitching = false;
-      STATE.envSwitchStepText = "";
-    }
+    await withEnvSwitching("正在自动唤醒本机电脑助手…", ensureLoopbackWorkstationOnline, true);
     if (switchSeq !== envSwitchSeq) return;
   }
   if (!STATE.wsOnline) {
     STATE.envPopoverOpen = false;
-    if (isLoopbackOriginPage()) return handleSwitchDbMode("prod");
-    renderAll();
-    openModal("authModal", renderAuthModalBody);
-    setTimeout(() => $("inpAuthPasscode")?.focus(), 40);
-    return showToast("本机电脑助手未连接，请先在环境面板配对或直接登录正式后台");
+    return isLoopbackOriginPage() ? handleSwitchDbMode("prod") : openAuthModalForPasscode("本机电脑助手未连接，请先在环境面板配对或直接登录正式后台");
   }
   await runAction(async () => {
-    STATE.envSwitching = true;
     STATE.envPopoverOpen = false;
     STATE.envRecoveredBannerText = "";
-    STATE.envSwitchStepText = "正在校验 30 天设备凭证、清理测试残留并执行自检…";
-    renderAll();
     try {
       const storedProdJwt = getStoredStageJwt("prod");
-      const res = await callWorkstation("/api/workstation/switch-env", {
-        target: "prod",
-        cloudEndpointUrl: STATE.prodApiUrl,
-        ...(storedProdJwt ? { cloudAdminToken: storedProdJwt } : {}),
-        lockProdEndpoint: true,
-        ensureAutopilot: true,
-        runSelfCheck: true,
-      }, { timeoutMs: 45_000 });
-      STATE.envSwitching = false;
-      STATE.envSwitchStepText = "";
+      const res = await withEnvSwitching(
+        "正在校验 30 天设备凭证、清理测试残留并执行自检…",
+        () => callWorkstation("/api/workstation/switch-env", buildProdSwitchBody(STATE.prodApiUrl, storedProdJwt, { ensureAutopilot: true, runSelfCheck: true }), { timeoutMs: 45_000 }),
+      );
       if (switchSeq !== envSwitchSeq) return;
       const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
       const nextTok = res?.cloudAdminToken || storedProdJwt || (getActiveDbMode() === "prod" ? STATE.adminToken : "");
@@ -460,24 +457,14 @@ export async function handleOneClickSwitchToProd() {
       STATE.authInlineError = "";
       applyStageSession({ endpointUrl: nextUrl, token: nextTok, stageForToken: "prod", dbModeToPersist: "prod", snapshot: res?.snapshot, selfCheck: res?.selfCheck });
       STATE.envRecoveredBannerText = buildProdRecoveredBannerText(res);
-      await finishAuthedSession(
-        "已一键切回线上正式云端并开启生产防劫持锁",
-        "已切回线上正式云端 · 生产防劫持锁已开启",
-        { skipWsSync: true, skipAutoSelfCheck: Boolean(res?.selfCheck) },
-      );
+      await finishAuthedSession("已一键切回线上正式云端并开启生产防劫持锁", "已切回线上正式云端 · 生产防劫持锁已开启", { skipWsSync: true, skipAutoSelfCheck: Boolean(res?.selfCheck) });
     } catch (err) {
-      STATE.envSwitching = false;
-      STATE.envSwitchStepText = "";
       if (switchSeq !== envSwitchSeq) return;
       if (err && typeof err === "object" && "code" in err && err.code === "PROD_AUTH_REQUIRED") {
         applyStageSession({ endpointUrl: STATE.prodApiUrl, token: "", stageForToken: "prod" });
         STATE.pendingProdSwitchAfterLogin = true;
         STATE.authInlineError = "";
-        renderAll();
-        openModal("authModal", renderAuthModalBody);
-        setTimeout(() => $("inpAuthPasscode")?.focus(), 40);
-        showToast("正式凭证尚未授权或已过期，请输入运营口令完成切回", 4500);
-        return;
+        return openAuthModalForPasscode("正式凭证尚未授权或已过期，请输入运营口令完成切回", 4500);
       }
       renderAll();
       throw err;
@@ -491,57 +478,31 @@ export async function handleSwitchDbMode(targetMode) {
   STATE.envPopoverOpen = false;
   if (targetMode !== "local" && targetMode !== "prod") return;
   const nextMode = targetMode;
-  if (nextMode === "prod" && !STATE.prodApiUrl) {
-    return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
-  }
+  if (nextMode === "prod" && !STATE.prodApiUrl) return showToast(PROD_URL_MISSING_MSG, 4500);
   const switchSeq = envSwitchSeq;
   if (!STATE.wsOnline && isLoopbackOriginPage()) {
-    STATE.envSwitching = true;
-    try { await ensureLoopbackWorkstationOnline(); }
-    finally { STATE.envSwitching = false; }
+    await withEnvSwitching("", ensureLoopbackWorkstationOnline);
     if (switchSeq !== envSwitchSeq) return;
   }
-  if (nextMode === "prod" && STATE.wsOnline) {
-    return handleOneClickSwitchToProd();
-  }
+  if (nextMode === "prod" && STATE.wsOnline) return handleOneClickSwitchToProd();
   if (!isLoopbackOriginPage()) return;
-  const curMode = getActiveDbMode();
-  const dual = computeDualEnvState();
-  const nextMeta = DB_MODE_META[nextMode] || DB_MODE_META.local;
+  const curMode = getActiveDbMode(), dual = computeDualEnvState(), nextMeta = DB_MODE_META[nextMode] || DB_MODE_META.local;
   const splitNeedsResync = (nextMode === "local" && (dual.kind === "split_web_local_ws_prod" || dual.kind === "split_ws_on_local"))
     || (nextMode === "prod" && dual.wsOnline && dual.wsStage !== "prod");
-  if (nextMode === curMode && isAdminAuthed() && !splitNeedsResync) {
-    renderAll();
-    return showToast(`当前已在「${nextMeta.shortLabel}」`);
-  }
+  if (nextMode === curMode && isAdminAuthed() && !splitNeedsResync) { renderAll(); return showToast(`当前已在「${nextMeta.shortLabel}」`); }
   await runAction(async () => {
     if (nextMode === "local" && (!STATE.localDevApiUrl || !STATE.localDevAdminToken)) {
       await fetchLoopbackDevBootstrap();
       if (switchSeq !== envSwitchSeq) return;
     }
-    const nextUrl = nextMode === "prod"
-      ? STATE.prodApiUrl
-      : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
+    const nextUrl = nextMode === "prod" ? STATE.prodApiUrl : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
     const nextTok = getStoredStageJwt(nextMode) || "";
-    let switchedWsViaEndpoint = false;
-    let nextWsSnapshot = null;
+    let switchedWsViaEndpoint = false, nextWsSnapshot = null;
     if (nextMode === "local" && STATE.wsOnline) {
-      STATE.envSwitching = true;
-      try {
-        const swRes = await callWorkstation(
-          "/api/workstation/switch-env",
-          {
-            target: "local",
-            cloudEndpointUrl: nextUrl,
-            ...(nextTok ? { cloudAdminToken: nextTok } : {}),
-          },
-        );
-        if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
-        switchedWsViaEndpoint = true;
-      } finally {
-        STATE.envSwitching = false;
-      }
+      const swRes = await withEnvSwitching("", () => callWorkstation("/api/workstation/switch-env", { target: "local", cloudEndpointUrl: nextUrl, ...(nextTok ? { cloudAdminToken: nextTok } : {}) }));
       if (switchSeq !== envSwitchSeq) return;
+      if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
+      switchedWsViaEndpoint = true;
     }
     if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
     Object.assign(STATE, { selfCheckReport: null, selfCheckError: "", autoSelfCheckTriggered: false, envRecoveredBannerText: "" });
@@ -554,27 +515,14 @@ export async function handleSwitchDbMode(targetMode) {
       );
     }
     await refreshLoopbackWorkstationToken(true);
-    renderAll();
-    openModal("authModal", renderAuthModalBody);
-    setTimeout(() => $("inpAuthPasscode")?.focus(), 40);
-    showToast(`请输入运营口令登录「${nextMeta.shortLabel}」`);
+    openAuthModalForPasscode(`请输入运营口令登录「${nextMeta.shortLabel}」`);
   }, "切换数据库");
 }
 
 export const handleAdminLoginSubmit = () => runAction(async () => {
   const ep = val("inpAuthEndpoint", STATE.endpointUrl || ""), passcode = val("inpAuthPasscode");
-  if (!isValidHttpUrl(ep)) {
-    STATE.authInlineError = "请输入合法的 http(s) 后台网关地址";
-    renderAuthModalBody();
-    $("inpAuthEndpoint")?.focus();
-    return;
-  }
-  if (passcode.length < 8) {
-    STATE.authInlineError = passcode ? "运营口令至少需要 8 位字符，请核对后重试" : "请输入运营口令（至少 8 位）";
-    renderAuthModalBody();
-    $("inpAuthPasscode")?.focus();
-    return;
-  }
+  if (!isValidHttpUrl(ep)) return failAuthInline("请输入合法的 http(s) 后台网关地址", "inpAuthEndpoint");
+  if (passcode.length < 8) return failAuthInline(passcode ? "运营口令至少需要 8 位字符，请核对后重试" : "请输入运营口令（至少 8 位）");
   STATE.authInlineError = "";
   STATE.endpointUrl = ep;
   storageSet(ENDPOINT_SESSION_KEY, ep);
@@ -586,51 +534,27 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
   try {
     data = await callAdmin("admin.login", { passcode, deviceLabel: shouldWriteWsSession ? "workstation-host" : "admin-web", persistDevice, replaceExisting: shouldWriteWsSession }, { skipAuth: true });
   } catch (err) {
-    STATE.authInlineError = errMsg(err);
-    renderAuthModalBody();
-    $("inpAuthPasscode")?.focus();
-    showToast(`登录失败：${STATE.authInlineError}`, 4500);
-    return;
+    failAuthInline(errMsg(err));
+    return showToast(`登录失败：${STATE.authInlineError}`, 4500);
   }
-  const tok = String(data.token || "");
-  applyStageSession({
-    token: tok,
-    stageForToken: activeMode === "prod" ? "prod" : "",
-    dbModeToPersist: isLoopbackOriginPage() ? activeMode : "",
-  });
-  const modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
+  const tok = String(data.token || ""), modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
+  applyStageSession({ token: tok, stageForToken: activeMode === "prod" ? "prod" : "", dbModeToPersist: isLoopbackOriginPage() ? activeMode : "" });
   const loginSwitchSeq = envSwitchSeq;
   STATE.pendingProdSwitchAfterLogin = false;
   closeDialog("authModal");
   if (shouldSwitchWsProd) {
-    STATE.envSwitching = true;
-    STATE.envSwitchStepText = "正在写入正式凭证、开启生产防劫持锁并执行自检…";
-    renderAll();
     try {
-      const swRes = await callWorkstation("/api/workstation/switch-env", {
-        target: "prod",
-        cloudEndpointUrl: STATE.endpointUrl,
-        cloudAdminToken: tok,
-        ...(data.deviceId ? { deviceId: data.deviceId } : {}),
-        ...(data.refreshToken ? { deviceRefreshToken: data.refreshToken } : {}),
-        lockProdEndpoint: true,
-        runSelfCheck: true,
-      }, { timeoutMs: 45_000 });
-      STATE.envSwitching = false;
-      STATE.envSwitchStepText = "";
+      const body = buildProdSwitchBody(STATE.endpointUrl, tok, { ...(data.deviceId ? { deviceId: data.deviceId } : {}), ...(data.refreshToken ? { deviceRefreshToken: data.refreshToken } : {}), runSelfCheck: true });
+      const swRes = await withEnvSwitching("正在写入正式凭证、开启生产防劫持锁并执行自检…", () => callWorkstation("/api/workstation/switch-env", body, { timeoutMs: 45_000 }));
       if (loginSwitchSeq !== envSwitchSeq) return;
-      if (swRes?.snapshot && typeof swRes.snapshot === "object") STATE.wsSnapshot = swRes.snapshot;
-      if (swRes?.selfCheck) STATE.selfCheckReport = swRes.selfCheck;
+      syncWsMeta(swRes);
       STATE.envRecoveredBannerText = buildProdRecoveredBannerText(swRes);
-      await finishAuthedSession(
+      return await finishAuthedSession(
         `运营口令登录并切回正式云端成功（${STATE.adminUser}）`,
         `欢迎回来，${STATE.adminUser} · 已切回正式云端`,
         { skipWsSync: true, skipAutoSelfCheck: Boolean(swRes?.selfCheck) },
       );
-      return;
     } catch (swErr) {
-      STATE.envSwitching = false;
-      STATE.envSwitchStepText = "";
       if (loginSwitchSeq !== envSwitchSeq) return;
       addLog(`登录后同步切回助手失败：${errMsg(swErr)}`);
       if (shouldWriteWsSession && data.deviceId && data.refreshToken) {
@@ -679,8 +603,7 @@ export function handleWsAction(wsAction, btn) {
       const msg = st === "needs_human_verify" ? `触发导表需要人工验证：${res?.reason || res?.verifyType || "请前往抖店导出中心"}`
         : st === "cooldown" ? `抖店导出冷却中：${res?.reason || "请稍后再试"}`
           : `已触发抖店导表（${reportKind} · ${st}${res?.fileName ? ` · ${res.fileName}` : ""}）`;
-      addLog(msg);
-      showToast(msg, st === "needs_human_verify" ? 6000 : 3600);
+      logAndToast(msg, st === "needs_human_verify" ? 6000 : 3600);
       renderWorkstationRailOnly();
     }],
     "scan-hotfolder": ["扫描热文件夹", async () => {
@@ -689,31 +612,21 @@ export function handleWsAction(wsAction, btn) {
       if (!guard.isCurrent()) return;
       const ing = Array.isArray(res?.ingestedFiles) ? res.ingestedFiles.length : 0;
       const def = Array.isArray(res?.deferredUnpairedOrders) ? res.deferredUnpairedOrders.length : 0;
-      const msg = `热文件夹扫描完成：入库 ${ing} 份（订单 ${res?.committedOrders ?? 0} / 售后 ${res?.committedRefunds ?? 0} / 物流 ${res?.committedLogistics ?? 0} / 运费 ${res?.committedBills ?? 0}）${def ? ` · 暂缓未配对订单表 ${def} 份` : ""}`;
-      addLog(msg);
-      showToast(msg, 4500);
-      await refreshOverview();
-      if (guard.isCurrent()) safeRenderAll();
+      logAndToast(`热文件夹扫描完成：入库 ${ing} 份（订单 ${res?.committedOrders ?? 0} / 售后 ${res?.committedRefunds ?? 0} / 物流 ${res?.committedLogistics ?? 0} / 运费 ${res?.committedBills ?? 0}）${def ? ` · 暂缓未配对订单表 ${def} 份` : ""}`, 4500);
+      await refreshAndRender(guard);
     }],
     "resume-queue": ["恢复队列", async () => {
       const guard = captureEnvGuard();
-      const excId = btn.getAttribute("data-ws-exc-id") || "";
+      const excId = findExcId(btn, "");
       const res = await callWorkstation("/api/workstation/queue/resume", { includeDeadLetter: true }, { timeoutMs: 30_000 });
       if (!guard.isCurrent()) return;
       if (res?.queue && STATE.wsSnapshot && typeof STATE.wsSnapshot === "object") STATE.wsSnapshot.queue = res.queue;
-      if (excId) {
-        await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(warnCatch("resolveException"));
-        if (guard.isCurrent() && Array.isArray(STATE.wsSnapshot?.exceptions)) {
-          STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
-        }
-      }
+      await resolveAndDropWsExc(excId, guard);
       if (!guard.isCurrent()) return;
       await callWsSnap("/api/workstation/status").catch(warnCatch("wsStatus"));
       if (!guard.isCurrent()) return;
       const resumed = Number(res?.resumedCount || 0);
-      const msg = resumed > 0 ? `队列已恢复，正在重试 ${resumed} 条任务` : "队列已恢复运行";
-      addLog(msg);
-      showToast(msg, 4000);
+      logAndToast(resumed > 0 ? `队列已恢复，正在重试 ${resumed} 条任务` : "队列已恢复运行", 4000);
       safeRenderAll();
     }],
   };
@@ -808,9 +721,7 @@ export async function handleTestAlertWebhook() {
     addLog(`测试提醒发送失败（${provider}）：${detail}`);
     return showToast(`测试提醒失败（${provider}）：${detail}`, 5000);
   }
-  const msg = `已发送测试提醒（${provider}）`;
-  addLog(msg);
-  showToast(msg);
+  logAndToast(`已发送测试提醒（${provider}）`);
 }
 
 /** @param {string} k @param {HTMLElement} btn */
@@ -847,24 +758,20 @@ export function handleModeSwitch(m) {
     STATE.mode = m;
     renderAll();
     if (!STATE.wsOnline && isLoopbackOriginPage()) await ensureLoopbackWorkstationOnline();
-    if (STATE.wsOnline) {
-      const wasPaused = STATE.wsSnapshot?.config?.autopilotEnabled === false;
-      const shouldWake = wasPaused && getActiveDbMode() !== "local";
-      const patch = { autopilotMode: MODE_TO_WS[m] || "confirm_once", ...(shouldWake ? { autopilotEnabled: true } : {}) };
-      const toast = shouldWake
-        ? `已启动自动运行并切至：${lbl}`
-        : (wasPaused && getActiveDbMode() === "local" ? `已切换发件档位：${lbl}（本机测试期间暂停抓真店订单）` : `已切换自动发件档位：${lbl}`);
-      await applyWsConfigPatch(patch, "", toast);
-    }
+    if (!STATE.wsOnline) return;
+    const wasPaused = STATE.wsSnapshot?.config?.autopilotEnabled === false;
+    const shouldWake = wasPaused && getActiveDbMode() !== "local";
+    const patch = { autopilotMode: MODE_TO_WS[m] || "confirm_once", ...(shouldWake ? { autopilotEnabled: true } : {}) };
+    const toast = shouldWake
+      ? `已启动自动运行并切至：${lbl}`
+      : (wasPaused && getActiveDbMode() === "local" ? `已切换发件档位：${lbl}（本机测试期间暂停抓真店订单）` : `已切换自动发件档位：${lbl}`);
+    await applyWsConfigPatch(patch, "", toast);
   }, "同步档位");
 }
 
 /** @param {string} id */
 export const handleResolveWsExc = (id) => runAction(async () => {
-  await callWsSnap("/api/workstation/resolve-exception", { id });
-  if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
-    STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== id);
-  }
+  await resolveAndDropWsExc(id, null, false);
   renderAll();
 }, "清除异常提示");
 
@@ -873,13 +780,10 @@ const isAssistFillActive = () =>
 
 /** @param {string} _v @param {HTMLElement} btn */
 export const handleConfirmReadyWave = (_v, btn) => runAction(async () => {
-  if (isAssistFillActive()) return showToast("当前为「只填单」档位，已禁止自动提交；请人工核对提交或切换为「确认后发 / 全自动」", 5000);
+  if (isAssistFillActive()) return showToast(ASSIST_FILL_BLOCK_MSG, 5000);
   if (!STATE.wsOnline) return handleDispatchWave("dispatch_all");
-  const excId = btn.getAttribute("data-ws-exc-id")
-    || (STATE.wsSnapshot?.exceptions || []).find((e) => e.kind === "dispatch_ready")?.id
-    || "";
   await dispatchSingleFromExceptionCard({
-    excId,
+    excId: findExcId(btn, "dispatch_ready"),
     payload: { mode: "confirm_once", humanConfirmed: true },
     toastMsg: "已确认并启动本波自动发件",
   });
@@ -889,9 +793,8 @@ export const handleConfirmReadyWave = (_v, btn) => runAction(async () => {
 export const handleWsRetryWeaver = (weaverId, btn) => runAction(async () => {
   if (!weaverId) throw new Error("没找到这位织女的发件记录，请刷新后重试");
   if (!STATE.wsOnline) return handleDispatchWave("dispatch_single", weaverId);
-  const excId = btn.getAttribute("data-ws-exc-id") || "";
   await dispatchSingleFromExceptionCard({
-    excId,
+    excId: findExcId(btn, ""),
     payload: { singleWeaverId: weaverId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true },
     toastMsg: "已重新发起该织女发件",
   });
@@ -900,21 +803,28 @@ export const handleWsRetryWeaver = (weaverId, btn) => runAction(async () => {
 /** @param {string} weaverId @param {HTMLElement} btn */
 export const handleWsConfirmWeaver = (weaverId, btn) => runAction(async () => {
   if (!weaverId) throw new Error("没找到这位织女的发件记录，请刷新后重试");
-  if (isAssistFillActive()) return showToast("当前为「只填单」档位，已禁止自动提交；请人工核对提交或切换为「确认后发 / 全自动」", 5000);
-  const excId = btn.getAttribute("data-ws-exc-id") || (STATE.wsSnapshot?.exceptions || []).find((e) => e.kind === "awaiting_confirm" && (!e.weaverId || e.weaverId === weaverId))?.id || "";
-  await dispatchSingleFromExceptionCard({ excId, payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true }, toastMsg: "已确认发出，正在更新发件状态" });
+  if (isAssistFillActive()) return showToast(ASSIST_FILL_BLOCK_MSG, 5000);
+  await dispatchSingleFromExceptionCard({
+    excId: findExcId(btn, "awaiting_confirm", weaverId),
+    payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true },
+    toastMsg: "已确认发出，正在更新发件状态",
+  });
 }, "确认发出");
 
 /** @param {string} weaverId @param {HTMLElement} btn */
 export const handleWsFreightWeaver = (weaverId, btn) => runAction(async () => {
-  const fen = Number(btn.getAttribute("data-ws-freight-fen") || 0), excId = btn.getAttribute("data-ws-exc-id") || "";
+  const fen = Number(btn.getAttribute("data-ws-freight-fen") || 0);
   if (!weaverId || !Number.isFinite(fen) || fen <= 0) throw new Error("运费放行参数不完整，请刷新后重试");
-  await dispatchSingleFromExceptionCard({ excId, payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true, overrideMaxFreightFen: fen }, toastMsg: `已按 ¥${(fen / 100).toFixed(2)} 放行发出` });
+  await dispatchSingleFromExceptionCard({
+    excId: findExcId(btn, ""),
+    payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true, overrideMaxFreightFen: fen },
+    toastMsg: `已按 ¥${(fen / 100).toFixed(2)} 放行发出`,
+  });
 }, "放行发出");
 
 /** @param {string} weaverId @param {HTMLElement} btn */
 export function handleWsWalResolve(weaverId, btn) {
-  const excId = btn.getAttribute("data-ws-exc-id") || "";
+  const excId = findExcId(btn, "");
   if (!weaverId) return handleActionError(new Error("没找到这位织女的记录，请刷新后重试"), "解除发件锁定");
   const exceptions = STATE.wsSnapshot?.exceptions || [];
   const ex = (excId ? exceptions.find((e) => e.id === excId) : undefined) || exceptions.find((e) => e.kind === "dispatch_wal_stuck" && e.weaverId === weaverId);
@@ -922,18 +832,13 @@ export function handleWsWalResolve(weaverId, btn) {
   return openConfirmDialog({
     title: "确认解除发件锁定",
     desc: "请先在抖店「在线寄件」里核对，确认这笔单确实还没有发出后再解除锁定。",
-    details,
-    okLabel: "确认未发出，解除锁定",
-    danger: true,
+    details, okLabel: "确认未发出，解除锁定", danger: true,
     onConfirm: () => runAction(async () => {
       const payload = { weaverId, ...(ex?.checkpointKey ? { checkpointKey: ex.checkpointKey } : {}), ...(Array.isArray(ex?.orderIds) && ex.orderIds.length ? { orderIds: ex.orderIds } : {}) };
       if (weaverId !== "wal_corrupt" && !payload.checkpointKey && !payload.orderIds) throw new Error("该锁定记录缺少检查点单号信息，请先刷新工作站状态后再试");
       const res = await callWsSnap("/api/workstation/dispatch-wal/resolve", payload);
       const stillHas = excId && Array.isArray(STATE.wsSnapshot?.exceptions) && STATE.wsSnapshot.exceptions.some((e) => e.id === excId);
-      if (excId && (!res?.snapshot || stillHas)) {
-        await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(warnCatch("resolveException"));
-        if (Array.isArray(STATE.wsSnapshot?.exceptions)) STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
-      }
+      if (excId && (!res?.snapshot || stillHas)) await resolveAndDropWsExc(excId);
       await refreshOverview();
       safeRenderAll();
       showToast("已解除发件锁定，可重新发件");
@@ -945,26 +850,20 @@ export function handleWsWalResolve(weaverId, btn) {
 export async function triggerSelfCheck(mode = "light", force = false) {
   if (!STATE.wsOnline || STATE.selfCheckRunning) return;
   const guard = captureEnvGuard();
-  renderWorkstationRailOnly();
-  if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+  renderSelfCheckSurface();
   try {
     const r = await runWorkstationSelfCheckApi({ mode, force });
-    if (!guard.isCurrent()) return;
-    if (r) {
-      addLog(`寄件自检（${mode === "full" ? "全量" : "轻量"}）：${r.summaryText}`);
-      if (mode === "full") showToast(`寄件自检完成：${r.summaryText}`, r.status === "red" ? 5000 : 3200);
-      else if (r.status === "red") showToast(`开屏寄件自检发现异常：${r.summaryText}（点右侧「详情」查看）`, 5000);
-    }
+    if (!guard.isCurrent() || !r) return;
+    addLog(`寄件自检（${mode === "full" ? "全量" : "轻量"}）：${r.summaryText}`);
+    if (mode === "full") showToast(`寄件自检完成：${r.summaryText}`, r.status === "red" ? 5000 : 3200);
+    else if (r.status === "red") showToast(`开屏寄件自检发现异常：${r.summaryText}（点右侧「详情」查看）`, 5000);
   } catch (err) {
     if (!guard.isCurrent()) return;
     const msg = formatWorkstationError(err);
     addLog(`寄件自检失败：${msg}`);
     if (mode === "full") showToast(`寄件自检失败：${msg}`, 5000);
   } finally {
-    if (guard.isCurrent()) {
-      renderWorkstationRailOnly();
-      if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
-    }
+    if (guard.isCurrent()) renderSelfCheckSurface();
   }
 }
 
@@ -1019,63 +918,39 @@ function wsConfigSignature(snap) {
 }
 
 export const handleWorkstationWsUpdate = () => {
-  const excSig = (STATE.wsSnapshot?.exceptions || [])
-    .map((e) => `${e.id}:${e.kind ?? ""}:${e.suggestedFreightFen ?? ""}:${e.detail ?? ""}`)
-    .join("|");
-  const onlineNow = Boolean(STATE.wsOnline);
-  const cfgSig = wsConfigSignature(STATE.wsSnapshot);
-  const dual = computeDualEnvState();
+  const excSig = (STATE.wsSnapshot?.exceptions || []).map((e) => `${e.id}:${e.kind ?? ""}:${e.suggestedFreightFen ?? ""}:${e.detail ?? ""}`).join("|");
+  const onlineNow = Boolean(STATE.wsOnline), cfgSig = wsConfigSignature(STATE.wsSnapshot), dual = computeDualEnvState();
   const dualSig = `${dual.kind}|${dual.runtimeMode}|${dual.activeShopLabel}|${dual.wsEndpointShort}|${dual.prodLocked}|${dual.hasProdRefresh}`;
-  const excChanged = excSig !== lastWsExcSig;
   const onlineChanged = lastWsOnline !== null ? onlineNow !== lastWsOnline : true;
-  const cfgChanged = cfgSig !== lastWsCfgSig;
-  const dualChanged = dualSig !== lastWsDualSig;
-  const onWatchTab = STATE.tab === "inbox" || STATE.tab === "settings";
-  const root = $("appRoot");
-  const activeElBefore = /** @type {(Element & import("../adminTypes.d.ts").AdminControlFields) | null} */ (
-    typeof document !== "undefined" ? document.activeElement : null
-  );
-  const editingShopCard = Boolean(activeElBefore?.closest?.("#shopProfilesCard") && isEditingTextInput(root));
-  const editing = isEditingTextInput(root) || editingShopCard;
-  const needFullRender = (dualChanged && !editing) || (isAdminAuthed() && (
+  const onWatchTab = STATE.tab === "inbox" || STATE.tab === "settings", root = $("appRoot");
+  const activeElBefore = /** @type {(Element & import("../adminTypes.d.ts").AdminControlFields) | null} */ (typeof document !== "undefined" ? document.activeElement : null);
+  const editing = isEditingTextInput(root), editingShopCard = Boolean(activeElBefore?.closest?.("#shopProfilesCard") && editing);
+  const needFullRender = (dualSig !== lastWsDualSig && !editing) || (isAdminAuthed() && (
     (onlineChanged && onWatchTab && !editingShopCard)
-    || (!editing && onWatchTab && (cfgChanged || (excChanged && STATE.tab === "inbox")))
+    || (!editing && onWatchTab && (cfgSig !== lastWsCfgSig || (excSig !== lastWsExcSig && STATE.tab === "inbox")))
   ));
+  lastWsOnline = onlineNow;
+  if (needFullRender || !editing || !onWatchTab) { lastWsCfgSig = cfgSig; lastWsExcSig = excSig; }
+  if (needFullRender || !editing) lastWsDualSig = dualSig;
   if (needFullRender) {
-    lastWsOnline = onlineNow;
-    lastWsCfgSig = cfgSig;
-    lastWsExcSig = excSig;
-    lastWsDualSig = dualSig;
     const webhookDraft = String($("inpWsAlertWebhook")?.value ?? "");
     const activeDraft = activeElBefore && root?.contains?.(activeElBefore) && activeElBefore.id && (activeElBefore.tagName === "INPUT" || activeElBefore.tagName === "TEXTAREA")
       ? { id: activeElBefore.id, value: activeElBefore.value, start: activeElBefore.selectionStart, end: activeElBefore.selectionEnd }
       : null;
     safeRenderAll();
-    if (webhookDraft) {
-      const nextWebhook = $("inpWsAlertWebhook");
-      if (nextWebhook && !nextWebhook.value) nextWebhook.value = webhookDraft;
-    }
-    if (activeDraft) {
-      const nextEl = $(activeDraft.id);
-      if (nextEl && !nextEl.disabled) {
-        nextEl.value = activeDraft.value;
-        if (typeof activeDraft.start === "number" && typeof nextEl.setSelectionRange === "function") {
-          try { nextEl.setSelectionRange(activeDraft.start, activeDraft.end ?? activeDraft.start); } catch (err) { console.warn("[admin] setSelectionRange failed:", errMsg(err)); }
-        }
+    const nextWebhook = webhookDraft ? $("inpWsAlertWebhook") : null;
+    if (nextWebhook && !nextWebhook.value) nextWebhook.value = webhookDraft;
+    const nextEl = activeDraft ? $(activeDraft.id) : null;
+    if (nextEl && activeDraft && !nextEl.disabled) {
+      nextEl.value = activeDraft.value;
+      if (typeof activeDraft.start === "number" && typeof nextEl.setSelectionRange === "function") {
+        try { nextEl.setSelectionRange(activeDraft.start, activeDraft.end ?? activeDraft.start); } catch (err) { console.warn("[admin] setSelectionRange failed:", errMsg(err)); }
       }
     }
+    if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
   } else {
-    lastWsOnline = onlineNow;
-    if (!editing || !onWatchTab) {
-      lastWsCfgSig = cfgSig;
-      lastWsExcSig = excSig;
-    }
-    if (!editing) {
-      lastWsDualSig = dualSig;
-    }
-    renderWorkstationRailOnly();
+    renderSelfCheckSurface();
   }
-  if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
   if ($("safeStockModal")?.open) renderSafeStockModalBody();
   maybeRunAutoLightSelfCheck();
 };

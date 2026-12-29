@@ -440,9 +440,11 @@
       "id": "BP12-B4",
       "title": "总控台桥接与工作站超千行文件清零及全局 1050 行棘轮锁死",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -300,
+      "cloudBundleBytes": 999662,
       "dependsOn": [
         "BP12-B3",
         "BP12-E1"
@@ -463,7 +465,8 @@
       "branch": "refactor/bp12-b4-zero-1k-files-and-1050-line-ratchet",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B4",
-      "acceptanceSummary": "降熵专项（docs/08 总控台大文件减负约束）：去重内部辅助函数/样板使 workstationBridgeController.js 1,084 -> <= 960 行（100% 保留全部导出符号与签名，零 Territory S 改动）、riskForensics.ts 1,072 -> <= 960 行、cruiseAndStockOps.ts 1,016 -> <= 970 行（netProdLines <= -220，禁压单行或删无关注释）；收紧 scripts/audit/ratchet-baseline.json defaultMaxFileLines 1200 -> 1050 并保持 watchedFileLines 为空。"
+      "acceptanceSummary": "降熵专项（docs/08 总控台大文件减负约束）：去重内部辅助函数/样板使 workstationBridgeController.js 1,084 -> <= 960 行（100% 保留全部导出符号与签名，零 Territory S 改动）、riskForensics.ts 1,072 -> <= 960 行、cruiseAndStockOps.ts 1,016 -> <= 970 行（netProdLines <= -220，禁压单行或删无关注释）；收紧 scripts/audit/ratchet-baseline.json defaultMaxFileLines 1200 -> 1050 并保持 watchedFileLines 为空。",
+      "note": "workstationBridgeController.js 1084->958 (-126, 44 exports preserved, zero Territory S edits), riskForensics.ts 1072->958 (-114, 43 exports preserved), cruiseAndStockOps.ts 1016->956 (-60, 20 exports preserved), ratchet-baseline.json defaultMaxFileLines 1200->1050 with watchedFileLines={}. Total netProdLines=-300 (+535/-835); 0 production files >1000 lines across all 6 packages (max 984). Cloud source untouched (999,662 B / 976.23 KiB, smoke:cloud coldStartMs=0.55ms). check:formal-drift 6/6 clean."
     },
     {
       "id": "BP12-A4",
