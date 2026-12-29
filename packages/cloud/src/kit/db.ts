@@ -446,10 +446,19 @@ export async function acquireConfigLease<T extends BaseDoc = SystemConfigDoc, K 
 ): Promise<{ acquired: boolean; doc: T | null }> {
   const holderId = validateManagedLeaseArgs(opts.key, opts.holderId, opts.nowUtcMs, opts.ttlMs);
   const expiresAt = opts.nowUtcMs + opts.ttlMs;
+  const isCronJobKey = opts.key.startsWith(CRON_JOB_LEASE_PREFIX);
   const buildChecked = (prev: T | null): T => {
     const next = opts.buildDoc(prev, { holderId, expiresAt });
-    if (next._id !== opts.key || readLeaseHolder(next) !== holderId || readLeaseExpiry(next) !== expiresAt) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Config lease "${opts.key}" acquire doc missing matching _id/holderId/expiresAt`);
+    if (
+      next._id !== opts.key
+      || readLeaseHolder(next) !== holderId
+      || readLeaseExpiry(next) !== expiresAt
+      || (isCronJobKey && readLeaseField(next, "status") !== "running")
+    ) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `Config lease "${opts.key}" acquire doc missing matching _id/holderId/expiresAt${isCronJobKey ? "/status=running" : ""}`,
+      );
     }
     return next;
   };

@@ -60,6 +60,8 @@ export function applyIndexesToCloudBase(opts) {
     }
   };
 
+  // Retained at default true for schema-intent parity with buildIndexPlan(); on CloudBase UpdateTable
+  // below, sparse+unique is always sent as MgoIsUnique:false until Sparse:true is supported.
   const includeSparseUnique = opts.includeSparseUnique !== false;
   for (const [tableName, indexes] of Object.entries(CLOUD_INDEX_SPEC)) {
     const cr = callTcb("CreateTable", { EnvId: envId, TableName: tableName });
@@ -71,6 +73,8 @@ export function applyIndexesToCloudBase(opts) {
       const isSparseUnique = Boolean(spec.unique && spec.sparse);
       // CloudBase UpdateTable (MgoKeySchema) has no Sparse option; sending MgoIsUnique:true
       // on nullable sparse fields causes IndexOptionsConflict or E11000 duplicate-null collisions.
+      // App-layer uniqueness status (BP12-C3): users.weaverNo & weaverAccounts.userId are enforced;
+      // cross-entity guards for payments.wxTransactionId & users.{buyer,weaver}Openid are tracked in #228.
       const isUnique = Boolean(spec.unique && !spec.sparse);
       if (isSparseUnique) degradedSparseUniqueIndexes.push(`${tableName}.${spec.name}`);
       const ir = callTcb("UpdateTable", {
@@ -84,13 +88,15 @@ export function applyIndexesToCloudBase(opts) {
   }
   if (degradedSparseUniqueIndexes.length) {
     const reason = includeSparseUnique
-      ? "CloudBase UpdateTable lacks Sparse:true (auto-degraded to avoid IndexOptionsConflict/E11000)"
+      ? "CloudBase UpdateTable lacks Sparse:true (auto-degraded to avoid IndexOptionsConflict/E11000; includeSparseUnique only controls dry-run plan)"
       : "--no-sparse-unique";
     console.warn(`[ensure-indexes] WARN: sparse+unique degraded to non-unique (${reason}): ${degradedSparseUniqueIndexes.join(", ")}.`);
   }
   return { ok: true, envId, collectionCount: summary.collectionCount, totalIndexes: summary.totalIndexes, createdTables, existingTables, createdIndexes, existingIndexes, degradedSparseUniqueIndexes };
 }
 
+// buildIndexPlan reports declared CLOUD_INDEX_SPEC intent (assuming Sparse:true support);
+// applyIndexesToCloudBase always downgrades sparse+unique to MgoIsUnique:false on UpdateTable.
 export function buildIndexPlan(specMap = CLOUD_INDEX_SPEC, opts = {}) {
   const includeSparseUnique = opts.includeSparseUnique !== false;
   const summary = validateIndexSpec(specMap);

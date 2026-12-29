@@ -31,7 +31,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-blind-qc-sla-formal/SKILL.md
 export const SYNC_COMMIT = "cc4c995";
-export const SYNC_COVERED_SHA256 = "57cce636c9a507727633c95aeb399f0587b10325f62e6902b90b715c69331a1e";
+export const SYNC_COVERED_SHA256 = "d91cdceca848e1ddbb82584ffbdc29003db9550f1cd7cd1f56794d6da73df22b";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
   "packages/cloud/src/services/fulfillment.ts",
