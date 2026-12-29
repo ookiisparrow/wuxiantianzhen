@@ -6,9 +6,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asExternalOrderIndexId, asFen, asNotificationId, asOrderId, asPackageId, asProductId, asReviewerAccountId, asSettlementBatchId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
-import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, recordDeadLetter, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
+import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, listTickets, loginOrMergeUser, reconcileWeaverAccount, recordDeadLetter, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
 import { pickNumRecord, pickObjRecord, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
+import { projectSafeTicket } from "../runtime/routes/helpers.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkProduct, mkReview, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
@@ -1917,4 +1918,79 @@ test("BP11-05 (#105): projection scrubs PII value patterns and card-digit runs i
   if (!adminErr.ok) {
     assert.deepEqual(adminErr.details, { okMap: { "TZ-SASA-01": 2, SKU_OK: 3 }, orderId: "ord_ok_105", externalOrderId: "6900123456789012345" });
   }
+});
+
+test("BP12-C1 (#203): admin.listTickets retains alertSeverity ops tickets under role filters, listTickets fails closed without includeInternalAlerts, and projectSafeTicket strips alertSeverity directly", async () => {
+  const h = createHarness({ now: T0 });
+  const wId = (await h.weaver("oid_w_bp12c1_tkt", "auth.login", { phone: "13600002031", nickname: "工单权限织女" })).user._id as string;
+  const bId = (await h.buyer("oid_b_bp12c1_tkt", "auth.login", { phone: "13900002032" }, T0 + 100)).user._id as string;
+
+  const wOwn = await h.weaver<{ _id: string }>("oid_w_bp12c1_tkt", "weaver.submitTicket", { type: "yarn_issue", content: "织女普通工单" }, T0 + 200);
+  const bOwn = await h.buyer<{ _id: string }>("oid_b_bp12c1_tkt", "buyer.submitTicket", { type: "after_sale", content: "买家普通工单" }, T0 + 300);
+
+  const weaverAlert: TicketDoc = {
+    _id: asTicketId("tkt_bp12c1_w_alert"),
+    userId: asUserId(wId),
+    role: "weaver",
+    type: "order_issue",
+    relatedId: "pkg_bp12c1_w",
+    content: "内部高危告警：织女取件异常",
+    photoFileIds: ["cloud://env/tkt/alert.jpg"],
+    voiceFileId: "cloud://env/tkt/alert.mp3",
+    status: "open",
+    reply: "内部跟进中",
+    handlerId: "usr_handler_bp12c1",
+    alertSeverity: "critical",
+    pushClaimedAt: T0 + 500,
+    pushedAt: T0 + 600,
+    version: 1,
+    createdAt: T0 + 1000,
+    updatedAt: T0 + 1000,
+  };
+  const buyerAlert: TicketDoc = {
+    ...weaverAlert,
+    _id: asTicketId("tkt_bp12c1_b_alert"),
+    userId: asUserId(bId),
+    role: "buyer",
+    relatedId: "pkg_bp12c1_b",
+    content: "内部告警：买家退款异常",
+    alertSeverity: "warn",
+  };
+  await putMany(h.db, [
+    [COLLECTIONS.TICKETS, weaverAlert],
+    [COLLECTIONS.TICKETS, buyerAlert],
+  ]);
+
+  // Admin role-scoped queries must retain internal ops alert tickets.
+  const adminWeaverIds = (await h.admin<Array<{ _id: string }>>("admin.listTickets", { role: "weaver" }, T0 + 2000)).map((t) => t._id);
+  const adminWeaverOpenIds = (await h.admin<Array<{ _id: string }>>("admin.listTickets", { role: "weaver", status: "open" }, T0 + 2000)).map((t) => t._id);
+  const adminBuyerIds = (await h.admin<Array<{ _id: string }>>("admin.listTickets", { role: "buyer" }, T0 + 2000)).map((t) => t._id);
+  assert.deepEqual([...adminWeaverIds].sort(), [weaverAlert._id, wOwn._id].sort());
+  assert.deepEqual([...adminWeaverOpenIds].sort(), [weaverAlert._id, wOwn._id].sort());
+  assert.deepEqual([...adminBuyerIds].sort(), [buyerAlert._id, bOwn._id].sort());
+
+  // Non-admin listTickets without role or includeInternalAlerts must fail closed and exclude alerts.
+  const defaultUserIds = (await listTickets(h.db, { userId: wId })).map((t) => t._id);
+  assert.deepEqual(defaultUserIds, [wOwn._id]);
+  assert.deepEqual((await listTickets(h.db, { userId: wId, includeInternalAlerts: false })).map((t) => t._id), [wOwn._id]);
+  assert.deepEqual((await listTickets(h.db, { userId: wId, includeInternalAlerts: true })).map((t) => t._id).sort(), [weaverAlert._id, wOwn._id].sort());
+  await assert.rejects(
+    () => listTickets(h.db, { includeInternalAlerts: "true" as unknown as boolean }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+
+  // Mini-program ticket lists must still exclude internal alerts.
+  assert.deepEqual((await h.weaver<Array<{ _id: string }>>("oid_w_bp12c1_tkt", "weaver.myTickets", {}, T0 + 2000)).map((t) => t._id), [wOwn._id]);
+  assert.deepEqual((await h.buyer<Array<{ _id: string }>>("oid_b_bp12c1_tkt", "buyer.myTickets", {}, T0 + 2000)).map((t) => t._id), [bOwn._id]);
+
+  // Direct DTO strip test: even if an alertSeverity ticket reaches projectSafeTicket, internal fields are removed.
+  const safe = projectSafeTicket(weaverAlert) as unknown as Record<string, unknown>;
+  for (const forbidden of ["alertSeverity", "handlerId", "userId", "role", "pushClaimedAt", "pushedAt", "version"]) {
+    assert.equal(forbidden in safe, false, `projectSafeTicket must strip ${forbidden}`);
+    assert.equal(safe[forbidden], undefined);
+  }
+  assert.deepEqual(
+    [safe._id, safe.type, safe.relatedId, safe.content, safe.voiceFileId, safe.status, safe.reply, safe.photoFileIds],
+    [weaverAlert._id, weaverAlert.type, weaverAlert.relatedId, weaverAlert.content, weaverAlert.voiceFileId, weaverAlert.status, weaverAlert.reply, weaverAlert.photoFileIds],
+  );
 });
