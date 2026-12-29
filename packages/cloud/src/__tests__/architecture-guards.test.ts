@@ -2453,7 +2453,7 @@ test("Architecture guard: PR-20d enforces explicit allowlist projections across 
   for (const bad of [
     { rel: liveAdmin!.rel, content: 'import { pickScalars } from "../projection.ts"; const f = (r) => { const { passwordHash, ...safe } = r; return safe; };' },
     { rel: liveAdmin!.rel, content: liveAdmin!.content.replace("data: projectAdminUser(res)", "data: sanitizeUserForClient(res)") },
-    { rel: liveDispatch!.rel, content: liveDispatch!.content.replace("data: { ...projectDouyinCommit(res),", "data: { ...res,") },
+    { rel: liveDispatch!.rel, content: liveDispatch!.content.replace("return { ...projectDouyinCommit(res),", "return { ...res,") },
     { rel: liveHealth!.rel, content: liveHealth!.content.replace("return projectHealthCheck(await runAdminSystemHealthCheck(", "return (await runAdminSystemHealthCheck(").replace("computeCurrentMonthSalesFen(ctx.db, now, id) }));", "computeCurrentMonthSalesFen(ctx.db, now, id) });") },
   ]) {
     assert.ok(scan([bad]).length >= 1, `expected PR-20d guard violation for ${bad.rel}`);

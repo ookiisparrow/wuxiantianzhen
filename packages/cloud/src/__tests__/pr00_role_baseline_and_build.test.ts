@@ -736,7 +736,7 @@ test("PR-00 baseline: cross-role, unauthenticated, workstation-scope, and IDOR/a
   );
 });
 
-test("PR-00 build & smoke: esbuild cloud bundle stays under 1000 KiB, cold-starts fast, excludes non-runtime modules, and splits all 7 lazy routes", async () => {
+test("PR-00 build & smoke: esbuild cloud bundle stays under 990 KiB, cold-starts fast, excludes non-runtime modules, and splits all 7 lazy routes", async () => {
   const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr00-build-"));
   try {
     const bundle = buildCloudArtifact({ outDir: tmpOutDir, maxColdStartMs: 500 });
@@ -744,7 +744,7 @@ test("PR-00 build & smoke: esbuild cloud bundle stays under 1000 KiB, cold-start
     assert.equal(bundle.ok, true);
     assert.equal(bundle.collections, 30);
     assert.equal(bundle.maxBytes, maxBytes);
-    assert.ok(bundle.totalBytes <= 1000 * 1024, `totalBytes ${bundle.totalBytes} exceeded 1000 KiB`);
+    assert.ok(bundle.totalBytes <= 990 * 1024, `totalBytes ${bundle.totalBytes} exceeded 990 KiB`);
     assert.equal(bundle.headroomBytes, maxBytes - bundle.totalBytes);
 
     const sumDirBytes = bundle.dirBreakdown.reduce((acc: number, row: { bytes: number }) => acc + row.bytes, 0);
