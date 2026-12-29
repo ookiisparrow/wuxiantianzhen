@@ -76,7 +76,7 @@ function readFlagValue(argv, index, flagName) {
 
 function readInlineFlagValue(arg, prefix, flagName) {
   const value = arg.slice(prefix.length);
-  if (value.length === 0 || (flagName === "--base" && value.startsWith("-"))) {
+  if (value.length === 0 || ((flagName === "--base" || flagName === "--head") && value.startsWith("-"))) {
     throw new Error(`Invalid value for ${flagName}`);
   }
   return value;
@@ -172,6 +172,7 @@ export function resolveReviewerRouting(opts = {}) {
 
 const VALUE_FLAG_HANDLERS = new Map([
   ["--base", (opts, value) => { opts.base = value; }],
+  ["--head", (opts, value) => { opts.head = value; }],
   ["--model", (opts, value) => { opts.model = value; opts.reviewerModel = value; }],
   ["--reviewer-model", (opts, value) => { opts.model = value; opts.reviewerModel = value; }],
   ["--high-risk-model", (opts, value) => { opts.highRiskModel = value; }],
@@ -200,6 +201,7 @@ export function parseCliArgs(argv) {
   const opts = {
     cached: false,
     base: null,
+    head: null,
     model: explicitModel,
     reviewerModel: explicitModel,
     highRiskModel: process.env.WXTZ_HIGH_RISK_REVIEWER_MODEL || process.env.AI_REVIEW_HIGH_RISK_MODEL || null,
@@ -245,6 +247,9 @@ export function parseCliArgs(argv) {
 
   if (opts.cached && opts.base !== null) {
     throw new Error("Cannot combine --cached/--staged with --base");
+  }
+  if (opts.head !== null && (opts.cached || opts.base === null)) {
+    throw new Error(opts.cached ? "Cannot combine --cached/--staged with --head" : "Cannot use --head without --base");
   }
 
   return opts;
@@ -567,6 +572,10 @@ export function collectDiffContext(rootDir, opts = {}) {
   if (opts.cached && opts.base !== undefined && opts.base !== null) {
     throw new Error("Cannot combine cached mode with base ref");
   }
+  if (opts.head !== undefined && opts.head !== null) {
+    if (opts.cached) throw new Error("Cannot combine cached mode with head ref");
+    if (opts.base === undefined || opts.base === null) throw new Error("Cannot use --head without --base");
+  }
 
   if (opts.cached) {
     scopeLabel = "staged (--cached)";
@@ -583,21 +592,37 @@ export function collectDiffContext(rootDir, opts = {}) {
     if (!resolvedBase) {
       throw new Error(`Unable to resolve --base commit ref: ${baseRef}`);
     }
-    scopeLabel = `base (${baseRef}...HEAD)`;
-    const baseStat = runGit(rootDir, ["diff", "--name-status", `${resolvedBase}...HEAD`]).trim();
-    const baseDiff = runGit(rootDir, ["diff", "--no-color", `${resolvedBase}...HEAD`]);
-    if (baseStat) summaryParts.push(baseStat);
-    if (baseDiff.trim()) diffEntries.push(...splitDiffIntoFileEntries(baseDiff, 0, null));
+    if (opts.head !== undefined && opts.head !== null) {
+      const headRef = String(opts.head).trim();
+      if (!headRef || headRef.startsWith("-")) {
+        throw new Error(`Invalid --head ref: ${String(opts.head)}`);
+      }
+      const resolvedHead = resolveCommitSha(rootDir, headRef);
+      if (!resolvedHead) {
+        throw new Error(`Unable to resolve --head commit ref: ${headRef}`);
+      }
+      scopeLabel = `base (${baseRef}...${headRef})`;
+      const rangeStat = runGit(rootDir, ["diff", "--name-status", `${resolvedBase}...${resolvedHead}`]).trim();
+      const rangeDiff = runGit(rootDir, ["diff", "--no-color", `${resolvedBase}...${resolvedHead}`]);
+      if (rangeStat) summaryParts.push(rangeStat);
+      if (rangeDiff.trim()) diffEntries.push(...splitDiffIntoFileEntries(rangeDiff, 0, null));
+    } else {
+      scopeLabel = `base (${baseRef}...HEAD)`;
+      const baseStat = runGit(rootDir, ["diff", "--name-status", `${resolvedBase}...HEAD`]).trim();
+      const baseDiff = runGit(rootDir, ["diff", "--no-color", `${resolvedBase}...HEAD`]);
+      if (baseStat) summaryParts.push(baseStat);
+      if (baseDiff.trim()) diffEntries.push(...splitDiffIntoFileEntries(baseDiff, 0, null));
 
-    const dirtyStat = hasGitHead(rootDir) ? runGit(rootDir, ["diff", "--name-status", "HEAD"]).trim() : "";
-    const dirtyDiff = hasGitHead(rootDir) ? runGit(rootDir, ["diff", "--no-color", "HEAD"]) : "";
-    const untracked = collectUntrackedContext(rootDir);
-    if (dirtyStat || untracked.summaryLines.length > 0) {
-      scopeLabel = `base (${baseRef}...HEAD + dirty working tree)`;
-      const wtLines = [dirtyStat, ...untracked.summaryLines].filter(Boolean).join("\n");
-      if (wtLines) summaryParts.push(`# Uncommitted working tree changes\n${wtLines}`);
-      const wtDiff = [dirtyDiff.trim(), ...untracked.diffChunks].filter(Boolean).join("\n");
-      if (wtDiff) diffEntries.push(...splitDiffIntoFileEntries(wtDiff, 1, "Uncommitted working tree diff"));
+      const dirtyStat = hasGitHead(rootDir) ? runGit(rootDir, ["diff", "--name-status", "HEAD"]).trim() : "";
+      const dirtyDiff = hasGitHead(rootDir) ? runGit(rootDir, ["diff", "--no-color", "HEAD"]) : "";
+      const untracked = collectUntrackedContext(rootDir);
+      if (dirtyStat || untracked.summaryLines.length > 0) {
+        scopeLabel = `base (${baseRef}...HEAD + dirty working tree)`;
+        const wtLines = [dirtyStat, ...untracked.summaryLines].filter(Boolean).join("\n");
+        if (wtLines) summaryParts.push(`# Uncommitted working tree changes\n${wtLines}`);
+        const wtDiff = [dirtyDiff.trim(), ...untracked.diffChunks].filter(Boolean).join("\n");
+        if (wtDiff) diffEntries.push(...splitDiffIntoFileEntries(wtDiff, 1, "Uncommitted working tree diff"));
+      }
     }
   } else {
     const headExists = hasGitHead(rootDir);
@@ -918,6 +943,7 @@ function printHelp() {
 Options:
   --cached, --staged         Review staged diff (git diff --cached)
   --base <ref>               Review <ref>...HEAD (plus working tree diff if dirty)
+  --head <ref>               Review <base>...<head> commits only (requires --base)
   --author-vendor <name>     Author vendor for cross-vendor routing (or WXTZ_AUTHOR_VENDOR)
   --reviewer-vendor <name>   Reviewer vendor override (or WXTZ_REVIEWER_VENDOR)
   --reviewer-model <name>    Reviewer model override (or WXTZ_REVIEWER_MODEL / AI_REVIEW_MODEL)
@@ -972,6 +998,7 @@ function main() {
     diffContext = collectDiffContext(rootDir, {
       cached: opts.cached,
       base: opts.base,
+      head: opts.head,
       maxDiffBytes: opts.maxDiffBytes,
     });
   } catch (err) {
@@ -1047,7 +1074,7 @@ function main() {
   }
 
   let receiptSkippedReason = null;
-  if (!opts.cached && verdict.kind === "reviewed") {
+  if (!opts.cached && opts.head === null && verdict.kind === "reviewed") {
     try {
       const postState = computeWorktreeState(rootDir);
       const postBaseCommit = baseRef ? resolveCommitSha(rootDir, baseRef) : null;

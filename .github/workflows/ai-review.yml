@@ -3,13 +3,16 @@ name: AI PR Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
   pull-requests: write
+  checks: write
 
 concurrency:
-  group: ai-review-${{ github.event.pull_request.number }}
+  group: ai-review-${{ github.event_name }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -17,7 +20,7 @@ jobs:
     name: AI PR 自动审查（Advisory）
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && (github.event_name == 'pull_request' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
       - name: Check API key configuration
         id: check-secret
@@ -32,11 +35,40 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Start PR head check run
+        id: start-check
+        if: steps.check-secret.outputs.skip != 'true' && github.event_name == 'pull_request_target'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const head_sha = context.payload.pull_request.head.sha;
+            const details_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const { data } = await github.rest.checks.create({
+              owner,
+              repo,
+              name: "AI PR 自动审查（Advisory）",
+              head_sha,
+              details_url,
+              status: "in_progress",
+              started_at: new Date().toISOString(),
+            });
+            core.setOutput("check_run_id", String(data.id));
+
       - name: Checkout repository
         if: steps.check-secret.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.repository.default_branch || '' }}
+          persist-credentials: false
           fetch-depth: 0
+
+      - name: Fetch PR base and head commits
+        if: steps.check-secret.outputs.skip != 'true'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA"
 
       - name: Setup Node.js (.nvmrc)
         if: steps.check-secret.outputs.skip != 'true'
@@ -49,6 +81,7 @@ jobs:
         run: node scripts/check-stitch-territory.mjs
 
       - name: Run AI PR review
+        id: run-review
         if: steps.check-secret.outputs.skip != 'true'
         continue-on-error: true
         env:
@@ -57,12 +90,13 @@ jobs:
           AI_REVIEW_API_BASE: ${{ vars.AI_REVIEW_API_BASE }}
           AI_REVIEW_API_MODEL: ${{ vars.AI_REVIEW_API_MODEL }}
           AI_REVIEW_API_MAX_TOKENS: ${{ vars.AI_REVIEW_API_MAX_TOKENS }}
+          AI_REVIEW_API_MAX_CHUNKS: ${{ vars.AI_REVIEW_API_MAX_CHUNKS }}
           AI_REVIEW_API_CONCURRENCY: ${{ vars.AI_REVIEW_API_CONCURRENCY }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
         run: |
-          node scripts/ci-ai-review.mjs --base "$PR_BASE_SHA" --advisory --comment-out "$COMMENT_PATH"
+          node scripts/ci-ai-review.mjs --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --advisory --comment-out "$COMMENT_PATH"
           if [ -f "$COMMENT_PATH" ]; then
             cat "$COMMENT_PATH" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -98,3 +132,19 @@ jobs:
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
               core.info(`Created AI review comment on PR #${issue_number}`);
             }
+
+      - name: Complete PR head check run
+        if: always() && steps.start-check.outputs.check_run_id != ''
+        uses: actions/github-script@v7
+        env:
+          CHECK_RUN_ID: ${{ steps.start-check.outputs.check_run_id }}
+          REVIEW_OUTCOME: ${{ steps.run-review.outcome }}
+        with:
+          script: |
+            await github.rest.checks.update({
+              ...context.repo,
+              check_run_id: Number(process.env.CHECK_RUN_ID),
+              status: "completed",
+              completed_at: new Date().toISOString(),
+              conclusion: process.env.REVIEW_OUTCOME === "success" ? "success" : "failure",
+            });
