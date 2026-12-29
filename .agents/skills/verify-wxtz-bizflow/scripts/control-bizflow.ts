@@ -1208,11 +1208,13 @@ async function cmdCleanup(args: ParsedArgs): Promise<void> {
   const closeAdminViaUse = await runEgoBrowserScript<{ closed: boolean }>(
     `const fs = await import("node:fs");
 let closed = true;
-try { const t = await useTaskSpace(${JSON.stringify(egoSpaces.admin)}); await t.finish({ keep: [] }); } catch { closed = true; }
+try { const t = await useTaskSpace(${JSON.stringify(egoSpaces.admin)}); await t.finish({ keep: [] }); } catch { closed = false; }
 fs.writeFileSync(OUT_FILE, JSON.stringify({ closed }), "utf8");`,
     { childEnv: egoEnv, timeoutMs: 15_000 },
-  ).catch(() => ({ ok: false }));
-  const closedAdmin = closeAdminViaUse.ok ? { closed: true, detail: `Finished '${egoSpaces.admin}' via useTaskSpace` } : await closeDedicatedEgoSpace(egoSpaces.admin, undefined, egoEnv).catch((e) => ({ closed: false, detail: String(e) }));
+  ).catch(() => ({ ok: false, data: undefined }));
+  const closedAdmin = closeAdminViaUse.ok && closeAdminViaUse.data?.closed === true
+    ? { closed: true, detail: `Finished '${egoSpaces.admin}' via useTaskSpace` }
+    : await closeDedicatedEgoSpace(egoSpaces.admin, undefined, egoEnv).catch((e) => ({ closed: false, detail: String(e) }));
   const closedTwin = await closeDedicatedEgoSpace(egoSpaces.twin, egoSpaces.twin, egoEnv).catch((e) => ({ closed: false, detail: String(e) }));
 
   if (fs.existsSync(paths.baseDir)) fs.rmSync(paths.baseDir, { recursive: true, force: true });

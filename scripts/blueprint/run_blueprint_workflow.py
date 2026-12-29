@@ -288,27 +288,34 @@ def _check_run_budget(
     max_wall: int,
     max_tok: int,
 ) -> tuple[dict[str, Any] | None, int, int]:
-    elapsed_seconds = time.monotonic() - run_started_at
+    elapsed_seconds = max(0.0, time.monotonic() - run_started_at)
+    elapsed_int = int(elapsed_seconds)
     spent_tokens = int((tokens_used() or {}).get("total_tokens", 0))
     remaining_wall = int(max_wall - elapsed_seconds)
     remaining_tokens = max_tok - spent_tokens
-    if remaining_wall < MIN_WAVE_WALL_SECONDS or remaining_tokens < MIN_WAVE_TOKENS:
+    wall_floor = min(MIN_WAVE_WALL_SECONDS, max_wall) if elapsed_int == 0 and max_wall > 0 else MIN_WAVE_WALL_SECONDS
+    token_floor = min(MIN_WAVE_TOKENS, max_tok) if spent_tokens == 0 and max_tok > 0 else MIN_WAVE_TOKENS
+    wall_exhausted = max_wall <= 0 or (max_wall - elapsed_int) < wall_floor or remaining_wall <= 0
+    tokens_exhausted = max_tok <= 0 or remaining_tokens <= 0 or remaining_tokens < token_floor
+    if wall_exhausted or tokens_exhausted:
         return (
             {
                 "stop": True,
                 "code": "RUN_BUDGET_REACHED",
                 "reason": (
                     f"已达整轮预算下限/上限（剩余 {remaining_tokens} tokens / {remaining_wall}s，"
-                    f"已用 {spent_tokens} / {max_tok} tokens，{int(elapsed_seconds)}s / {max_wall}s），"
+                    f"已用 {spent_tokens} / {max_tok} tokens，{elapsed_int}s / {max_wall}s），"
                     "安全收尾不中断已完成记账。"
                 ),
                 "details": {
                     "spentTokens": spent_tokens,
                     "maxTotalTokens": max_tok,
-                    "elapsedSeconds": int(elapsed_seconds),
+                    "elapsedSeconds": elapsed_int,
                     "maxWallSeconds": max_wall,
                     "remainingTokens": remaining_tokens,
                     "remainingWallSeconds": remaining_wall,
+                    "minWaveWallSeconds": wall_floor,
+                    "minWaveTokens": token_floor,
                 },
             },
             max(0, remaining_wall),

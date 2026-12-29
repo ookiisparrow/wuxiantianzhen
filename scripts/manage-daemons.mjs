@@ -284,6 +284,43 @@ function setReadOnlyRecursive(dir, readOnly) {
   }
 }
 
+export const RELEASE_READY_MARKER = ".wxtz-release-ready";
+
+export function isWorkstationReleaseReady(releaseDir) {
+  if (!releaseDir || !fs.existsSync(path.join(releaseDir, RELEASE_READY_MARKER))) return false;
+  const scopeDir = path.join(releaseDir, "node_modules", "@wxtz");
+  try {
+    if (!fs.statSync(scopeDir).isDirectory()) return false;
+    const entries = fs.readdirSync(scopeDir);
+    if (entries.length === 0) return false;
+    const expected = ["shared", "workstation"].filter((pkg) => fs.existsSync(path.join(releaseDir, "packages", pkg)));
+    const required = expected.length > 0 ? expected : entries;
+    return required.every((name) => {
+      const linkPath = path.join(scopeDir, name);
+      try {
+        return fs.lstatSync(linkPath).isSymbolicLink() && fs.existsSync(linkPath);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+function forceRemoveWorktree(repoRoot, dir, runCmd) {
+  setReadOnlyRecursive(path.join(dir, "packages"), false);
+  setReadOnlyRecursive(path.join(dir, "scripts"), false);
+  try {
+    runCmd("git", ["worktree", "remove", "--force", dir], repoRoot);
+  } catch {
+    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      runCmd("git", ["worktree", "prune"], repoRoot);
+    } catch {}
+  }
+}
+
 function pruneOldWorkstationReleases({ repoRoot, releasesDir, protectedPaths, keep = 5, runCmd }) {
   if (!fs.existsSync(releasesDir)) return [];
   const entries = fs.readdirSync(releasesDir, { withFileTypes: true })
@@ -301,13 +338,7 @@ function pruneOldWorkstationReleases({ repoRoot, releasesDir, protectedPaths, ke
   const pruned = [];
   for (const e of entries) {
     if (keepSet.has(e.abs)) continue;
-    setReadOnlyRecursive(path.join(e.abs, "packages"), false);
-    setReadOnlyRecursive(path.join(e.abs, "scripts"), false);
-    try {
-      runCmd("git", ["worktree", "remove", "--force", e.abs], repoRoot);
-    } catch {
-      fs.rmSync(e.abs, { recursive: true, force: true });
-    }
+    forceRemoveWorktree(repoRoot, e.abs, runCmd);
     pruned.push(e.name);
   }
   return pruned;
@@ -351,16 +382,23 @@ export async function deployWorkstationRelease(opts = {}) {
   }
 
   fs.mkdirSync(releasesDir, { recursive: true });
+  const releaseExists = fs.existsSync(releaseDir);
+  if (releaseExists && !isWorkstationReleaseReady(releaseDir)) {
+    forceRemoveWorktree(repoRoot, releaseDir, runCmd);
+  }
   if (!fs.existsSync(releaseDir)) {
     try {
       runCmd("git", ["worktree", "add", "--detach", releaseDir, fullSha], repoRoot);
       runCmd(nodeBin, [path.join(releaseDir, "scripts", "link-workspaces.mjs")], releaseDir);
       setReadOnlyRecursive(path.join(releaseDir, "packages"), true);
       setReadOnlyRecursive(path.join(releaseDir, "scripts"), true);
+      fs.writeFileSync(
+        path.join(releaseDir, RELEASE_READY_MARKER),
+        `${JSON.stringify({ releaseId, gitSha: fullSha, readyAt: new Date().toISOString() })}\n`,
+        "utf8",
+      );
     } catch (err) {
-      setReadOnlyRecursive(path.join(releaseDir, "packages"), false);
-      setReadOnlyRecursive(path.join(releaseDir, "scripts"), false);
-      try { runCmd("git", ["worktree", "remove", "--force", releaseDir], repoRoot); } catch { fs.rmSync(releaseDir, { recursive: true, force: true }); }
+      forceRemoveWorktree(repoRoot, releaseDir, runCmd);
       throw err;
     }
   }

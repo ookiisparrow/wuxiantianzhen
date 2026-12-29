@@ -63,7 +63,7 @@ def default_command_runner(cmd: list[str], cwd: Path) -> CmdResult:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -206,21 +206,22 @@ def _check_wall_budget(session: dict[str, Any], default_max_wall: int) -> dict[s
     started = _parse_iso_utc(session.get("startedAt"))
     if started is None:
         return None
-    elapsed = int((datetime.now(timezone.utc) - started).total_seconds())
+    elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
     remaining = max_wall - elapsed
-    if elapsed >= max_wall or remaining < MIN_WAVE_WALL_SECONDS:
+    effective_floor = min(MIN_WAVE_WALL_SECONDS, max_wall) if elapsed == 0 and max_wall > 0 else MIN_WAVE_WALL_SECONDS
+    if max_wall <= 0 or elapsed >= max_wall or remaining < effective_floor:
         return {
             "stop": True,
             "code": "RUN_BUDGET_REACHED",
             "reason": (
                 f"已达整轮墙钟预算上限或不足以安全开新波（已用 {elapsed}s / {max_wall}s，"
-                f"剩余 {max(0, remaining)}s < 最小波次预留 {MIN_WAVE_WALL_SECONDS}s），安全收尾不中断已完成记账。"
+                f"剩余 {max(0, remaining)}s < 最小波次预留 {effective_floor}s），安全收尾不中断已完成记账。"
             ),
             "details": {
                 "elapsedSeconds": elapsed,
                 "remainingSeconds": max(0, remaining),
                 "maxWallSeconds": max_wall,
-                "minWaveWallSeconds": MIN_WAVE_WALL_SECONDS,
+                "minWaveWallSeconds": effective_floor,
             },
         }
     return None

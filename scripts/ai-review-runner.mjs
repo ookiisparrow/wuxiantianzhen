@@ -41,11 +41,11 @@ export function parseDurationMs(raw, fallbackMs = 180_000) {
   }
   const text = String(raw ?? "").trim().toLowerCase();
   if (!text) return fallbackMs;
-  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/.exec(text);
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)$/.exec(text);
   if (!match) return fallbackMs;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value <= 0) return fallbackMs;
-  const unit = match[2] ?? "s";
+  const unit = match[2];
   const multiplier = unit === "ms" ? 1 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 1_000;
   return Math.max(1_000, Math.round(value * multiplier));
 }
@@ -142,6 +142,8 @@ export function buildClaudeChildEnv(env = process.env) {
   const allowApiKey = String(env?.AI_REVIEW_CLAUDE_ALLOW_API_KEY ?? "").trim() === "1";
   if (!allowApiKey) {
     delete childEnv.ANTHROPIC_API_KEY;
+    delete childEnv.ANTHROPIC_AUTH_TOKEN;
+    delete childEnv.ANTHROPIC_BASE_URL;
   }
   return childEnv;
 }

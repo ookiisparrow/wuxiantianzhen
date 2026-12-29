@@ -179,19 +179,32 @@ test("buildClaudeCliArgs and buildClaudeChildEnv enforce subscription OAuth cont
     PATH: "/usr/bin",
     CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
     ANTHROPIC_API_KEY: "sk-ant-should-be-stripped",
+    ANTHROPIC_AUTH_TOKEN: "tok-should-be-stripped",
+    ANTHROPIC_BASE_URL: "https://proxy.example.com",
   });
   assert.equal(oauthEnv.CLAUDE_CODE_OAUTH_TOKEN, "oauth-secret");
   assert.equal("ANTHROPIC_API_KEY" in oauthEnv, false);
+  assert.equal("ANTHROPIC_AUTH_TOKEN" in oauthEnv, false);
+  assert.equal("ANTHROPIC_BASE_URL" in oauthEnv, false);
 
   const apiKeyAllowedEnv = runner.buildClaudeChildEnv({
     AI_REVIEW_CLAUDE_ALLOW_API_KEY: "1",
     ANTHROPIC_API_KEY: "sk-ant-explicit",
+    ANTHROPIC_AUTH_TOKEN: "tok-explicit",
+    ANTHROPIC_BASE_URL: "https://proxy.example.com",
   });
   assert.equal(apiKeyAllowedEnv.ANTHROPIC_API_KEY, "sk-ant-explicit");
+  assert.equal(apiKeyAllowedEnv.ANTHROPIC_AUTH_TOKEN, "tok-explicit");
+  assert.equal(apiKeyAllowedEnv.ANTHROPIC_BASE_URL, "https://proxy.example.com");
 
+  assert.equal(runner.parseDurationMs(180_000), 180_000);
   assert.equal(runner.parseDurationMs("180s"), 180_000);
   assert.equal(runner.parseDurationMs("3m"), 180_000);
+  assert.equal(runner.parseDurationMs("1h"), 3_600_000);
   assert.equal(runner.parseDurationMs("2500ms"), 2_500);
+  assert.equal(runner.parseDurationMs("180000"), 180_000);
+  assert.equal(runner.parseDurationMs("180", 60_000), 60_000);
+  assert.equal(runner.parseDurationMs("180000", 45_000), 45_000);
 });
 
 test("evaluateClaudeReviewOutput parses valid envelopes and fails closed on errors, timeouts, and non-Claude models", async () => {

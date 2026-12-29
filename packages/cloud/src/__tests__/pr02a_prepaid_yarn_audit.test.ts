@@ -105,6 +105,8 @@ test("extractDocsFromTcbOutput decodes stringified docs, rejects error envelopes
       return true;
     },
   );
+  assert.throws(() => extractDocsFromTcbOutput(""), /Empty TCB output \(bytes=0\)/);
+  assert.throws(() => extractDocsFromTcbOutput("   \n\t  "), /Empty TCB output \(bytes=0\)/);
 });
 
 test("loadPrepaidYarnPrecheckFromDbJson supports collections wrapper and rejects missing config collection", () => {

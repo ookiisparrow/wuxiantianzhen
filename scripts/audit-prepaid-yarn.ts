@@ -107,7 +107,9 @@ function decodeDocArrayStrict(arr: readonly unknown[], rawBytes: number): Record
 export function extractDocsFromTcbOutput(rawOut: string): Record<string, unknown>[] {
   const trimmed = rawOut.trim();
   const rawBytes = Buffer.byteLength(trimmed, "utf8");
-  if (!trimmed) return [];
+  if (!trimmed) {
+    throw new Error(`Empty TCB output (bytes=${rawBytes})`);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
