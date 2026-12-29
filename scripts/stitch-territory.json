@@ -10,7 +10,6 @@
     "stitch/pr-assets"
   ],
   "allowedExactPaths": [
-    "packages/admin/index.html",
     "packages/mp-weaver/app.wxss",
     "packages/mp-weaver/utils/format.ts",
     "packages/mp-weaver/utils/pageKit.ts",
@@ -27,6 +26,8 @@
     "packages/mp-buyer/__tests__/"
   ],
   "deniedExactPaths": [
+    "packages/admin/index.html",
+    "packages/admin/src/f3b3Core.js",
     "packages/admin/src/safeHtml.js",
     "packages/admin/src/safeHtml.d.ts",
     "packages/admin/src/workstationClient.js",

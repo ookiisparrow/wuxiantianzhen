@@ -186,8 +186,9 @@ test("Gate-0 stitch territory evaluator enforces identity binding, allowlist, im
   assert.equal(modTest.ok, false);
   assert.ok(modTest.violations.some((v) => v.rule === "existing-test-immutable"));
 
-  // Embedded admin security/bridge files are outside Territory S
   for (const denied of [
+    "packages/admin/index.html",
+    "packages/admin/src/f3b3Core.js",
     "packages/admin/src/safeHtml.js",
     "packages/admin/src/workstationClient.js",
     "packages/admin/src/controllers/workstationBridgeController.js",
@@ -509,6 +510,182 @@ test("directory-boundary prefix matching, counterpart denials, and rename numsta
     assert.equal(files[0].filename, "packages/admin/src/views/b.js");
     assert.equal(files[0].additions, 10);
     assert.equal(files[0].deletions, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 0 rejects 120000 Git symlinks and handles missing entry.patch via local Git blob fallback or missing-patch-fail-closed", () => {
+  const config = loadStitchTerritoryConfig(ROOT);
+
+  const directSymlink = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "fix(admin): sneak symlink",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/sneak-symlink",
+    files: [
+      {
+        filename: "packages/admin/src/views/link.js",
+        status: "added",
+        mode: "120000",
+        additions: 1,
+        deletions: 0,
+        patch: "+../../safeHtml.js",
+      },
+    ],
+    config,
+  });
+  assert.equal(directSymlink.ok, false);
+  assert.ok(directSymlink.violations.some((v) => v.rule === "symlink-disallowed"));
+
+  const missingPatchNoBlob = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "fix(admin): large patchless edit",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/missing-patch",
+    files: [
+      {
+        filename: "packages/admin/src/views/settingsViews.js",
+        status: "modified",
+        additions: 15,
+        deletions: 0,
+      },
+    ],
+    config,
+  });
+  assert.equal(missingPatchNoBlob.ok, false);
+  assert.ok(missingPatchNoBlob.violations.some((v) => v.rule === "missing-patch-fail-closed"));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-stitch-symlink-blob-"));
+  try {
+    const git = (...args) => execFileSync("git", args, { cwd: tmpDir, encoding: "utf8" }).trim();
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    fs.mkdirSync(path.join(tmpDir, "packages/admin/src/views"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "packages/admin/src/views/clean.js"), "export const v = 1;\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "base");
+    const baseSha = git("rev-parse", "HEAD");
+
+    git("checkout", "-b", "stitch/typechange-symlink");
+    fs.unlinkSync(path.join(tmpDir, "packages/admin/src/views/clean.js"));
+    fs.symlinkSync("../../../../package.json", path.join(tmpDir, "packages/admin/src/views/clean.js"));
+    git("add", ".");
+    git("commit", "-m", "replace with symlink");
+    const symHead = git("rev-parse", "HEAD");
+    const symFiles = territoryMod.buildFilesFromGitRange(tmpDir, baseSha, symHead);
+    assert.equal(symFiles.length, 1);
+    assert.equal(symFiles[0].mode, "120000");
+    const symEval = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: symHead,
+      title: "fix(admin): symlink",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/typechange-symlink",
+      files: symFiles,
+      config,
+    });
+    assert.equal(symEval.ok, false);
+    assert.ok(symEval.violations.some((v) => v.rule === "symlink-disallowed"));
+
+    git("checkout", "-b", "stitch/clean-blob", baseSha);
+    fs.writeFileSync(path.join(tmpDir, "packages/admin/src/views/clean.js"), "export const v = 2;\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "clean edit");
+    const cleanHead = git("rev-parse", "HEAD");
+    const cleanFallback = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: cleanHead,
+      title: "fix(admin): clean blob fallback",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/clean-blob",
+      files: [
+        {
+          filename: "packages/admin/src/views/clean.js",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "",
+        },
+      ],
+      config,
+    });
+    assert.equal(cleanFallback.ok, true, JSON.stringify(cleanFallback));
+
+    git("checkout", "-b", "stitch/dirty-blob", baseSha);
+    fs.writeFileSync(
+      path.join(tmpDir, "packages/admin/src/views/clean.js"),
+      "// oxlint-disable-next-line\nexport const v = /** @type {any} */ (2);\n// @ts-ignore\n",
+      "utf8",
+    );
+    git("add", ".");
+    git("commit", "-m", "hidden suppressions");
+    const dirtyHead = git("rev-parse", "HEAD");
+    const dirtyFallback = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: dirtyHead,
+      title: "fix(admin): hidden suppressions",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/dirty-blob",
+      files: [
+        {
+          filename: "packages/admin/src/views/clean.js",
+          status: "modified",
+          additions: 3,
+          deletions: 1,
+        },
+      ],
+      config,
+    });
+    assert.equal(dirtyFallback.ok, false);
+    const hitRules = new Set(dirtyFallback.violations.map((v) => v.rule));
+    assert.ok(hitRules.has("forbidden-lint-suppression"));
+    assert.ok(hitRules.has("forbidden-ts-suppression"));
+
+    const pureRenameZeroLines = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: dirtyHead,
+      title: "refactor(admin): pure zero-line rename",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/pure-rename",
+      files: [
+        {
+          filename: "packages/admin/src/views/clean.js",
+          previous_filename: "packages/admin/src/views/oldClean.js",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          patch: "",
+        },
+      ],
+      config,
+    });
+    assert.equal(pureRenameZeroLines.ok, true, JSON.stringify(pureRenameZeroLines));
+
+    git("checkout", "-b", "stitch/bracket-path", baseSha);
+    fs.writeFileSync(path.join(tmpDir, "packages/admin/src/views/[id].js"), "export const routeId = 1;\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "add bracket filename");
+    const bracketHead = git("rev-parse", "HEAD");
+    const bracketFallback = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: bracketHead,
+      title: "feat(admin): bracket route view",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/bracket-path",
+      files: [
+        {
+          filename: "packages/admin/src/views/[id].js",
+          status: "added",
+          additions: 1,
+          deletions: 0,
+          patch: "",
+        },
+      ],
+      config,
+    });
+    assert.equal(bracketFallback.ok, true, JSON.stringify(bracketFallback));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

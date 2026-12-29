@@ -207,14 +207,15 @@ test("runCiAiReview fails closed on API error and redacts secrets from errors an
   assert.match(comment, /<!-- wxtz-ci-ai-review -->/);
 });
 
-test("ai-review.yml workflow stages parallel workflow_run (Verify requested) safely without checking out PR code and never logs secrets", () => {
+test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + OWNER issue_comment isolation without checking out PR code", async () => {
   const yaml = fs.readFileSync(WORKFLOW_FILE, "utf8");
   for (const pattern of [
-    /^\s*pull_request:/m,
     /^\s*workflow_run:/m,
+    /^\s*issue_comment:/m,
     /-\s*Verify\b/,
     /-\s*requested\b/,
-    /github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
+    /github\.event_name\s*==\s*'workflow_run'\s*&&\s*github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*&&\s*github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
+    /github\.event_name\s*==\s*'issue_comment'\s*&&\s*github\.event\.issue\.pull_request\s*&&\s*github\.event\.comment\.author_association\s*==\s*'OWNER'\s*&&\s*contains\(github\.event\.comment\.body,\s*'\/wxtz-arbitrate'\)/,
     /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.workflow_run\.head_branch\s*\|\|\s*github\.event\.issue\.number\s*\|\|\s*github\.event\.pull_request\.number\s*\|\|\s*github\.run_id\s*\}\}/,
     /cancel-in-progress:\s*\$\{\{\s*github\.event_name\s*!=\s*'issue_comment'\s*\}\}/,
     /contents:\s*read/,
@@ -222,6 +223,7 @@ test("ai-review.yml workflow stages parallel workflow_run (Verify requested) saf
     /checks:\s*write/,
     /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/,
     /persist-credentials:\s*false/,
+    /fetch-depth:\s*0/,
     /git fetch --no-tags origin "\$PR_BASE_SHA" "\$PR_HEAD_SHA"/,
     /node scripts\/check-stitch-territory\.mjs --author "\$PR_AUTHOR" --head-ref "\$PR_HEAD_REF" --title "\$PR_TITLE" --base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA"/,
     /github\.rest\.checks\.create/,
@@ -231,15 +233,226 @@ test("ai-review.yml workflow stages parallel workflow_run (Verify requested) saf
     /AI_REVIEW_API_MAX_TOKENS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_TOKENS\s*\}\}/,
     /AI_REVIEW_API_MAX_CHUNKS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_CHUNKS\s*\}\}/,
     /AI_REVIEW_API_CONCURRENCY:\s*\$\{\{\s*vars\.AI_REVIEW_API_CONCURRENCY\s*\}\}/,
-    /--base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA" --advisory/,
+    /--base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA" --comments-in "\$COMMENTS_PATH" --comment-out "\$COMMENT_PATH"/,
+    /--arbitrate-only --head "\$PR_HEAD_SHA" --expected-state-sha256 "\$EXPECTED_STATE_SHA256" --comments-in "\$COMMENTS_PATH" --comment-out "\$COMMENT_PATH"/,
     /skip=true/,
     /<!-- wxtz-ci-ai-review -->/,
   ]) {
     assert.match(yaml, pattern);
   }
-  assert.doesNotMatch(yaml, /^\s*pull_request_target:/m);
+  assert.doesNotMatch(yaml, /^\s*pull_request:\s*$/m);
+  assert.doesNotMatch(yaml, /^\s*pull_request_target:\s*$/m);
+  assert.doesNotMatch(yaml, /continue-on-error:\s*true/);
+  assert.doesNotMatch(yaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/);
   assert.doesNotMatch(yaml, /echo\s+.*\$(\{)?(DEEPSEEK|AI_REVIEW)_API_KEY\b/);
   assert.doesNotMatch(yaml, /printenv\s+.*API_KEY/);
+  const arbIdx = yaml.indexOf("- name: Evaluate Owner arbitration");
+  assert.ok(arbIdx >= 0, "Expected Evaluate Owner arbitration step in ai-review.yml");
+  const postIdx = yaml.indexOf("- name: Post or update PR comment", arbIdx);
+  assert.ok(postIdx > arbIdx, "Expected Post or update PR comment step after arbitration step");
+  assert.doesNotMatch(yaml.slice(arbIdx, postIdx), /DEEPSEEK_API_KEY|AI_REVIEW_API_KEY/);
+
+  const startStepIdx = yaml.indexOf("id: start-check");
+  const nextStepIdx = yaml.indexOf("- name: Checkout trusted default branch", startStepIdx);
+  const startStepBlock = yaml.slice(startStepIdx, nextStepIdx);
+  const scriptMarker = "script: |\n";
+  const scriptStart = startStepBlock.indexOf(scriptMarker);
+  assert.ok(scriptStart >= 0, "Expected start-check script block in ai-review.yml");
+  const scriptBody = startStepBlock
+    .slice(scriptStart + scriptMarker.length)
+    .split("\n")
+    .map((line) => (line.startsWith("            ") ? line.slice(12) : line))
+    .join("\n");
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runStartCheck = new AsyncFunction("github", "context", "core", "require", scriptBody);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-start-check-"));
+  const prevCommentsPath = process.env.COMMENTS_PATH;
+  try {
+    const commentsOut = path.join(tmpDir, "comments.json");
+    process.env.COMMENTS_PATH = commentsOut;
+
+    const invokeStartCheck = async ({
+      eventName,
+      payload,
+      getPr,
+      listPrs = [],
+      comments = [],
+      existingChecks = [],
+    }) => {
+      const outputs = {};
+      const createdChecks = [];
+      const updatedChecks = [];
+      const github = {
+        paginate: async () => comments,
+        rest: {
+          pulls: {
+            get: async ({ pull_number }) => {
+              if (typeof getPr === "function") return { data: getPr(pull_number) };
+              if (!getPr) throw new Error("not found");
+              return { data: getPr };
+            },
+            list: async () => ({ data: listPrs }),
+          },
+          issues: { listComments: {} },
+          checks: {
+            listForRef: async () => ({ data: { check_runs: existingChecks } }),
+            create: async (params) => {
+              createdChecks.push(params);
+              return { data: { id: 98765 } };
+            },
+            update: async (params) => {
+              updatedChecks.push(params);
+              return { data: { id: params.check_run_id } };
+            },
+          },
+        },
+      };
+      const context = {
+        repo: { owner: "ookiisparrow", repo: "wuxiantianzhen" },
+        eventName,
+        serverUrl: "https://github.com",
+        runId: 777,
+        payload,
+      };
+      const core = {
+        info: () => {},
+        setOutput: (k, v) => {
+          outputs[k] = v;
+        },
+      };
+      await runStartCheck(github, context, core, (modName) => {
+        if (modName === "node:fs") return fs;
+        throw new Error(`Unexpected require: ${modName}`);
+      });
+      return { outputs, createdChecks, updatedChecks };
+    };
+
+    const samplePr = (overrides = {}) => ({
+      number: 251,
+      state: "open",
+      draft: true,
+      title: "feat(ci): draft allowed\non workflow_run",
+      user: { login: "ookiisparrow" },
+      base: { sha: "b".repeat(40) },
+      head: {
+        sha: "a".repeat(40),
+        ref: "feat/bp13-03",
+        repo: { fork: false, full_name: "ookiisparrow/wuxiantianzhen" },
+      },
+      ...overrides,
+    });
+
+    const draftOk = await invokeStartCheck({
+      eventName: "workflow_run",
+      payload: { workflow_run: { head_sha: "a".repeat(40), head_branch: "feat/bp13-03", pull_requests: [{ number: 251 }] } },
+      getPr: samplePr({ draft: true }),
+      comments: [{ id: 1, body: "hi" }],
+    });
+    assert.equal(draftOk.outputs.skip_no_pr, "false");
+    assert.equal(draftOk.outputs.pr_number, "251");
+    assert.equal(draftOk.outputs.pr_head_sha, "a".repeat(40));
+    assert.equal(draftOk.outputs.pr_title, "feat(ci): draft allowed on workflow_run");
+    assert.equal(draftOk.outputs.check_run_id, "98765");
+    assert.equal(draftOk.createdChecks.length, 1);
+    assert.equal(draftOk.createdChecks[0].head_sha, "a".repeat(40));
+    assert.equal(JSON.parse(fs.readFileSync(commentsOut, "utf8")).length, 1);
+
+    const fallbackOk = await invokeStartCheck({
+      eventName: "workflow_run",
+      payload: { workflow_run: { head_sha: "c".repeat(40), head_branch: "feat/fallback", pull_requests: [] } },
+      getPr: null,
+      listPrs: [
+        samplePr({ number: 260, head: { sha: "d".repeat(40), ref: "feat/fallback", repo: { fork: false, full_name: "ookiisparrow/wuxiantianzhen" } } }),
+        samplePr({ number: 261, head: { sha: "c".repeat(40), ref: "feat/fallback", repo: { fork: false, full_name: "ookiisparrow/wuxiantianzhen" } } }),
+      ],
+    });
+    assert.equal(fallbackOk.outputs.skip_no_pr, "false");
+    assert.equal(fallbackOk.outputs.pr_number, "261");
+    assert.equal(fallbackOk.outputs.pr_head_sha, "c".repeat(40));
+
+    const forkSkip = await invokeStartCheck({
+      eventName: "workflow_run",
+      payload: { workflow_run: { head_sha: "a".repeat(40), head_branch: "feat/fork", pull_requests: [{ number: 270 }] } },
+      getPr: samplePr({
+        number: 270,
+        head: { sha: "a".repeat(40), ref: "feat/fork", repo: { fork: true, full_name: "attacker/wuxiantianzhen" } },
+      }),
+    });
+    assert.equal(forkSkip.outputs.skip_no_pr, "true");
+    assert.equal(forkSkip.createdChecks.length, 0);
+
+    const closedSkip = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: {
+        issue: { number: 271 },
+        comment: { body: `/wxtz-arbitrate head_sha=${"a".repeat(40)} finding_id=F-12345678` },
+      },
+      getPr: samplePr({ number: 271, state: "closed" }),
+    });
+    assert.equal(closedSkip.outputs.skip_no_pr, "true");
+    assert.equal(closedSkip.createdChecks.length, 0);
+    assert.equal(closedSkip.updatedChecks.length, 0);
+
+    const proseMentionSkip = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: {
+        issue: { number: 272 },
+        comment: { body: "Discussion note: see `/wxtz-arbitrate` docs\n```\n/wxtz-arbitrate head_sha=...\n```" },
+      },
+      getPr: samplePr({ number: 272, draft: false }),
+    });
+    assert.equal(proseMentionSkip.outputs.skip_no_pr, "true");
+    assert.equal(proseMentionSkip.createdChecks.length, 0);
+    assert.equal(proseMentionSkip.updatedChecks.length, 0);
+
+    const staleCommentOnGreenSkip = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: {
+        issue: { number: 272 },
+        comment: { body: `/wxtz-arbitrate head_sha=${"e".repeat(40)} finding_id=F-12345678` },
+      },
+      getPr: samplePr({ number: 272, draft: false }),
+      existingChecks: [
+        {
+          id: 54321,
+          conclusion: "success",
+          app: { slug: "github-actions" },
+          external_id: `wxtz-ai-review-state:${"f".repeat(64)}`,
+        },
+      ],
+    });
+    assert.equal(staleCommentOnGreenSkip.outputs.skip_no_pr, "true");
+    assert.equal(staleCommentOnGreenSkip.updatedChecks.length, 0);
+
+    const issueCommentOk = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: {
+        issue: { number: 272 },
+        comment: { body: `/wxtz-arbitrate head_sha=${"a".repeat(40)} finding_id=F-12345678` },
+      },
+      getPr: samplePr({ number: 272, draft: false }),
+      existingChecks: [
+        {
+          id: 54321,
+          conclusion: "failure",
+          app: { slug: "github-actions" },
+          external_id: `wxtz-ai-review-state:${"f".repeat(64)}`,
+        },
+      ],
+    });
+    assert.equal(issueCommentOk.outputs.skip_no_pr, "false");
+    assert.equal(issueCommentOk.outputs.pr_number, "272");
+    assert.equal(issueCommentOk.outputs.check_run_id, "54321");
+    assert.equal(issueCommentOk.outputs.prior_conclusion, "failure");
+    assert.equal(issueCommentOk.outputs.expected_state_sha256, "f".repeat(64));
+    assert.equal(issueCommentOk.createdChecks.length, 0);
+    assert.equal(issueCommentOk.updatedChecks.length, 0);
+  } finally {
+    if (prevCommentsPath === undefined) delete process.env.COMMENTS_PATH;
+    else process.env.COMMENTS_PATH = prevCommentsPath;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("DEFAULT_MAX_CHUNKS is 32, parseCiReviewArgs honors AI_REVIEW_API_MAX_CHUNKS and --head, and collectDiffContext diffs commits without dirty tree", async () => {
@@ -438,6 +651,45 @@ test("parseCiReviewArgs uses smaller default chunk bytes for reasoning models an
     { model: "deepseek-reasoner", maxTokens: 16384 },
     { model: "deepseek-chat", maxTokens: 4096 },
   ]);
+
+  const partialJsonCalls = [];
+  const partialVerdict = await mod.runCiAiReview(makeDiffContext(1), {
+    apiKey: "sk-fallback-partial-555",
+    apiBase: "https://api.deepseek.com/v1",
+    model: "deepseek-reasoner",
+    async fetchImpl(_url, init) {
+      const body = JSON.parse(init.body);
+      partialJsonCalls.push(body);
+      if (partialJsonCalls.length <= 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "length",
+                message: { reasoning_content: "long trace", content: '{"summary":"cut mid-str' },
+              },
+            ],
+            usage: { prompt_tokens: 400, completion_tokens: 32768, completion_tokens_details: { reasoning_tokens: 32598 } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ summary: "chat fallback ok", findings: [] }) } }],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(partialVerdict.kind, "reviewed");
+  assert.equal(partialVerdict.status, "pass");
+  assert.equal(partialVerdict.meta.model, "deepseek-chat");
+  assert.equal(partialJsonCalls.length, 3);
+  assert.equal(partialJsonCalls[0].max_tokens, 16384);
+  assert.equal(partialJsonCalls[1].max_tokens, 32768);
+  assert.equal(partialJsonCalls[1].messages.some((m) => m.role === "assistant"), false);
+  assert.equal(partialJsonCalls[2].model, "deepseek-chat");
 });
 
 test("runCiAiReview executes chunks with bounded concurrency, preserves deterministic order, and fails closed on chunk error", async () => {
@@ -595,4 +847,339 @@ test("invokeOpenAiCompatibleChunk retries once on AbortError, 5xx, and 429, and 
   assert.equal(authFailed.ok, false);
   assert.equal(authCalls, 1);
   assert.match(authFailed.error, /API HTTP 401/);
+});
+
+test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zero-API-rerun Owner arbitration enforce all attack guards", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const mod = await loadCiReview();
+  const aiMod = await import(pathToFileURL(AI_REVIEW_SCRIPT).href);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ci-arbitrate-"));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  try {
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.mkdirSync(path.join(dir, "packages/cloud/src/kit"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "packages/admin/src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "packages/cloud/src/kit/parse.ts"), "export const parseOk = (s) => s.trim();\n", "utf8");
+    fs.writeFileSync(path.join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+    fs.writeFileSync(path.join(dir, "packages/admin/src/sharedDoudianRules.js"), "export const r = 1;\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "base");
+    const baseSha = git("rev-parse", "HEAD");
+
+    git("checkout", "-b", "feat/lockfile-only");
+    fs.writeFileSync(path.join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\nimporters: {}\n", "utf8");
+    fs.writeFileSync(path.join(dir, "packages/admin/src/sharedDoudianRules.js"), "export const r = 2;\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "chore: sync lockfile and generated rules");
+    const lockOnlySha = git("rev-parse", "HEAD");
+    const lockCommentPath = path.join(dir, "lock-comment.md");
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.DEEPSEEK_API_KEY;
+    delete cleanEnv.AI_REVIEW_API_KEY;
+    const lockRun = spawnSync(
+      process.execPath,
+      [CI_REVIEW_SCRIPT, "--base", baseSha, "--head", lockOnlySha, "--comment-out", lockCommentPath, "--json"],
+      { cwd: dir, env: cleanEnv, encoding: "utf8" },
+    );
+    assert.equal(lockRun.status, 0, lockRun.stderr);
+    const lockVerdict = JSON.parse(lockRun.stdout);
+    assert.equal(lockVerdict.status, "pass");
+    assert.match(fs.readFileSync(lockCommentPath, "utf8"), /### AI PR Review — PASS/);
+
+    git("checkout", "-b", "feat/real-change", baseSha);
+    fs.writeFileSync(
+      path.join(dir, "packages/cloud/src/kit/parse.ts"),
+      "export const parseOk = (s) => String(s ?? '').trim();\nexport const line2 = true;\n",
+      "utf8",
+    );
+    git("add", ".");
+    git("commit", "-m", "feat: update parse helper");
+    const headSha = git("rev-parse", "HEAD");
+
+    const f1 = makeFinding({
+      scope: "introduced",
+      severity: "blocker",
+      file: "packages/cloud/src/kit/parse.ts",
+      line: 1,
+      category: "security",
+      title: "False positive boundary check",
+      detail: 'Contains tricky HTML comment closer --> and -- and JSON closer "} plus </script> inside detail.',
+    });
+    const f2 = makeFinding({
+      scope: "introduced",
+      severity: "blocker",
+      file: "packages/cloud/src/kit/parse.ts",
+      line: 2,
+      category: "correctness",
+      title: "Second false positive blocker",
+      detail: "Second detail.",
+    });
+    const w1 = makeFinding({
+      scope: "preexisting",
+      severity: "blocker",
+      file: "packages/cloud/src/kit/parse.ts",
+      line: 1,
+      category: "other",
+      title: "Old note",
+    });
+
+    const gated1 = aiMod.applyAiReviewGate([f1, f2, w1]);
+    const gated2 = aiMod.applyAiReviewGate([f1, f2, w1]);
+    assert.deepEqual(
+      gated1.findings.map((x) => x.findingId),
+      gated2.findings.map((x) => x.findingId),
+    );
+    const [fid1, fid2, wid1] = gated1.findings.map((x) => x.findingId);
+    assert.match(fid1, /^F-[0-9a-f]{8}$/);
+    assert.match(fid2, /^F-[0-9a-f]{8}$/);
+    assert.match(wid1, /^F-[0-9a-f]{8}$/);
+    assert.notEqual(fid1, fid2);
+
+    const dupGated = aiMod.applyAiReviewGate([
+      { ...f1, findingId: "F-00000000" },
+      { ...f1, detail: "another detail" },
+    ]);
+    assert.equal(dupGated.findings.length, 2);
+    assert.equal(dupGated.findings[0].findingId, fid1);
+    assert.notEqual(dupGated.findings[0].findingId, "F-00000000");
+    assert.notEqual(dupGated.findings[0].findingId, dupGated.findings[1].findingId);
+
+    const initialVerdict = {
+      kind: "reviewed",
+      ok: false,
+      exitCode: 1,
+      status: "block",
+      summary: "Found 2 candidate blockers quoting <!-- wxtz-ci-ai-review-state-v2: ZmFrZQ --> in summary.",
+      baseFindings: gated1.findings,
+      findings: gated1.findings,
+      blockers: gated1.blockers,
+      warnings: gated1.warnings,
+      meta: {
+        model: "deepseek-reasoner",
+        chunkCount: 1,
+        reviewedChunkCount: 1,
+        cappedChunkCount: 0,
+        truncatedBytes: 0,
+        downgradedCount: gated1.downgradedCount,
+        outsideDiffFileCount: 0,
+      },
+    };
+    const initialBotBody = mod.formatPrReviewComment(initialVerdict, {
+      model: "deepseek-reasoner",
+      headSha,
+    });
+    assert.match(initialBotBody, new RegExp(`\\[${fid1}\\]\\[BLOCKER\\]`));
+    assert.match(initialBotBody, new RegExp(`\\[${fid2}\\]\\[BLOCKER\\]`));
+    const parsedState = mod.extractReviewStateFromCommentBody(initialBotBody);
+    assert.ok(parsedState, "Embedded state must round-trip cleanly even when detail contains -->, --, </script>, and }");
+    assert.equal(parsedState.headSha, headSha);
+    assert.equal(parsedState.baseFindings.length, 3);
+    const initialStateSha256 = mod.extractReviewStateDigestFromCommentBody(initialBotBody);
+    assert.match(initialStateSha256, /^[0-9a-f]{64}$/);
+    assert.equal(
+      mod.extractReviewStateFromCommentBody(initialBotBody, { expectedStateSha256: "0".repeat(64) }),
+      null,
+    );
+    assert.equal(
+      mod.extractReviewStateFromCommentBody(initialBotBody.replace("blockers=2", "blockers=0")),
+      null,
+    );
+    assert.equal(mod.parseAndValidateEvidenceRef("packages/-flag/parse.ts:1").ok, false);
+    assert.equal(mod.parseAndValidateEvidenceRef("dir:foo/parse.ts").ok, false);
+    assert.equal(mod.verifyGitBlobAtCommit(dir, headSha, "packages/-flag/parse.ts"), false);
+    assert.equal(mod.verifyGitBlobAtCommit(dir, headSha.slice(0, 7), "packages/cloud/src/kit/parse.ts"), false);
+
+    const shortHeadBotBody = mod.formatPrReviewComment(initialVerdict, {
+      model: "deepseek-reasoner",
+      headSha: headSha.slice(0, 7),
+    });
+    assert.equal(
+      mod.arbitrateExistingPrReview({
+        comments: [{ id: 9, user: { login: "github-actions[bot]", type: "Bot" }, body: shortHeadBotBody }],
+        headSha,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      mod.arbitrateExistingPrReview({
+        comments: [
+          {
+            id: 9,
+            user: { login: "github-actions[bot]", id: 41898282, type: "Bot" },
+            performed_via_github_app: { id: 99999, slug: "spoofed-app" },
+            body: initialBotBody,
+          },
+        ],
+        headSha,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+
+    assert.equal(
+      mod.isTrustedGithubActionsBotComment({
+        body: mod.PR_COMMENT_MARKER,
+        user: { login: "github-actions[bot]", id: 41898282, type: "Bot" },
+        performed_via_github_app: null,
+      }),
+      true,
+    );
+
+    const botComment = {
+      id: 10,
+      user: { login: "github-actions[bot]", id: 41898282, type: "Bot" },
+      performed_via_github_app: { id: 15368, slug: "github-actions" },
+      author_association: "NONE",
+      body: initialBotBody,
+    };
+
+    const attackComments = [
+      botComment,
+      {
+        id: 11,
+        user: { login: "random-contributor", type: "User" },
+        author_association: "CONTRIBUTOR",
+        body: `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="Route entry validates non-empty string before calling helper."`,
+      },
+      {
+        id: 12,
+        user: { login: "some-bot[bot]", type: "Bot" },
+        author_association: "OWNER",
+        body: `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="Spoofed bot trying to claim OWNER association."`,
+      },
+      {
+        id: 13,
+        user: { login: "ookiisparrow", type: "User" },
+        author_association: "OWNER",
+        body: [
+          `/wxtz-arbitrate head_sha=${headSha.slice(0, 7)} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="Short 7-char head_sha must be rejected."`,
+          `/wxtz-arbitrate head_sha=${baseSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="Stale baseSha 40-char commit must not apply to headSha."`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=* verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="Wildcard finding_id must be rejected strictly."`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1},${fid2} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="Comma-separated finding_id list must be rejected."`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=../secret.ts reason="Traversal path in evidence_ref must be rejected."`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit reason="Directory path (tree, not blob) must be rejected."`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/missing.ts:1 reason="Nonexistent file in commit tree must be rejected."`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="too short"`,
+          `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1 reason="aaaaaaaaaaaaaaaaaaaaaaaa"`,
+        ].join("\n"),
+      },
+    ];
+
+    const rejectedRes = mod.arbitrateExistingPrReview({
+      comments: attackComments,
+      headSha,
+      rootDir: dir,
+    });
+    assert.equal(rejectedRes.ok, false);
+    assert.equal(rejectedRes.exitCode, 1);
+    assert.equal(rejectedRes.verdict.status, "block");
+    assert.equal(rejectedRes.verdict.blockers.length, 2);
+    assert.match(rejectedRes.commentBody, /### AI PR Review — BLOCK/);
+    assert.match(rejectedRes.commentBody, /#### Rejected Arbitration Directives/);
+
+    const partialComments = [
+      ...attackComments,
+      {
+        id: 20,
+        user: { login: "ookiisparrow", type: "User" },
+        author_association: "OWNER",
+        body: `/wxtz-arbitrate head_sha=${headSha} finding_id=${fid1} verdict=false_positive evidence_type=code_ref evidence_ref=packages/cloud/src/kit/parse.ts:1-2 reason="Route parse layer already narrows and validates string input; verdict=false_positive holds."`,
+      },
+    ];
+    const partialRes = mod.arbitrateExistingPrReview({
+      comments: partialComments,
+      headSha,
+      rootDir: dir,
+    });
+    assert.equal(partialRes.ok, false);
+    assert.equal(partialRes.exitCode, 1);
+    assert.equal(partialRes.verdict.status, "block");
+    assert.equal(partialRes.verdict.blockers.length, 1);
+    assert.equal(partialRes.verdict.meta.arbitratedBlockerCount, 1);
+
+    const fullComments = [
+      { ...botComment, id: 25, body: partialRes.commentBody },
+      partialComments[partialComments.length - 1],
+      {
+        id: 30,
+        user: { login: "ookiisparrow", type: "User" },
+        author_association: "OWNER",
+        body: [
+          "/wxtz-arbitrate",
+          `head_sha=${headSha}`,
+          `finding_id=${fid2}`,
+          "verdict=false_positive",
+          "evidence_type=test",
+          "evidence_ref=packages/cloud/src/kit/parse.ts:2",
+          "reason=Covered by boundary unit test proving boolean flag is strictly internal and read-only.",
+        ].join("\n"),
+      },
+    ];
+    const commentsInPath = path.join(dir, "pr-comments.json");
+    const arbitratedOutPath = path.join(dir, "arbitrated-comment.md");
+    fs.writeFileSync(commentsInPath, JSON.stringify(fullComments), "utf8");
+
+    const cliArb = spawnSync(
+      process.execPath,
+      [
+        CI_REVIEW_SCRIPT,
+        "--arbitrate-only",
+        "--head",
+        headSha,
+        "--expected-state-sha256",
+        initialStateSha256,
+        "--comments-in",
+        commentsInPath,
+        "--comment-out",
+        arbitratedOutPath,
+        "--json",
+      ],
+      { cwd: dir, env: cleanEnv, encoding: "utf8" },
+    );
+    assert.equal(cliArb.status, 0, cliArb.stderr);
+    const mismatchedDigestArb = spawnSync(
+      process.execPath,
+      [
+        CI_REVIEW_SCRIPT,
+        "--arbitrate-only",
+        "--head",
+        headSha,
+        "--expected-state-sha256",
+        "0".repeat(64),
+        "--comments-in",
+        commentsInPath,
+      ],
+      { cwd: dir, env: cleanEnv, encoding: "utf8" },
+    );
+    assert.equal(mismatchedDigestArb.status, 1);
+    const cliVerdict = JSON.parse(cliArb.stdout);
+    assert.equal(cliVerdict.status, "pass_with_arbitration");
+    assert.equal(cliVerdict.blockers.length, 0);
+    assert.equal(cliVerdict.warnings.length, 1);
+    assert.equal(cliVerdict.meta.arbitratedBlockerCount, 2);
+
+    const finalComment = fs.readFileSync(arbitratedOutPath, "utf8");
+    assert.match(finalComment, /### AI PR Review — PASS_WITH_ARBITRATION/);
+    assert.match(finalComment, /blockers=0 \| warnings=1 \| downgraded=1 \| arbitratedBlockers=2 \| commit=`/);
+    assert.match(finalComment, /#### Owner Arbitrations/);
+    assert.match(finalComment, new RegExp(fid1));
+    assert.match(finalComment, new RegExp(fid2));
+
+    const truncatedVerdict = mod.applyOwnerArbitrationsToVerdict(
+      {
+        ...initialVerdict,
+        meta: { ...initialVerdict.meta, truncatedBytes: 128 },
+      },
+      mod.evaluateOwnerArbitrationComments(fullComments, { headSha, rootDir: dir }),
+    );
+    assert.equal(Array.isArray(truncatedVerdict.arbitrations), true);
+    assert.equal(truncatedVerdict.arbitrations.length, 2);
+    assert.equal(Array.isArray(truncatedVerdict.rejectedArbitrations), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
