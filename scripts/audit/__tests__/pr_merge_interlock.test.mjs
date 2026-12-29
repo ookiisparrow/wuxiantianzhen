@@ -951,3 +951,135 @@ test("parsePrMergeArgs supports --auto-update-behind and runPrMerge updates behi
   }
 });
 
+test("BP12-A2: withCrossWorktreeLock creates locks atomically, reaps dead/aged-corrupt locks safely, and returns structured timeouts", async () => {
+  const runVerifyMod = await import(pathToFileURL(path.join(ROOT, "scripts/run-verify.mjs")).href);
+  const { CrossWorktreeLockTimeoutError, runAllVerifyGates, withCrossWorktreeLock } = runVerifyMod;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-lock-reap-"));
+  const lockPath = path.join(tmpDir, "test.lock");
+  try {
+    // 1. Atomic creation writes valid pid + nonce payload immediately
+    let observed = null;
+    withCrossWorktreeLock(lockPath, () => {
+      observed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    });
+    assert.equal(observed?.pid, process.pid);
+    assert.equal(typeof observed?.nonce, "string");
+    assert.ok(observed.nonce.length >= 8);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 2. Dead-PID lock is reaped and re-acquired cleanly
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, nonce: "dead" }), "utf8");
+    let ranAfterDead = false;
+    withCrossWorktreeLock(lockPath, () => { ranAfterDead = true; }, {
+      pollMs: 5,
+      maxWaitMs: 200,
+      isPidAlive: () => false,
+    });
+    assert.equal(ranAfterDead, true);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 3. Fresh corrupt lock within corruptGraceMs is NOT prematurely reaped and throws CrossWorktreeLockTimeoutError
+    fs.writeFileSync(lockPath, "{broken", "utf8");
+    assert.throws(
+      () => withCrossWorktreeLock(lockPath, () => {}, { maxWaitMs: 40, pollMs: 10, corruptGraceMs: 60_000 }),
+      (err) => err instanceof CrossWorktreeLockTimeoutError && err.code === "LOCK_TIMEOUT",
+    );
+    assert.equal(fs.existsSync(lockPath), true);
+
+    // 4. Aged corrupt lock past corruptGraceMs IS reaped and re-acquired cleanly
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    let ranAfterCorrupt = false;
+    withCrossWorktreeLock(lockPath, () => { ranAfterCorrupt = true; }, {
+      maxWaitMs: 200,
+      pollMs: 5,
+      corruptGraceMs: 1_000,
+    });
+    assert.equal(ranAfterCorrupt, true);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 5. runAllVerifyGates returns structured failure instead of throwing on lock timeout
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: "live" }), "utf8");
+    const verifyRes = runAllVerifyGates(tmpDir, {
+      lockPath,
+      lockOpts: { maxWaitMs: 30, pollMs: 10 },
+    });
+    assert.deepEqual(verifyRes, { ok: false, exitCode: 1, steps: [], receipt: null });
+
+    // 6. runPrMerge returns structured merge-lock failure instead of throwing on lock timeout
+    const { dir, base1, featSha } = initTempRepo();
+    try {
+      const mergeRes = runPrMerge(dir, {
+        prNumber: 42,
+        ownerRepo: "ookiisparrow/wuxiantianzhen",
+        lockPath,
+        lockOpts: { maxWaitMs: 30, pollMs: 10 },
+        execGh: () => { throw new Error("should not call gh while lock held"); },
+      });
+      assert.equal(mergeRes.ok, false);
+      assert.equal(mergeRes.stage, "merge-lock");
+      assert.match(mergeRes.summary, /Timed out waiting for cross-worktree lock/);
+
+      // 7. Default waitForChecksFn forwards checksWatchTimeoutMs to execGh
+      runGit(dir, ["checkout", "feat/sample"]);
+      fs.writeFileSync(path.join(dir, "watch-timeout.txt"), "new\n", "utf8");
+      runGit(dir, ["add", "watch-timeout.txt"]);
+      runGit(dir, ["commit", "--no-gpg-sign", "-m", "chore: watch timeout"]);
+      const nextSha = runGit(dir, ["rev-parse", "HEAD"]);
+      runGit(dir, ["checkout", "main"]);
+      let updated = false;
+      let watchTimeoutSeen = null;
+      const watchGh = (args, execOpts) => {
+        if (args[0] === "pr" && args[1] === "checks") {
+          watchTimeoutSeen = execOpts?.timeoutMs ?? null;
+          return "";
+        }
+        if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/91") {
+          return JSON.stringify({
+            number: 91,
+            state: "open",
+            draft: false,
+            mergeable: true,
+            mergeable_state: updated ? "clean" : "behind",
+            title: "chore(ci): watch timeout",
+            body: makeValidPrBody(),
+            head: { sha: updated ? nextSha : featSha, ref: "feat/sample" },
+            base: { sha: base1, ref: "main" },
+          });
+        }
+        if (args[0] === "api" && args[1] === "-X" && args[2] === "PUT") {
+          updated = true;
+          return "{}";
+        }
+        if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+          return JSON.stringify({ check_runs: makeGreenCheckRuns(["check-a"]) });
+        }
+        if (args[0] === "api" && args[1] === "--paginate") {
+          return JSON.stringify([[makeDeepseekComment(nextSha)]]);
+        }
+        if (args[0] === "pr" && args[1] === "merge") return "Merged";
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+      const watchRes = runPrMerge(dir, {
+        prNumber: 91,
+        ownerRepo: "ookiisparrow/wuxiantianzhen",
+        requiredChecks: ["check-a"],
+        autoUpdateBehind: true,
+        checksWatchTimeoutMs: 42_000,
+        sleepFn: () => {},
+        pollIntervalMs: 1,
+        headPollTimeoutMs: 10,
+        reviewPollMs: 1,
+        reviewTimeoutMs: 10,
+        execGh: watchGh,
+      });
+      assert.equal(watchRes.ok, true, JSON.stringify(watchRes));
+      assert.equal(watchTimeoutSeen, 42_000);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
