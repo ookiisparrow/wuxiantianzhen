@@ -396,7 +396,7 @@ function checkBuildCloudOracleArchitecture(src: string): string[] {
 test("build-cloud uses esbuild bundler with splitting, minification, metafile blacklist, and undeclared bare import checks", () => {
   const liveSrc = fs.readFileSync(path.join(ROOT, "scripts/build-cloud.mjs"), "utf8");
   assert.deepEqual(checkBuildCloudOracleArchitecture(liveSrc), []);
-  assert.ok(checkBuildCloudOracleArchitecture("function noop() {}").length >= 8);
+  assert.equal(checkBuildCloudOracleArchitecture("function noop() {}").length, 9);
 });
 
 function checkModuleSpecifierScannerSsot(files: ReadonlyArray<{ relPath: string; content: string }>): string[] {

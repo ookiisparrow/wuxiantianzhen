@@ -255,6 +255,7 @@ export function parseHtmlAndStyles(src) {
     hasTranslate100,
     hasWeaverSelect,
     nonCommentHtmlText,
+    styleText: styleTexts.join("\n"),
     weaverText: weaverTextParts.join("\n"),
     weaverScriptText: weaverScriptTexts.join("\n"),
   };
@@ -294,7 +295,7 @@ export function checkWeaverUxStaticSource(src) {
       `STATIC_INPUT_FONT_SIZE: Found <input> font-size ${parsed.smallInputFontSize}px (<16px triggers iOS auto-zoom); set font-size: 17px (var(--font-body)).`
     );
   }
-  if (/[\u{1F300}-\u{1FAFF}]/u.test(`${parsed.nonCommentHtmlText}\n${parsed.weaverScriptText}`)) {
+  if (/[\u{1F300}-\u{1FAFF}]/u.test(`${parsed.nonCommentHtmlText}\n${parsed.styleText}\n${parsed.weaverScriptText}`)) {
     failures.push("STATIC_EMOJI_BAN: Found pictographic emoji in UI source; use clean SVG strokes instead.");
   }
   if (!parsed.hasFontBody17 || !parsed.hasFontH122) {

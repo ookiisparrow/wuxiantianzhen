@@ -428,15 +428,24 @@ function isNowCallAst(node) {
   return obj?.type === "Identifier" && (obj.name === "Date" || obj.name === "performance") && prop === "now";
 }
 
-function isWallClockExprAst(node) {
+function isTimestampExprAst(node, lookupBinding) {
+  const n = unwrapExpr(node);
+  if (!n) return false;
+  if (isNowCallAst(n)) return true;
+  return n.type === "Identifier" && lookupBinding?.(n.name) === "timestamp";
+}
+
+function isWallClockExprAst(node, lookupBinding) {
   const n = unwrapExpr(node);
   if (!n) return false;
   if (n.type === "BinaryExpression") {
-    if (n.operator === "-" && isNowCallAst(n.left)) return true;
-    if (n.operator === "/" && isWallClockExprAst(n.left)) return true;
+    if (n.operator === "-" && isTimestampExprAst(n.left, lookupBinding)) return true;
+    if (n.operator === "/" && isWallClockExprAst(n.left, lookupBinding)) return true;
     return false;
   }
-  if (n.type === "Identifier") return WALL_CLOCK_IDENT_RE.test(n.name);
+  if (n.type === "Identifier") {
+    return WALL_CLOCK_IDENT_RE.test(n.name) || lookupBinding?.(n.name) === "wall_clock";
+  }
   if (n.type === "MemberExpression") {
     const prop = getMemberPropName(n);
     return prop !== null && WALL_CLOCK_PROP_RE.test(prop);
@@ -487,10 +496,12 @@ function isBareNumericLiteralAst(node) {
   return false;
 }
 
-function classifyBindingInitAst(initNode) {
+function classifyBindingInitAst(initNode, lookupBinding) {
   if (!initNode) return "other";
   if (isCiGatedExprAst(initNode)) return "ci_gated";
   if (isBareNumericLiteralAst(initNode)) return "bare_number";
+  if (isTimestampExprAst(initNode, lookupBinding)) return "timestamp";
+  if (isWallClockExprAst(initNode, lookupBinding)) return "wall_clock";
   return "other";
 }
 
@@ -531,7 +542,7 @@ function extractBareWallClockComparisonsAst(expr, lookupBinding) {
   } else {
     return [];
   }
-  if (!isWallClockExprAst(measured)) return [];
+  if (!isWallClockExprAst(measured, lookupBinding)) return [];
   const b = unwrapExpr(bound);
   if (!b || isCiGatedExprAst(b)) return [];
   if (isBareNumericLiteralAst(b)) return [n];
@@ -559,7 +570,7 @@ function findBareWallClockAssertionsAst(program, rawSrc, relPath, violations) {
     if (pushScope) scopes.push(new Map());
 
     if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
-      scopes[scopes.length - 1].set(node.id.name, classifyBindingInitAst(node.init));
+      scopes[scopes.length - 1].set(node.id.name, classifyBindingInitAst(node.init, lookupBinding));
     } else if (node.type === "CallExpression" && isAssertOkCallAst(node) && (node.arguments?.length ?? 0) >= 1) {
       for (const hit of extractBareWallClockComparisonsAst(node.arguments[0], lookupBinding)) {
         const line = lineNumberAtOffset(rawSrc, hit.start);

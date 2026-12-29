@@ -8,6 +8,7 @@ import {
   lexJsTs,
   lineNumberAtOffset,
   parseJsTsAst,
+  splitTopLevelCommasAligned,
   unwrapAstExpr,
   walkAst,
 } from "./js-lexer.mjs";
@@ -385,8 +386,135 @@ function classifyPromiseRejectionHandlerAst(node, defs, rawSrc, visited = new Se
   return null;
 }
 
-function scanAstSwallowed(rawSrc, baseLineOffset, validExemptions, hits, relPath = "module.ts") {
+function findEnclosingTryBodyLex(codeOnly, catchIdx) {
+  let i = catchIdx - 1;
+  while (i >= 0 && /\s/.test(codeOnly[i])) i -= 1;
+  if (i < 0 || codeOnly[i] !== "}") return { matched: false, prevIsCloseBrace: false, openBraceIdx: -1, tryBody: null };
+  let depth = 0;
+  let openBraceIdx = -1;
+  for (let j = i; j >= 0; j -= 1) {
+    if (codeOnly[j] === "}") depth += 1;
+    else if (codeOnly[j] === "{") {
+      depth -= 1;
+      if (depth === 0) {
+        openBraceIdx = j;
+        break;
+      }
+    }
+  }
+  if (openBraceIdx < 0) return { matched: false, prevIsCloseBrace: true, openBraceIdx: -1, tryBody: null };
+  if (!/\btry\s*$/.test(codeOnly.slice(0, openBraceIdx))) {
+    return { matched: false, prevIsCloseBrace: false, openBraceIdx, tryBody: null };
+  }
+  return { matched: true, prevIsCloseBrace: true, openBraceIdx, tryBody: codeOnly.slice(openBraceIdx + 1, i) };
+}
+
+function isPureDecodeUriFallbackLex(tryBodyCodeOnly, catchBodyCodeOnly) {
+  if (!tryBodyCodeOnly) return false;
+  const retM = catchBodyCodeOnly.trim().match(/^return\s+([A-Za-z_$][\w$]*)\s*;?$/);
+  const tryM = tryBodyCodeOnly.trim().match(/^return\s+decodeURIComponent\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*;?$/);
+  return Boolean(retM && tryM && retM[1] === tryM[1]);
+}
+
+function parseWrappedExprAst(rawExpr, relPath) {
+  const wrapped = `const __wxtz_h = (${rawExpr});`;
+  const parsed = parseJsTsAst(wrapped, relPath, { sourceType: "module" });
+  if (parsed.errors.length > 0) return { expr: null, wrapped };
+  const decl = parsed.program.body?.[0]?.declarations?.[0];
+  return { expr: decl?.init ?? null, wrapped };
+}
+
+function scanTemplateQuasiLexFallback(rawSrc, baseLineOffset, validExemptions, hits, relPath) {
+  const { codeOnly, codeNoComments } = lexJsTs(rawSrc);
+  const emptyDefs = { fnDefs: new Map(), promiseMethodVars: new Map(), stringTypeAliases: new Map() };
+  const consumeExemption = (candidateLines) => {
+    for (const ex of validExemptions) {
+      if (ex.used) continue;
+      if (candidateLines.includes(ex.line)) {
+        ex.used = true;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const catchRe = /\bcatch\b/g;
+  let m;
+  while ((m = catchRe.exec(codeOnly)) !== null) {
+    if (codeOnly.slice(0, m.index).trimEnd().endsWith(".")) continue;
+    const tryInfo = findEnclosingTryBodyLex(codeOnly, m.index);
+    if (!tryInfo.matched && !tryInfo.prevIsCloseBrace) continue;
+    let braceStart = m.index + m[0].length;
+    while (braceStart < codeOnly.length && /\s/.test(codeOnly[braceStart])) braceStart += 1;
+    let catchParamName = null;
+    if (codeOnly[braceStart] === "(") {
+      const pBal = extractBalancedAligned(codeOnly, codeNoComments, braceStart, "(", ")");
+      if (!pBal) continue;
+      const pm = pBal.bodyCodeOnly.trim().match(/^([A-Za-z_$][\w$]*)/);
+      if (pm) catchParamName = pm[1];
+      braceStart = pBal.endIdx + 1;
+      while (braceStart < codeOnly.length && /\s/.test(codeOnly[braceStart])) braceStart += 1;
+    }
+    if (codeOnly[braceStart] !== "{") continue;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, braceStart, "{", "}");
+    if (!bal) continue;
+    if (isPureDecodeUriFallbackLex(tryInfo.tryBody, bal.bodyCodeOnly)) continue;
+    const wrapped = `async function __wxtz_c() {${bal.bodyRaw}}`;
+    const parsedBody = parseJsTsAst(wrapped, relPath, { sourceType: "module" });
+    if (parsedBody.errors.length > 0) continue;
+    const bodyStmts = parsedBody.program.body?.[0]?.body?.body;
+    const kind = isSilentStmtListAst(bodyStmts, catchParamName, wrapped);
+    if (!kind) continue;
+    const catchLine = baseLineOffset + lineNumberAtOffset(codeOnly, m.index) - 1;
+    const candidateLines = [catchLine, catchLine - 1];
+    if (tryInfo.openBraceIdx >= 0) {
+      const tryLine = baseLineOffset + lineNumberAtOffset(codeOnly, tryInfo.openBraceIdx) - 1;
+      candidateLines.push(tryLine, tryLine - 1);
+    }
+    if (!consumeExemption(candidateLines)) {
+      hits.push({
+        line: catchLine,
+        kind,
+        snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+      });
+    }
+  }
+
+  const promiseHandlerRe = /\.\s*(catch|then)\s*(?:<[^>()]*>)?\s*\(/g;
+  while ((m = promiseHandlerRe.exec(codeOnly)) !== null) {
+    const method = m[1];
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (method === "then" && args.length >= 2) {
+      const a0 = parseWrappedExprAst(args[0].raw, relPath).expr;
+      const a1 = parseWrappedExprAst(args[1].raw, relPath).expr;
+      if (a0 && a1 && isIdenticalNonTrivialIdentArrowAst(a0, a1)) continue;
+    }
+    const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
+    if (!handlerArg) continue;
+    const { expr, wrapped } = parseWrappedExprAst(handlerArg.raw, relPath);
+    if (!expr) continue;
+    const kind = classifyPromiseRejectionHandlerAst(expr, emptyDefs, wrapped);
+    if (!kind) continue;
+    const hitLine = baseLineOffset + lineNumberAtOffset(codeOnly, m.index) - 1;
+    if (!consumeExemption([hitLine, hitLine - 1])) {
+      hits.push({
+        line: hitLine,
+        kind,
+        snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+      });
+    }
+  }
+}
+
+function scanAstSwallowed(rawSrc, baseLineOffset, validExemptions, hits, relPath = "module.ts", isTemplateQuasi = false) {
   const parsed = parseJsTsAst(rawSrc, relPath, { sourceType: "module" });
+  if (parsed.errors.length > 0 && isTemplateQuasi) {
+    scanTemplateQuasiLexFallback(rawSrc, baseLineOffset, validExemptions, hits, relPath);
+    return;
+  }
   const hitsBefore = hits.length;
   const defs = collectLocalDefs(parsed.program);
 
@@ -473,12 +601,12 @@ function scanAstSwallowed(rawSrc, baseLineOffset, validExemptions, hits, relPath
         if (innerEnd <= innerStart) continue;
         const raw = rawSrc.slice(innerStart, innerEnd);
         if (!/\bcatch\b|\.\s*then\b/.test(raw)) continue;
-        scanAstSwallowed(raw, baseLineOffset + lineNumberAtOffset(rawSrc, innerStart) - 1, validExemptions, hits, relPath);
+        scanAstSwallowed(raw, baseLineOffset + lineNumberAtOffset(rawSrc, innerStart) - 1, validExemptions, hits, relPath, true);
       }
     }
   });
 
-  if (parsed.errors.length > 0 && baseLineOffset === 1 && hits.length === hitsBefore) {
+  if (parsed.errors.length > 0 && !isTemplateQuasi && hits.length === hitsBefore) {
     const structuralErrors = parsed.errors.filter(
       (e) => !/'return' statement can only be used within a function body|outside.*function|await.*async/i.test(String(e?.message ?? "")),
     );

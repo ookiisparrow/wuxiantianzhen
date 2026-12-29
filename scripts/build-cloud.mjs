@@ -95,7 +95,11 @@ function assertNoUncheckedSourceRequires(emittedAbsFiles, declaredDeps) {
     if (/\bcreateRequire\b/.test(src)) {
       violations.push(`${rel}: forbidden createRequire usage in cloud bundle`);
     }
-    const { specifiers } = scanJsTsModuleSpecifiers(src, { includeRequire: true, includeTypeOnly: false });
+    const { specifiers, hasLexAnomaly } = scanJsTsModuleSpecifiers(src, { includeRequire: true, includeTypeOnly: false });
+    if (hasLexAnomaly) {
+      violations.push(`${rel}: unparseable source module during require scan (fail-closed)`);
+      continue;
+    }
     for (const s of specifiers) {
       if (s.kind !== "require") continue;
       const spec = s.cleanSpec;
@@ -113,14 +117,10 @@ function assertNoUncheckedSourceRequires(emittedAbsFiles, declaredDeps) {
 
 export function assertNoBlacklistedBundleInputs(metafile, rootDir = ROOT) {
   const parsedHits = [];
-  const bundledDeps = [];
   for (const inputPath of Object.keys(metafile?.inputs ?? {})) {
     const rel = path.relative(rootDir, path.resolve(rootDir, inputPath)).replace(/\\/g, "/");
     if (UNREACHABLE_PARSE_BLACKLIST.some((re) => re.test(rel))) {
       parsedHits.push(rel);
-    }
-    if (rel === "node_modules" || rel.startsWith("node_modules/") || rel.includes("/node_modules/")) {
-      bundledDeps.push(rel);
     }
   }
   const emittedInputs = new Set();
@@ -132,6 +132,9 @@ export function assertNoBlacklistedBundleInputs(metafile, rootDir = ROOT) {
     }
   }
   const hits = [...emittedInputs].filter((rel) => CLOUD_BUNDLE_BLACKLIST_PATTERNS.some((re) => re.test(rel)));
+  const bundledDeps = [...emittedInputs].filter(
+    (rel) => rel === "node_modules" || rel.startsWith("node_modules/") || rel.includes("/node_modules/"),
+  );
   if (parsedHits.length > 0 || hits.length > 0) {
     const all = [...new Set([...parsedHits, ...hits])].sort();
     throw new Error(`Cloud bundle included blacklisted non-production module(s):\n${all.join("\n")}`);
@@ -143,13 +146,24 @@ export function assertNoBlacklistedBundleInputs(metafile, rootDir = ROOT) {
 
 export function assertNoUndeclaredBareImports(outDir, declaredDeps) {
   const missing = [];
+  const parseErrors = [];
   const walkMjs = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) walkMjs(full);
       else if (ent.isFile() && ent.name.endsWith(".mjs")) {
         const rel = path.relative(outDir, full).replace(/\\/g, "/");
-        const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(full, "utf8"), { includeRequire: false, includeTypeOnly: false });
+        const { specifiers, unresolvableDynamicCount, hasLexAnomaly } = scanJsTsModuleSpecifiers(
+          fs.readFileSync(full, "utf8"),
+          { includeRequire: false, includeTypeOnly: false },
+        );
+        if (hasLexAnomaly) {
+          parseErrors.push(`${rel}: unparseable module during bare-import scan`);
+          continue;
+        }
+        if (unresolvableDynamicCount > 0) {
+          parseErrors.push(`${rel}: contains ${unresolvableDynamicCount} unresolvable dynamic import(s)`);
+        }
         const seen = new Set();
         for (const s of specifiers) {
           const spec = s.cleanSpec;
@@ -164,6 +178,9 @@ export function assertNoUndeclaredBareImports(outDir, declaredDeps) {
     }
   };
   walkMjs(outDir);
+  if (parseErrors.length > 0) {
+    throw new Error(`Cloud bundle bare-import scan failed (fail-closed):\n${parseErrors.join("\n")}`);
+  }
   if (missing.length > 0) {
     throw new Error(`Cloud bundle imports undeclared bare package(s) missing from dist/cloud/wxtz-api/package.json:\n${missing.join("\n")}`);
   }

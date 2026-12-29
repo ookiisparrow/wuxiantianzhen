@@ -4,8 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { checkRatchet, compareBaselinesMonotonic } from "../ratchet.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildP0RuntimeExtension } from "../bypass-range-p0.mjs";
+import { checkRatchet, compareBaselinesMonotonic, scanSwallowedErrors } from "../ratchet.mjs";
 
 const AUDIT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(AUDIT_DIR, "../..");
@@ -328,4 +329,51 @@ test("ratchet CLI --tighten lowers baseline strictly downward, is idempotent, an
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("check-weaver-ux STATIC_EMOJI_BAN scans <style> content (#151/#150)", async () => {
+  const guardUrl = pathToFileURL(path.join(REPO_ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href;
+  const { checkWeaverUxStaticSource } = await import(guardUrl);
+  const badStyle = `<!doctype html><html><head><style>.badge::before { content: "🚀"; }</style></head><body>ok</body></html>`;
+  const badHits = checkWeaverUxStaticSource(badStyle);
+  assert.ok(badHits.some((m) => m.includes("STATIC_EMOJI_BAN")), JSON.stringify(badHits));
+
+  const cleanStyle = `<!doctype html><html><head><style>.badge::before { content: ""; }</style></head><body>ok</body></html>`;
+  const cleanHits = checkWeaverUxStaticSource(cleanStyle);
+  assert.equal(cleanHits.some((m) => m.includes("STATIC_EMOJI_BAN")), false, JSON.stringify(cleanHits));
+});
+
+test("scanSwallowedErrors falls back to lexical scan for unparseable TemplateLiteral quasis (#151/#150)", () => {
+  const htmlLine1 = "const page = `<script>try { f(); } catch (e) {}</script>`;";
+  const r1 = scanSwallowedErrors(htmlLine1, { todayIso: "2026-12-28" });
+  assert.equal(r1.hits.length, 1);
+  assert.equal(r1.hits[0].kind, "empty_catch");
+  assert.equal(r1.hits[0].line, 1);
+
+  const htmlLine2 = "const a = 1;\nconst page = `<script>try { f(); } catch (e) {}</script>`;";
+  const r2 = scanSwallowedErrors(htmlLine2, { todayIso: "2026-12-28" });
+  assert.equal(r2.hits.length, 1);
+  assert.equal(r2.hits[0].kind, "empty_catch");
+  assert.equal(r2.hits[0].line, 2);
+
+  const interpDotCatch = "const a = 1;\nconst s = `${prefix}.catch(() => {})`;";
+  const r3 = scanSwallowedErrors(interpDotCatch, { todayIso: "2026-12-28" });
+  assert.equal(r3.hits.length, 1);
+  assert.equal(r3.hits[0].line, 2);
+
+  const proseTpl = "const a = 1;\nconst msg = `Failed to catch error details`;";
+  assert.deepEqual(scanSwallowedErrors(proseTpl, { todayIso: "2026-12-28" }).hits, []);
+
+  const topLevelSyntaxErr = "const broken = ;";
+  const rErr = scanSwallowedErrors(topLevelSyntaxErr, { todayIso: "2026-12-28" });
+  assert.equal(rErr.hits.length, 1);
+  assert.equal(rErr.hits[0].kind, "parse_error");
+});
+
+test("bypass-range-p0 resolves node_modules relative to script/repo root rather than process.cwd() (#151)", () => {
+  const ext = buildP0RuntimeExtension();
+  const srcNmLine = ext.snippets.find((line) => line.includes("const srcNm ="));
+  assert.ok(srcNmLine, "Expected const srcNm assignment in B35 runtime extension");
+  assert.equal(srcNmLine.includes("process.cwd()"), false, srcNmLine);
+  assert.ok(srcNmLine.includes(JSON.stringify(path.join(REPO_ROOT, "node_modules"))), srcNmLine);
 });
