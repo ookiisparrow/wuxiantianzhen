@@ -128,9 +128,12 @@
       "id": "BP14-B2",
       "title": "双端小程序 cloud.ts 运行时原语收口至 sync-shared-browser.mjs 单一真源",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -83,
+      "cloudBundleBytes": 1001608,
+      "note": "Hand-written prod/script netProdLines=-83 (mp-buyer/utils/cloud.ts -89, mp-weaver/utils/cloud.ts -90, scripts/sync-shared-browser.mjs +96). Auto-generated sharedPrimitives.ts grew +92 each (+184 total). Cloud bundle unchanged at 1,001,608 B. Pre-existing runtime edge cases tracked in #274.",
       "dependsOn": [
         "BP14-B1"
       ],
