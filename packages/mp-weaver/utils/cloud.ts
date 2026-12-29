@@ -41,41 +41,74 @@ type SubscribeState = WxSubscribeState;
 
 export const CLIENT_CONTRACT_EPOCH = 3;
 export const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
+export const UPGRADE_FALLBACK_COPY = "小程序有新功能啦，请稍后重新打开小程序";
+const UPDATE_NOT_READY_COPY = "更新还没准备好，请稍后再试";
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(READ_ONLY_WEAVER_ACTIONS);
 let upgradeModalShowing = false;
 let updateManagerBound = false;
+let updateReady = false;
+let pendingApplyOnReady = false;
+let boundUpdateManager: WxUpdateManager | undefined;
+
+function ensureWeaverUpdateManager(existingUm?: WxUpdateManager): WxUpdateManager | undefined {
+  const um = existingUm ?? boundUpdateManager ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
+  if (!um) return undefined;
+  if (!updateManagerBound) {
+    updateManagerBound = true;
+    boundUpdateManager = um;
+    um.onUpdateReady(() => {
+      updateReady = true;
+      if (pendingApplyOnReady) {
+        pendingApplyOnReady = false;
+        um.applyUpdate();
+        return;
+      }
+      promptWeaverMiniProgramUpgrade(um);
+    });
+    um.onUpdateFailed(() => {
+      updateReady = false;
+      pendingApplyOnReady = false;
+      wx?.showToast?.({ title: UPDATE_NOT_READY_COPY, icon: "none", duration: 2600 });
+    });
+  }
+  return um;
+}
 
 export function registerWeaverUpdateManager(): void {
-  if (updateManagerBound || typeof wx?.getUpdateManager !== "function") return;
-  updateManagerBound = true;
-  const um = wx.getUpdateManager();
-  um.onUpdateReady(() => promptWeaverMiniProgramUpgrade(um));
-  um.onUpdateFailed(() => wx?.showToast?.({ title: "更新还没准备好，请稍后再试", icon: "none", duration: 2600 }));
+  ensureWeaverUpdateManager();
 }
 
 export function promptWeaverMiniProgramUpgrade(existingUm?: WxUpdateManager): void {
   if (upgradeModalShowing) return;
-  const um = existingUm ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
+  const um = ensureWeaverUpdateManager(existingUm);
   if (!um) {
-    wx?.showToast?.({ title: UPGRADE_PROMPT_COPY, icon: "none", duration: 2600 });
+    wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
     return;
   }
-  upgradeModalShowing = true;
+  if (!updateReady) {
+    if (!wx?.showModal) pendingApplyOnReady = true;
+    wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
+    return;
+  }
   if (wx?.showModal) {
+    upgradeModalShowing = true;
     wx.showModal({
       title: "发现新版本",
       content: UPGRADE_PROMPT_COPY,
       showCancel: false,
       confirmText: "立即更新",
-      success: (res) => { if (res?.confirm) um.applyUpdate(); },
+      success: (res) => {
+        upgradeModalShowing = false;
+        if (res?.confirm && updateReady) um.applyUpdate();
+      },
       fail: () => { upgradeModalShowing = false; },
     });
     return;
   }
-  um.onUpdateReady(() => { upgradeModalShowing = false; um.applyUpdate(); });
+  um.applyUpdate();
 }
 
 export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
@@ -134,7 +167,7 @@ async function dispatchApi<T>(action: string, payload: Record<string, unknown>, 
   if (!body.ok) {
     if (body.code === "UPGRADE_REQUIRED") {
       promptWeaverMiniProgramUpgrade();
-      throw apiErr(UPGRADE_PROMPT_COPY, "UPGRADE_REQUIRED");
+      throw apiErr(UPGRADE_FALLBACK_COPY, "UPGRADE_REQUIRED");
     }
     return fail(body.message || "请求失败，请稍后重试", body.code);
   }
