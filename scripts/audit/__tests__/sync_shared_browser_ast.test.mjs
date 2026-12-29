@@ -88,3 +88,58 @@ test("findUnboundIdentifiers catches ReferenceError hazards and respects JS lexi
   check("const obj = { [computedMissing]: 1, staticProp: 2 };", ["computedMissing"]);
   check("class C { static { function inner() { var leaked = 1; let innerLet = 2; return leaked + innerLet; } leaked; innerLet; } }", ["leaked", "innerLet"]);
 });
+
+test("generated mini-program runtime primitives unify postLocalJson domain-list hint and isolate UpdateManager controllers", async () => {
+  const buyerMod = await import("../../../packages/mp-buyer/utils/sharedPrimitives.ts");
+  const weaverMod = await import("../../../packages/mp-weaver/utils/sharedPrimitives.ts");
+  const prevWx = globalThis.wx;
+  try {
+    for (const [label, mod] of [["mp-buyer", buyerMod], ["mp-weaver", weaverMod]]) {
+      assert.equal(mod.UPGRADE_PROMPT_COPY, "小程序有新功能啦，点一下马上更新", label);
+      assert.equal(mod.UPGRADE_FALLBACK_COPY, "小程序有新功能啦，请稍后重新打开小程序", label);
+
+      // postLocalJson aligns both domain-list debug hint and Wi-Fi fallback across both mini-programs.
+      for (const [err, expected] of [
+        [{ errMsg: "request:fail url not in domain list" }, /打开调试/],
+        [{}, /Wi-Fi/],
+      ]) {
+        globalThis.wx = { request: (opts) => opts.fail?.(err) };
+        await assert.rejects(
+          () => mod.postLocalJson("http://127.0.0.1:3880/wxtz-api", { action: "system.health" }),
+          (e) => e instanceof Error && e.code === "NETWORK_ERROR" && expected.test(e.message),
+          `${label}: ${JSON.stringify(err)}`,
+        );
+      }
+
+      // createUpdateManagerController isolates state per instance (never module-global singleton).
+      const makeUm = () => {
+        const s = { ready: [], applied: 0 };
+        return {
+          s,
+          um: {
+            onCheckForUpdate() {},
+            onUpdateReady(cb) { s.ready.push(cb); },
+            onUpdateFailed() {},
+            applyUpdate() { s.applied += 1; },
+          },
+        };
+      };
+      const umA = makeUm();
+      const umB = makeUm();
+      const ctrlA = mod.createUpdateManagerController();
+      const ctrlB = mod.createUpdateManagerController();
+      globalThis.wx = { showToast() {}, getUpdateManager: () => umA.um };
+      ctrlA.register();
+      globalThis.wx = { showToast() {}, getUpdateManager: () => umB.um };
+      ctrlB.register();
+      umA.s.ready[0]();
+      assert.equal(umA.s.applied, 1, `${label}: ctrlA should apply once ready without showModal`);
+      assert.equal(umB.s.applied, 0, `${label}: ctrlB state must stay isolated from ctrlA`);
+      ctrlB.prompt();
+      assert.equal(umB.s.applied, 0, `${label}: ctrlB must not inherit ctrlA ready flag`);
+    }
+  } finally {
+    if (prevWx === undefined) delete globalThis.wx;
+    else globalThis.wx = prevWx;
+  }
+});

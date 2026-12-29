@@ -1179,13 +1179,24 @@ test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access Clou
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 
   // Shared CloudBase host invariant: mp-buyer must initialize shared env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })
+  const buyerPrimSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/sharedPrimitives.ts"), "utf8")).codeNoComments;
   const buyerCloudSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8")).codeNoComments;
   const SHARED_CLOUD_INIT_RE = /new\s+wx\s*\.\s*cloud\s*\.\s*Cloud\s*\(\s*\{\s*resourceAppid\b[\s\S]*?\bresourceEnv\b/;
   assert.equal(SHARED_CLOUD_INIT_RE.test("wx.cloud.init({ env: resourceEnv });"), false);
   assert.match(
-    buyerCloudSrc,
+    buyerPrimSrc,
     SHARED_CLOUD_INIT_RE,
-    "packages/mp-buyer/utils/cloud.ts must initialize shared CloudBase env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })",
+    "packages/mp-buyer/utils/sharedPrimitives.ts must initialize shared CloudBase env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })",
+  );
+  assert.match(
+    buyerCloudSrc,
+    /\bimport\s*\{[^}]*\binitCloudRuntime\b[^}]*\}\s*from\s*["']\.\/sharedPrimitives["']/,
+    "packages/mp-buyer/utils/cloud.ts must import initCloudRuntime from ./sharedPrimitives",
+  );
+  assert.match(
+    buyerCloudSrc,
+    /\binitBuyerCloudRuntime\s*=\s*\([^)]*\)\s*:\s*void\s*=>\s*initCloudRuntime\(/,
+    "packages/mp-buyer/utils/cloud.ts must delegate initBuyerCloudRuntime to initCloudRuntime",
   );
 });
 
