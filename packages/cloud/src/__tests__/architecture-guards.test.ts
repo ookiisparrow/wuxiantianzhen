@@ -1526,7 +1526,7 @@ test("Architecture guard: EXTERNAL_ORDER_INDEX reads/writes and purpose checks s
         out.push(`${rel}: raw SDK access on EXTERNAL_ORDER_INDEX forbidden`);
       }
       if (rel !== "packages/cloud/src/kit/orderLifecycle.ts" && rel !== "packages/cloud/src/kit/txInvariantCage.ts" && PURPOSE_FIELD_RE.test(clean)) {
-        out.push(`${rel}: scattered returnStationResale / indexPurpose access forbidden outside kit/orderLifecycle.ts`);
+        out.push(`${rel}: scattered returnStationResale / indexPurpose access forbidden outside kit/orderLifecycle.ts and kit/txInvariantCage.ts`);
       }
     }
     return out;
@@ -1793,9 +1793,7 @@ test("Architecture guard: PR-07b confines STYLES/PRODUCTS writes to catalogAdmin
   const DIRECT_WRITE_RE = new RegExp(`\\b(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${TARGET_COL}`);
   const RAW_COL_RE = new RegExp(`\\.collection\\s*\\(\\s*${TARGET_COL}\\s*\\)`);
   const RAW_MUTATE_RE = /\.(?:add|set|update|remove)\s*\(/;
-  const ANY_DB_WRITE_RE = new RegExp(`\\b(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(`);
   const NON_TX_WRITE_RE = new RegExp(`\\b(?!tx\\.)[A-Za-z_$][\\w$]*\\.(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${TARGET_COL}`);
-  const TARGET_REF_RE = new RegExp(TARGET_COL);
 
   const extractFnBlock = (src: string, name: string): { start: number; end: number; body: string } | null => {
     const m = new RegExp(`\\basync\\s+function\\s+${name}\\s*\\(`).exec(src);
@@ -1823,25 +1821,45 @@ test("Architecture guard: PR-07b confines STYLES/PRODUCTS writes to catalogAdmin
     return null;
   };
 
+  const collectTargetAliases = (src: string): string[] => {
+    const aliases = new Set<string>();
+    for (const m of src.matchAll(new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${TARGET_COL}`, "g"))) {
+      if (m[1]) aliases.add(m[1]);
+    }
+    for (const m of src.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:COLLECTIONS|C)\b/g)) {
+      for (const part of (m[1] ?? "").split(",")) {
+        const pair = /^\s*(STYLES|PRODUCTS)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*$/.exec(part);
+        if (pair) aliases.add(pair[2] ?? pair[1]!);
+      }
+    }
+    return [...aliases];
+  };
+  const hasAliasedWrite = (src: string, aliases: readonly string[], nonTxOnly: boolean): boolean => {
+    const writePrefix = nonTxOnly ? `\\b(?!tx\\.)[A-Za-z_$][\\w$]*\\.` : `\\b`;
+    return aliases.some((alias) =>
+      new RegExp(`${writePrefix}(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${alias}\\b`).test(src)
+      || (new RegExp(`\\.collection\\s*\\(\\s*${alias}\\s*\\)`).test(src) && RAW_MUTATE_RE.test(src)),
+    );
+  };
+
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
     for (const { rel, content } of entries) {
       const clean = lexJsTs(content).codeNoComments;
+      const aliases = collectTargetAliases(clean);
       if (rel !== CATALOG_OWNER) {
         if (DIRECT_WRITE_RE.test(clean) || (RAW_COL_RE.test(clean) && RAW_MUTATE_RE.test(clean))) {
           out.push(`${rel}: direct STYLES/PRODUCTS write forbidden outside ${CATALOG_OWNER}`);
-        } else if (TARGET_REF_RE.test(clean) && ANY_DB_WRITE_RE.test(clean)) {
-          const aliasMatch = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${TARGET_COL}`).exec(clean);
-          if (aliasMatch && new RegExp(`\\b(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${aliasMatch[1]}\\b`).test(clean)) {
-            out.push(`${rel}: aliased STYLES/PRODUCTS write forbidden outside ${CATALOG_OWNER}`);
-          }
+        } else if (aliases.length > 0 && hasAliasedWrite(clean, aliases, false)) {
+          out.push(`${rel}: aliased STYLES/PRODUCTS write forbidden outside ${CATALOG_OWNER}`);
         }
         continue;
       }
       if (/\bexport\s+async\s+function\s+(?:writeStyleWithLinkedTx|writeProductWithParityTx)\b/.test(clean)) {
         out.push(`${rel}: internal catalog write boundary helpers must not be exported`);
       }
-      if (RAW_COL_RE.test(clean) && RAW_MUTATE_RE.test(clean)) {
+      const hasRawAliasMut = aliases.some((a) => new RegExp(`\\.collection\\s*\\(\\s*${a}\\s*\\)`).test(clean)) && RAW_MUTATE_RE.test(clean);
+      if ((RAW_COL_RE.test(clean) && RAW_MUTATE_RE.test(clean)) || hasRawAliasMut) {
         out.push(`${rel}: raw collection mutation on STYLES/PRODUCTS forbidden`);
       }
       const blocks = [extractFnBlock(clean, "writeStyleWithLinkedTx"), extractFnBlock(clean, "writeProductWithParityTx")].filter((b): b is NonNullable<typeof b> => b !== null);
@@ -1850,13 +1868,15 @@ test("Architecture guard: PR-07b confines STYLES/PRODUCTS writes to catalogAdmin
         continue;
       }
       for (const b of blocks) {
-        if (NON_TX_WRITE_RE.test(b.body)) out.push(`${rel}: non-tx write on STYLES/PRODUCTS inside write boundary forbidden`);
+        if (NON_TX_WRITE_RE.test(b.body) || (aliases.length > 0 && hasAliasedWrite(b.body, aliases, true))) {
+          out.push(`${rel}: non-tx write on STYLES/PRODUCTS inside write boundary forbidden`);
+        }
       }
       let stripped = clean;
       for (const b of [...blocks].sort((a, b2) => b2.start - a.start)) {
         stripped = stripped.slice(0, b.start) + stripped.slice(b.end);
       }
-      if (DIRECT_WRITE_RE.test(stripped) || NON_TX_WRITE_RE.test(stripped)) {
+      if (DIRECT_WRITE_RE.test(stripped) || NON_TX_WRITE_RE.test(stripped) || (aliases.length > 0 && hasAliasedWrite(stripped, aliases, false))) {
         out.push(`${rel}: STYLES/PRODUCTS writes outside writeStyleWithLinkedTx/writeProductWithParityTx forbidden`);
       }
     }
@@ -1877,11 +1897,16 @@ test("Architecture guard: PR-07b confines STYLES/PRODUCTS writes to catalogAdmin
     { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("products").doc(id).update({ data: { priceFen: 100 } });' },
     { rel: "packages/cloud/src/services/fake.ts", content: 'const col = rawDb.collection("products"); await col.doc(id).update({ data: {} });' },
     { rel: "packages/cloud/src/services/fake.ts", content: 'const col = COLLECTIONS.PRODUCTS; await db.put(col, doc);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const S = COLLECTIONS.STYLES; const P = COLLECTIONS.PRODUCTS; await db.get(S, id); await db.put(P, doc);' },
     { rel: "packages/cloud/src/services/fake.ts", content: 'await db.put<StyleDoc & { tags?: Array<string> }>(COLLECTIONS.STYLES, doc);' },
     { rel: CATALOG_OWNER, content: 'export async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
     { rel: CATALOG_OWNER, content: 'async function writeStyleWithLinkedTx(adapter) { await adapter.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'async function writeStyleWithLinkedTx(adapter) { const S = COLLECTIONS.STYLES; await adapter.put(S, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'const S = COLLECTIONS.STYLES; async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); } export async function upsertYarnCatalogItem(db) { await db.transaction((tx) => tx.put(S, s)); }' },
+    { rel: CATALOG_OWNER, content: 'async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); } export async function upsertStyleWithBom(db) { const { PRODUCTS: P } = COLLECTIONS; await db.transaction((tx) => tx.put(P, p)); }' },
     { rel: CATALOG_OWNER, content: 'export async function upsertYarnCatalogItem(db) { await db.transaction((tx) => tx.put(COLLECTIONS.STYLES, s)); } async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
     { rel: CATALOG_OWNER, content: 'export async function upsertYarnCatalogItem(rawDb) { await rawDb.collection("styles").doc(id).update({ data: {} }); } async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'const P = COLLECTIONS.PRODUCTS; export async function upsertYarnCatalogItem(rawDb) { await rawDb.collection(P).doc(id).update({ data: {} }); } async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
     { rel: CATALOG_OWNER, content: 'async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); } export async function upsertStyleWithBom(db) { await db.transaction((tx) => tx.put(COLLECTIONS.PRODUCTS, p)); }' },
   ];
   for (const c of redCases) assert.ok(scan([c]).length >= 1, `expected PR-07b violation for ${c.rel}: ${c.content}`);
@@ -2244,10 +2269,7 @@ test("Architecture guard: PR-20b enforces explicit allowlist projections on buye
   const BUYER_ROUTE = "packages/cloud/src/runtime/routes/buyer.ts";
   const ROUTE_HELPERS = "packages/cloud/src/runtime/routes/helpers.ts";
   const ANY_REST_DESTRUCTURE_RE = /(?:const|let|var)\s*\{[^}]*,\s*\.\.\.[A-Za-z_$][\w$]*\s*\}\s*=/;
-  const BUYER_ACTIONS = [
-    "buyer.listCatalog", "buyer.saveAddress", "buyer.checkSellability", "buyer.createOrder", "buyer.listOrders",
-    "buyer.confirmReceipt", "buyer.requestRefund", "buyer.subscribeRestock", "buyer.submitTicket", "buyer.myTickets", "buyer.claimPassport",
-  ];
+  const BUYER_ROUTE_KEY_RE = /"(buyer\.[A-Za-z0-9_]+)"\s*:/g;
 
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
@@ -2257,8 +2279,10 @@ test("Architecture guard: PR-20b enforces explicit allowlist projections on buye
         if (!clean.includes('from "../projection.ts"') || !clean.includes("pick(") || ANY_REST_DESTRUCTURE_RE.test(clean) || /\bstripOrderWeaverLinks\b|\.\.\.res\b|\.\.\.safeRes\b|\bObject\.assign\b/.test(clean)) {
           out.push(`${rel}: buyer routes must project DTOs via ../projection.ts allowlist without blacklist destructuring or raw ...res spread`);
         }
-        const routeIdx = BUYER_ACTIONS.map((a) => ({ a, i: clean.indexOf(`"${a}":`) })).filter((x) => x.i >= 0).sort((x, y) => x.i - y.i);
-        if (routeIdx.length === BUYER_ACTIONS.length) {
+        const routeIdx = [...clean.matchAll(BUYER_ROUTE_KEY_RE)].map((m) => ({ a: m[1]!, i: m.index! }));
+        if (routeIdx.length === 0) {
+          out.push(`${rel}: no buyer.* route keys found in buyer route table`);
+        } else {
           for (let k = 0; k < routeIdx.length; k++) {
             const slice = clean.slice(routeIdx[k]!.i, routeIdx[k + 1]?.i ?? clean.length);
             const ok = /\b(?:pick|pickOrNull|projectOrder|handleTicketSubmit|handleTicketList)\s*\(/.test(slice);
@@ -2280,7 +2304,7 @@ test("Architecture guard: PR-20b enforces explicit allowlist projections on buye
   };
 
   assert.equal(scan([
-    { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = () => pick(doc, "_id");' },
+    { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; export const routes = { "buyer.listCatalog": () => pick(doc, "_id") };' },
     { rel: ROUTE_HELPERS, content: 'import { mapObjects, pick } from "../projection.ts"; const projectSafeTicket = (t) => ({ ...pick(t, "_id") }); export async function a() { return projectSafeTicket(await submitTicket()); } export async function b() { return mapObjects(await listTickets(), projectSafeTicket); }' },
   ]).length, 0);
 
@@ -2288,9 +2312,12 @@ test("Architecture guard: PR-20b enforces explicit allowlist projections on buye
   const liveHelpers = fs.readFileSync(path.join(ROOT, ROUTE_HELPERS), "utf8");
 
   for (const bad of [
+    { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = () => pick(doc, "_id");' },
     { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; const fn = (res) => { const { reservedStockWeaverId, ...publicRes } = res; return publicRes; };' },
     { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = (res) => ({ ...res, order: pick(res.order, "_id") });' },
     { rel: BUYER_ROUTE, content: liveBuyer.replace(/"buyer\.requestRefund":[^\n]+/, '"buyer.requestRefund": withBuyer(async ({ ctx, now }, p, u) => mall.requestMpBuyerRefund(ctx.db, { orderId: asOrderId("o"), buyerUserId: u._id, reason: "", nowUtcMs: now })),') },
+    { rel: BUYER_ROUTE, content: liveBuyer.replace("export const routes = defineRoutes({", 'export const routes = defineRoutes({\n  "buyer.newRawRoute": withBuyer(async ({ ctx }) => ctx.db.get("orders", "o1")),') },
+    { rel: BUYER_ROUTE, content: liveBuyer.replace('"buyer.claimPassport":', '"buyer.claimPassportV2":').replace(/return\s*\{\s*\.\.\.pick\(res,\s*"bagQrCode[^;]+;/, "return res;") },
     { rel: ROUTE_HELPERS, content: liveHelpers.replace(/const projectSafeTicket =[\s\S]*?;/, "const projectSafeTicket = (t) => t;") },
     { rel: ROUTE_HELPERS, content: liveHelpers.replace(/return mapObjects\(await listTickets[\s\S]*?\);/, "return listTickets(ctx.db, {});") },
   ]) {

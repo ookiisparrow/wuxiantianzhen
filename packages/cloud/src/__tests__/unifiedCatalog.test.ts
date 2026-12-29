@@ -646,3 +646,88 @@ test("PR-07b interrogate regressions: linkedProductIds anchor prevents phantom-r
   assert.equal(prodB.isOnSale, true);
   assert.deepEqual(prodB.coverFileIds, []);
 });
+
+test("PR-19b: publish, takedown, and retry keep style, -CUST style, product, and admin responses consistent", async () => {
+  const { db, ctx } = await makeSeededCtx();
+  const sku = asSkuCode("TZ-PR19B-01");
+  const custSku = asSkuCode("TZ-PR19B-01-CUST");
+  const basePayload = {
+    skuCode: sku,
+    title: "原创手工钩织发布下架重试一致挂件",
+    patternId: "pat_sasa_01",
+    standardMin: 90,
+    yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }],
+    craftFeeFen: 2800,
+    yarnPoolAccrualFen: 400,
+    priceFen: 5900,
+    enableCustomEmbroiderySku: true,
+    customCraftBonusFen: 500,
+    customEmbroideryExtraFen: 1000,
+    saleType: "made_to_order" as const,
+    coverFileIds: ["cloud://pr19b_v1.jpg"],
+    sortOrder: 7,
+  };
+
+  const pub1 = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", basePayload);
+  assert.equal(pub1.ok, true, pub1.ok ? undefined : pub1.message);
+  const pub1Data = pub1.data as { style: StyleDoc; customStyle?: StyleDoc; product: ProductDoc; patternId: string };
+  assert.equal(pub1Data.style.status, "active");
+  assert.equal(pub1Data.customStyle?.status, "active");
+  assert.equal(pub1Data.product.isOnSale, true);
+  assert.equal(pub1Data.product.priceFen, asFen(5900));
+
+  const custProd = await dispatchCloudAction(ctx, "admin.upsertProduct", {
+    _id: "prod_pr19b_cust",
+    skuCode: custSku,
+    saleType: "made_to_order",
+    title: "原创手工钩织定制款一致挂件",
+    priceFen: 6900,
+    isOnSale: true,
+  });
+  assert.equal(custProd.ok, true, custProd.ok ? undefined : custProd.message);
+
+  // Retry publish with identical payload keeps single product ID and consistent revisions/state
+  const pubRetry = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", basePayload);
+  assert.equal(pubRetry.ok, true, pubRetry.ok ? undefined : pubRetry.message);
+  const pubRetryData = pubRetry.data as { style: StyleDoc; customStyle?: StyleDoc; product: ProductDoc };
+  assert.equal(pubRetryData.product._id, pub1Data.product._id);
+  assert.equal(pubRetryData.product.isOnSale, true);
+  assert.equal(pubRetryData.style.status, "active");
+  assert.equal(pubRetryData.customStyle?.status, "active");
+  assert.equal((await db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { skuCode: sku })).length, 1);
+
+  // Take down main product and retry publish omitting isOnSale -> stays off sale
+  const offRes = await dispatchCloudAction(ctx, "admin.upsertProduct", {
+    _id: pub1Data.product._id,
+    skuCode: sku,
+    saleType: "made_to_order",
+    title: basePayload.title,
+    priceFen: 5900,
+    isOnSale: false,
+  });
+  assert.equal(offRes.ok, true, offRes.ok ? undefined : offRes.message);
+  assert.equal((offRes.data as ProductDoc).isOnSale, false);
+
+  const retryAfterOff = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { ...basePayload, isOnSale: undefined });
+  assert.equal(retryAfterOff.ok, true, retryAfterOff.ok ? undefined : retryAfterOff.message);
+  assert.equal((retryAfterOff.data as { product: ProductDoc }).product.isOnSale, false);
+  assert.equal((await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, pub1Data.product._id))?.isOnSale, false);
+
+  // Re-list via explicit isOnSale: true, then disable custom SKU -> cascades -CUST style & product off sale
+  const relist = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { ...basePayload, isOnSale: true });
+  assert.equal(relist.ok, true, relist.ok ? undefined : relist.message);
+  assert.equal((relist.data as { product: ProductDoc }).product.isOnSale, true);
+
+  const disableCust = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { ...basePayload, enableCustomEmbroiderySku: false });
+  assert.equal(disableCust.ok, true, disableCust.ok ? undefined : disableCust.message);
+  assert.equal((await db.get<StyleDoc>(COLLECTIONS.STYLES, custSku))?.status, "archived");
+  assert.equal((await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId("prod_pr19b_cust")))?.isOnSale, false);
+
+  const assets = await dispatchCloudAction(ctx, "admin.listCatalogStudioAssets", {});
+  assert.equal(assets.ok, true);
+  const assetData = assets.data as { styles: StyleDoc[]; products: ProductDoc[] };
+  assert.equal(assetData.styles.find((s) => s._id === sku)?.status, "active");
+  assert.equal(assetData.styles.find((s) => s._id === custSku), undefined);
+  assert.equal(assetData.products.find((p) => p._id === pub1Data.product._id)?.isOnSale, true);
+  assert.equal(assetData.products.find((p) => p._id === asProductId("prod_pr19b_cust"))?.isOnSale, false);
+});
