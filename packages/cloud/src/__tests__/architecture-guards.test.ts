@@ -2434,3 +2434,42 @@ test("Architecture guard: BP13-03 isolates ai-review.yml to trusted parallel wor
   assert.equal(stitchTerritory.deniedExactPaths.includes("packages/admin/index.html"), true);
   assert.equal(stitchTerritory.deniedExactPaths.includes("packages/admin/src/f3b3Core.js"), true);
 });
+
+test("Architecture guard: BP13-04 TS7 semantic route DbAdapter flow, wrapper CAS return values, and parse5 Admin index.html security", async () => {
+  const mod = (await import(pathToFileURL(path.join(ROOT, "scripts/lint/ts7-semantic-guards.mjs")).href)) as {
+    runTs7SemanticGuards: (opts?: { rootDir?: string }) => {
+      ok: boolean;
+      durationMs: number;
+      violations: Array<{ kind: string; file: string; line: number; message: string }>;
+    };
+    checkAdminIndexHtmlSecurity: (
+      rootDir?: string,
+      opts?: { htmlSource?: string; relPath?: string },
+    ) => Array<{ kind: string; file: string; line: number; message: string }>;
+  };
+
+  const live = mod.runTs7SemanticGuards({ rootDir: ROOT });
+  assert.equal(live.ok, true, JSON.stringify(live.violations));
+  const maxDurationMs = process.env.CI || process.platform === "linux" ? 15_000 : 8_000;
+  assert.ok(live.durationMs < maxDurationMs, `Expected TS7 semantic guards < ${maxDurationMs}ms, took ${live.durationMs}ms`);
+
+  const badHtmlCases: ReadonlyArray<readonly [string, string]> = [
+    ['<!doctype html><html><body><button onclick="evil()">x</button><script type="module" src="./src/console.js"></script></body></html>', "admin_html_inline_event_handler"],
+    ['<!doctype html><html><body><a href="java&#10;script:alert(1)">x</a><script type="module" src="./src/console.js"></script></body></html>', "admin_html_dangerous_url"],
+    ['<!doctype html><html><body><iframe src="data:text/html,<script>alert(1)</script>"></iframe><script type="module" src="./src/console.js"></script></body></html>', "admin_html_dangerous_url"],
+    ['<!doctype html><html><body><iframe srcdoc="<p>x</p>"></iframe><script type="module" src="./src/console.js"></script></body></html>', "admin_html_srcdoc_forbidden"],
+    ['<!doctype html><html><head><base href="https://evil.example/" /></head><body><script type="module" src="./src/console.js"></script></body></html>', "admin_html_dangerous_tag"],
+    ['<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://evil.example" /></head><body><script type="module" src="./src/console.js"></script></body></html>', "admin_html_meta_refresh_forbidden"],
+    ['<!doctype html><html><body><script>window.x = 1;</script></body></html>', "admin_html_inline_script_forbidden"],
+    ['<!doctype html><html><body><script src="https://evil.example/x.js"></script></body></html>', "admin_html_disallowed_script_src"],
+    ['<!doctype html><html><body><template><img src="x" onerror="alert(1)" /></template><script type="module" src="./src/console.js"></script></body></html>', "admin_html_inline_event_handler"],
+  ];
+
+  for (const [htmlSource, expectedKind] of badHtmlCases) {
+    const violations = mod.checkAdminIndexHtmlSecurity(ROOT, { htmlSource });
+    assert.ok(
+      violations.some((v) => v.kind === expectedKind),
+      `Expected ${expectedKind} for HTML fixture ${htmlSource}, got ${JSON.stringify(violations)}`,
+    );
+  }
+});

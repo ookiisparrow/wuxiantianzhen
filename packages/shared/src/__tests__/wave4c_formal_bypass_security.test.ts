@@ -851,4 +851,12 @@ test("Formal engine closes SANY preamble/inline-==== lexing, cfg CONSTRAINT/CHEC
   } finally {
     fs.rmSync(tmpBinSandbox, { recursive: true, force: true });
   }
+
+  const p0Mod = (await import(pathToFileURL(path.join(AUDIT_DIR, "bypass-range-p0.mjs")).href)) as {
+    B39_TS7_PROBES: ReadonlyArray<{ subId: string; relPath: string; expectedKind: string }>;
+    B39_ADMIN_HTML_PROBES: ReadonlyArray<{ subId: string; expectedKind: string }>;
+  };
+  const b39RelPaths = new Set(p0Mod.B39_TS7_PROBES.map((p) => p.relPath));
+  assert.equal(b39RelPaths.size, p0Mod.B39_TS7_PROBES.length, "Every B39 TS7 probe must use a distinct relPath");
+  assert.equal(p0Mod.B39_ADMIN_HTML_PROBES.length, 3, "Expected 3 uncoupled B39 parse5 Admin index.html probes");
 });

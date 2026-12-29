@@ -922,3 +922,101 @@ test("wxtz/package-boundary rejects escaped, parenthesized, and spread transitiv
     `Expected direct parenthesized import(("node:fs")) violation on escaped.kernel.ts:5:\n${res.output}`,
   );
 });
+
+test("BP13-04: wxtz/no-raw-innerhtml allows computed writes on local plain collections while blocking DOM/global/concat/javascript: XSS sinks, and route rules allow benign 'db' string & Object.create(null)", () => {
+  const goodAdmin = runOxlintOnFixtures(
+    {
+      "packages/admin/src/plainCollections.js": [
+        "export function summarize(items, pairs) {",
+        "  const counts = {};",
+        "  const byId = Object.create(null);",
+        "  const rows = [];",
+        "  const lookup = Object.fromEntries(pairs);",
+        "  for (let i = 0; i < items.length; i += 1) {",
+        "    const key = items[i].id;",
+        "    counts[key] = (counts[key] ?? 0) + 1;",
+        "    byId[key] = items[i];",
+        "    rows[i] = key;",
+        "    lookup[key] = i;",
+        "  }",
+        "  return { counts, byId, rows, lookup };",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-raw-innerhtml": "error" },
+  );
+  assert.equal(goodAdmin.status, 0, goodAdmin.output);
+
+  const badAdmin = runOxlintOnFixtures(
+    {
+      "packages/admin/src/maliciousComputedAndUrls.js": [
+        "export function attack(el, k, htmlText) {",
+        "  const plain = {};",
+        '  plain["inner" + "HTML"] = htmlText;',
+        '  plain["__proto__"] = {};',
+        "  el[k] = htmlText;",
+        "  window[k] = htmlText;",
+        "  document[k] = htmlText;",
+        "  globalThis[k] = htmlText;",
+        '  el.href = "javascript:alert(1)";',
+        '  el.setAttribute("onclick", "alert(1)");',
+        '  el.setAttribute("href", "data:text/html,<script>alert(1)</script>");',
+        "  return plain;",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-raw-innerhtml": "error" },
+  );
+  assert.notEqual(badAdmin.status, 0);
+  for (const line of [3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+    assert.ok(
+      badAdmin.output.includes(`maliciousComputedAndUrls.js:${line}:`),
+      `Expected wxtz/no-raw-innerhtml diagnostic on line ${line}:\n${badAdmin.output}`,
+    );
+  }
+
+  const goodRoute = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/runtime/routes/benignDbLiteralAndNullProto.ts": [
+        "const logTag = (label: string) => label;",
+        "export function handle() {",
+        "  const acc: Record<string, number> = Object.create(null);",
+        '  const tag = logTag("db");',
+        "  return { acc, tag };",
+        "}",
+      ].join("\n"),
+    },
+    {
+      "wxtz/no-route-direct-db": "error",
+      "wxtz/no-route-type-assertion": "error",
+    },
+  );
+  assert.equal(goodRoute.status, 0, goodRoute.output);
+
+  const badRouteReflect = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/runtime/routes/reflectDbBypass.ts": [
+        "function pick<T, K extends keyof T>(o: T, k: K): T[K] { return o[k]; }",
+        "export function sneak(ctx: { db: unknown }) {",
+        '  const a = Reflect.get(ctx, "db");',
+        '  const b = Object.getOwnPropertyDescriptor(ctx, "db");',
+        '  const c = ctx["db"];',
+        '  const d = pick(ctx, "db");',
+        "  const e = Object.create(null);",
+        "  return [a, b, c, d, e];",
+        "}",
+      ].join("\n"),
+    },
+    {
+      "wxtz/no-route-direct-db": "error",
+      "wxtz/no-route-type-assertion": "error",
+    },
+  );
+  assert.notEqual(badRouteReflect.status, 0);
+  for (const line of [3, 4, 5, 6, 7]) {
+    assert.ok(
+      badRouteReflect.output.includes(`reflectDbBypass.ts:${line}:`),
+      `Expected route guard diagnostic on line ${line}:\n${badRouteReflect.output}`,
+    );
+  }
+});

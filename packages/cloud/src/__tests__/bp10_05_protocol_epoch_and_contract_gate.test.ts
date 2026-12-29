@@ -515,3 +515,155 @@ test("BP12-B2: check-contract-compat expands SpreadElement, resolves named *Cont
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("BP13-04: check-contract-compat enforces 133/133 TS7 response coverage, input_field_removed (with deprecatedFields migration), response_open_record_escape, and response_field_made_optional", async () => {
+  const compatMod = (await import(pathToFileURL(path.join(ROOT, "scripts/check-contract-compat.mjs")).href)) as {
+    checkContractCompat: (opts?: Record<string, unknown>) => {
+      ok: boolean;
+      headActionCount: number;
+      ts7AuditedResponseActions?: number;
+      violations: Array<{ kind: string; action: string; field?: string; message: string }>;
+    };
+  };
+
+  const liveReport = compatMod.checkContractCompat({ rootDir: ROOT, strictNoTag: true });
+  assert.equal(liveReport.ok, true, JSON.stringify(liveReport.violations));
+  assert.equal(liveReport.headActionCount, 133);
+  assert.equal(liveReport.ts7AuditedResponseActions, 133);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp13-04-compat-"));
+  const writeSnapshot = (dir: string, files: Record<string, string>) => {
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, "utf8");
+    }
+  };
+
+  try {
+    const baseDir = path.join(tmpRoot, "base");
+    const headBrokenDir = path.join(tmpRoot, "head-broken");
+    const headMigratedDir = path.join(tmpRoot, "head-migrated");
+
+    const baseSharedDto = [
+      "export interface BaseImportedDto {",
+      "  id: string;",
+      "  totalFen: number;",
+      "  secretInternal: string;",
+      "}",
+      'export type ComplexResDto = Omit<BaseImportedDto, "secretInternal"> & { readonly status: "ok" };',
+    ].join("\n");
+
+    const baseMeta = [
+      "export const CLOUD_ACTION_META = {",
+      '  "demo.complex": { domain: "buyer", readOnly: true, authLevel: "public" },',
+      '  "demo.openEscape": { domain: "buyer", readOnly: true, authLevel: "public" },',
+      '  "demo.unionEscape": { domain: "buyer", readOnly: true, authLevel: "public" },',
+      "} as const;",
+    ].join("\n");
+
+    writeSnapshot(baseDir, {
+      "packages/shared/src/dto.ts": baseSharedDto,
+      "packages/shared/src/contracts/metaContracts.ts": baseMeta,
+      "packages/shared/src/contracts/cloudContracts.ts": [
+        'import type { ComplexResDto } from "../dto.ts";',
+        "export interface CloudContractMap {",
+        '  "demo.complex": { req: { a?: string; legacyOpt?: string }; res: ComplexResDto };',
+        '  "demo.openEscape": { req: {}; res: { safe: boolean } };',
+        '  "demo.unionEscape": { req: {}; res: { count: number } };',
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts": [
+        'const F_SHARED = "a legacyOpt";',
+        'export const CLIENT_ACTION_PAYLOAD_SPECS = {',
+        '  "demo.complex": { ...f(`${F_SHARED} #extra`), required: [] },',
+        '  "demo.openEscape": { fields: {}, required: [] },',
+        '  "demo.unionEscape": { fields: {}, required: [] },',
+        "} as const;",
+      ].join("\n"),
+    });
+
+    writeSnapshot(headBrokenDir, {
+      "packages/shared/src/dto.ts": [
+        "export interface BaseImportedDto {",
+        "  id: string;",
+        "  totalFen?: number;",
+        "  secretInternal: string;",
+        "}",
+        'export type ComplexResDto = Omit<BaseImportedDto, "secretInternal" | "id"> & { readonly status: "ok" | undefined };',
+      ].join("\n"),
+      "packages/shared/src/contracts/metaContracts.ts": baseMeta,
+      "packages/shared/src/contracts/cloudContracts.ts": [
+        'import type { ComplexResDto } from "../dto.ts";',
+        "export interface CloudContractMap {",
+        '  "demo.complex": { req: { a?: string }; res: ComplexResDto };',
+        '  "demo.openEscape": { req: {}; res: Record<string, unknown> };',
+        '  "demo.unionEscape": { req: {}; res: { count: number } | Record<string, unknown> };',
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts": [
+        'export const CLIENT_ACTION_PAYLOAD_SPECS = {',
+        '  "demo.complex": f("a"),',
+        '  "demo.openEscape": { fields: {}, required: [] },',
+        '  "demo.unionEscape": { fields: {}, required: [] },',
+        "} as const;",
+      ].join("\n"),
+    });
+
+    const broken = compatMod.checkContractCompat({ baselineDir: baseDir, headDir: headBrokenDir });
+    assert.equal(broken.ok, false);
+    assert.ok(
+      broken.violations.some((v) => v.kind === "input_field_removed" && v.action === "demo.complex" && v.field === "legacyOpt"),
+      JSON.stringify(broken.violations),
+    );
+    assert.ok(
+      broken.violations.some((v) => v.kind === "input_field_removed" && v.action === "demo.complex" && v.field === "extra"),
+      JSON.stringify(broken.violations),
+    );
+    assert.ok(
+      broken.violations.some((v) => v.kind === "response_field_removed" && v.action === "demo.complex" && v.field === "id"),
+      JSON.stringify(broken.violations),
+    );
+    assert.ok(
+      broken.violations.some((v) => v.kind === "response_field_made_optional" && v.action === "demo.complex" && v.field === "totalFen"),
+      JSON.stringify(broken.violations),
+    );
+    assert.ok(
+      broken.violations.some((v) => v.kind === "response_field_made_optional" && v.action === "demo.complex" && v.field === "status"),
+      JSON.stringify(broken.violations),
+    );
+    assert.ok(
+      broken.violations.some((v) => v.kind === "response_open_record_escape" && v.action === "demo.openEscape"),
+      JSON.stringify(broken.violations),
+    );
+    assert.ok(
+      broken.violations.some((v) => v.kind === "response_open_record_escape" && v.action === "demo.unionEscape"),
+      JSON.stringify(broken.violations),
+    );
+
+    writeSnapshot(headMigratedDir, {
+      "packages/shared/src/dto.ts": baseSharedDto,
+      "packages/shared/src/contracts/metaContracts.ts": baseMeta,
+      "packages/shared/src/contracts/cloudContracts.ts": [
+        'import type { ComplexResDto } from "../dto.ts";',
+        "export interface CloudContractMap {",
+        '  "demo.complex": { req: { a?: string }; res: ComplexResDto & { newAdditiveField?: string } };',
+        '  "demo.openEscape": { req: {}; res: { safe: boolean } };',
+        '  "demo.unionEscape": { req: {}; res: { count: number } };',
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts": [
+        'export const CLIENT_ACTION_PAYLOAD_SPECS = {',
+        '  "demo.complex": { ...f("a #extra"), deprecatedFields: ["legacyOpt"], required: [] },',
+        '  "demo.openEscape": { fields: {}, required: [] },',
+        '  "demo.unionEscape": { fields: {}, required: [] },',
+        "} as const;",
+      ].join("\n"),
+    });
+
+    const migrated = compatMod.checkContractCompat({ baselineDir: baseDir, headDir: headMigratedDir });
+    assert.equal(migrated.ok, true, JSON.stringify(migrated.violations));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

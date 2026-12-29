@@ -1192,12 +1192,47 @@ export function registerRuntimeExtension(ext) {
 
 export function runContractCompatSubVectors(sandboxDir) {
   const live = checkContractCompat({ rootDir: sandboxDir });
-  const rows = [{ id: "live_head_compat", blocked: live.ok, detail: live.ok ? `base=${live.baseTag} ok (${live.durationMs}ms)` : summarizeOutput(live.violations.map((v) => v.message).join(" | ")) }];
+  const rows = [
+    {
+      id: "live_head_compat",
+      blocked: live.ok && live.ts7AuditedResponseActions === live.headActionCount,
+      detail: live.ok
+        ? `base=${live.baseTag} ok, ts7Res=${live.ts7AuditedResponseActions}/${live.headActionCount} (${live.durationMs}ms)`
+        : summarizeOutput(live.violations.map((v) => v.message).join(" | ")),
+    },
+  ];
   for (const p of CONTRACT_COMPAT_BYPASS_PROBES) {
-    const res = withSandboxMutations(sandboxDir, [{ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace }], () => checkContractCompat({ rootDir: sandboxDir, strictNoTag: true }));
+    const res = withSandboxMutations(
+      sandboxDir,
+      [{ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace }],
+      () => checkContractCompat({ rootDir: sandboxDir, strictNoTag: true }),
+    );
     const hit = res.violations.find((v) => v.kind === p.expectedKind);
-    rows.push({ id: p.id, blocked: !res.ok && Boolean(hit), detail: hit ? hit.message : `expected ${p.expectedKind}, got ok=${res.ok}` });
+    rows.push({
+      id: p.id,
+      blocked: !res.ok && Boolean(hit),
+      detail: hit ? hit.message : `expected ${p.expectedKind}, got ok=${res.ok}`,
+    });
   }
+  const deprecatedMoveRes = withSandboxMutations(
+    sandboxDir,
+    [
+      {
+        kind: "replace",
+        relPath: "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts",
+        search: '  "auth.login": f("phoneCode phone nickname"),',
+        replace: '  "auth.login": { ...f("phoneCode phone"), deprecatedFields: ["nickname"] },',
+      },
+    ],
+    () => checkContractCompat({ rootDir: sandboxDir, strictNoTag: true }),
+  );
+  rows.push({
+    id: "deprecated_input_field_allowed",
+    blocked: deprecatedMoveRes.ok,
+    detail: deprecatedMoveRes.ok
+      ? "moving spec.fields entry to deprecatedFields passed cleanly"
+      : summarizeOutput(deprecatedMoveRes.violations.map((v) => v.message).join(" | ")),
+  });
   return rows;
 }
 export function getRuntimeExtensions() { return runtimeExtensions; }
