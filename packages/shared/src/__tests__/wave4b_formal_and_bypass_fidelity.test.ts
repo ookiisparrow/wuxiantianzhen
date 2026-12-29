@@ -16,30 +16,29 @@ const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
 type DispatchFormalDriftReport = {
   ok: boolean;
   hasDrift: boolean;
-  tier2Violations?: string[];
+  sidecarMismatches: string[];
+  constantMismatches: string[];
+  cfgMismatches: string[];
 };
 
 type DispatchReshipModule = {
   evaluateFormalDrift: (opts?: {
     rootDir?: string;
-    skipGit?: boolean;
+    skipSany?: boolean;
   }) => DispatchFormalDriftReport;
 };
 
 type OrderSplitDriftReport = {
   ok: boolean;
   hasDrift: boolean;
-  actualCoveredSha256: string;
-  tier2CheckedFiles: string[];
-  tier2Failures: string[];
+  sidecarMismatches: string[];
+  cfgMismatches: string[];
 };
 
 type OrderSplitModule = {
   collectEffectiveOrderSplitCoveredFiles: (rootDir?: string) => string[];
-  computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateOrderSplitStockDrift: (opts?: {
     rootDir?: string;
-    skipGit?: boolean;
     skipSany?: boolean;
   }) => OrderSplitDriftReport;
 };
@@ -203,191 +202,75 @@ async function collectBypassProbesAndSource(lexJsTs: (src: string) => { codeNoCo
   };
 }
 
-test("T16.1 (F-07a): check-dispatch-reship.mjs Tier-2 lexical anchors reject pre-gate polarity flip, WAL stuck clearing before throw, and missing G_ReshipLiveRefundCheck", async () => {
+test("T16.1 (F-07a): check-dispatch-reship.mjs enforces structural AST boundary, missing-file checks, and constant parity without Tier-2 false drift", async () => {
   const mod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
   const tmpRoot = createTempDispatchRepoCopy();
   try {
-    const baseline = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
+    const baseline = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
     assert.equal(baseline.ok, true, `Expected baseline evaluateFormalDrift ok=true, got ${JSON.stringify(baseline)}`);
 
     const reconcilerPath = path.join(tmpRoot, "packages/workstation/src/drivers/dispatchWalReconciler.ts");
     const origReconciler = fs.readFileSync(reconcilerPath, "utf8");
-
     try {
-      const polarityTarget = "if (!forceReconcile && !hasSubmittingDispatchCheckpoint(walPath)) return;";
-      const mutatedPolarity = origReconciler.replace(
-        polarityTarget,
-        "if (!forceReconcile && hasSubmittingDispatchCheckpoint(walPath)) return;",
-      );
-      assert.notEqual(
-        mutatedPolarity,
-        origReconciler,
-        "Expected pre-gate polarity target in dispatchWalReconciler.ts to be mutated",
-      );
-      fs.writeFileSync(reconcilerPath, mutatedPolarity, "utf8");
-      const driftPolarity = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
-      assert.equal(
-        driftPolarity.ok,
-        false,
-        "Flipping !forceReconcile && !hasSubmittingDispatchCheckpoint -> hasSubmittingDispatchCheckpoint must fail evaluateFormalDrift",
-      );
+      fs.writeFileSync(reconcilerPath, `${origReconciler}\nexport const __benignShellRefactor = 1;\n`, "utf8");
+      const benignShell = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(benignShell.ok, true, "Benign imperative shell edit must produce 0 false drift");
     } finally {
       fs.writeFileSync(reconcilerPath, origReconciler, "utf8");
     }
 
+    const kernelPath = path.join(tmpRoot, "packages/workstation/src/kernel/dispatchReship.kernel.ts");
+    const origKernel = fs.readFileSync(kernelPath, "utf8");
     try {
-      const throwTarget = "throw new DispatchWalStuckError(postDecision.stuckEntries);";
-      const mutatedClearBeforeThrow = origReconciler.replace(
-        throwTarget,
-        "await saveDispatchCheckpoints(walPath, []);\n    throw new DispatchWalStuckError(postDecision.stuckEntries);",
-      );
-      assert.notEqual(
-        mutatedClearBeforeThrow,
-        origReconciler,
-        "Expected DispatchWalStuckError throw site in dispatchWalReconciler.ts to be mutated",
-      );
-      fs.writeFileSync(reconcilerPath, mutatedClearBeforeThrow, "utf8");
-      const driftClearBeforeThrow = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
-      assert.equal(
-        driftClearBeforeThrow.ok,
-        false,
-        "Inserting saveDispatchCheckpoints(walPath, []) before DispatchWalStuckError must fail evaluateFormalDrift",
-      );
+      fs.writeFileSync(kernelPath, `import "..";\nimport "@wxtz/cloud/services/douyinCsv";\n${origKernel}`, "utf8");
+      const badBoundary = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(badBoundary.ok, false);
+      assert.ok(badBoundary.sidecarMismatches.some((m) => m.includes('bare directory relative import ".."')));
+      assert.ok(badBoundary.sidecarMismatches.some((m) => m.includes('cross-workspace package "@wxtz/cloud/services/douyinCsv"')));
 
-      const saveRemainingTarget = "saveDispatchCheckpoints(walPath, postDecision.remainingCheckpoints);";
-      const mutatedWipeRemaining = origReconciler.replace(
-        saveRemainingTarget,
-        "saveDispatchCheckpoints(walPath, []);",
-      );
-      assert.notEqual(
-        mutatedWipeRemaining,
-        origReconciler,
-        "Expected saveDispatchCheckpoints(walPath, postDecision.remainingCheckpoints) in dispatchWalReconciler.ts to be mutated",
-      );
-      fs.writeFileSync(reconcilerPath, mutatedWipeRemaining, "utf8");
-      const driftWipeRemaining = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
-      assert.equal(
-        driftWipeRemaining.ok,
-        false,
-        "Replacing postDecision.remainingCheckpoints with [] in saveDispatchCheckpoints must fail evaluateFormalDrift",
-      );
+      fs.unlinkSync(kernelPath);
+      const missingKernel = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(missingKernel.ok, false);
+      assert.ok(missingKernel.cfgMismatches.some((m) => m.includes("Missing covered file: packages/workstation/src/kernel/dispatchReship.kernel.ts")));
     } finally {
-      fs.writeFileSync(reconcilerPath, origReconciler, "utf8");
-    }
-
-    const reshipOpsPath = path.join(tmpRoot, "packages/workstation/src/drivers/cdpAutoReshipOps.ts");
-    const origReshipOps = fs.readFileSync(reshipOpsPath, "utf8");
-    try {
-      const refundGateTarget = 'if (aftersaleGate.kind === "block_before_cancel") {';
-      const mutatedReshipOps = origReshipOps.replace(
-        refundGateTarget,
-        'if (aftersaleGate.kind === "never_block_before_cancel") {',
-      );
-      assert.notEqual(
-        mutatedReshipOps,
-        origReshipOps,
-        "Expected aftersaleGate.kind === \"block_before_cancel\" in cdpAutoReshipOps.ts to be mutated",
-      );
-      fs.writeFileSync(reshipOpsPath, mutatedReshipOps, "utf8");
-      const driftRefundGate = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
-      assert.equal(
-        driftRefundGate.ok,
-        false,
-        "Mutating aftersaleGate.kind === \"block_before_cancel\" (G_ReshipLiveRefundCheck) in cdpAutoReshipOps.ts must fail evaluateFormalDrift",
-      );
-    } finally {
-      fs.writeFileSync(reshipOpsPath, origReshipOps, "utf8");
+      fs.writeFileSync(kernelPath, origKernel, "utf8");
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
-test("T16.2 (F-07b): check-order-split-stock.mjs guards packages/cloud/src/services/catalogAdmin.ts as Tier-2 shell (zero false drift on benign edit, fail-closed on decision/bypass/arg/tx-order tamper)", async () => {
+test("T16.2 (F-07b): check-order-split-stock.mjs keeps catalogAdmin.ts outside covered root files (zero false drift on edits) while guarding covered stockLock.ts AST boundaries", async () => {
   const mod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
   const targetRel = "packages/cloud/src/services/catalogAdmin.ts";
 
   const covered = mod.collectEffectiveOrderSplitCoveredFiles(ROOT);
-  assert.equal(
-    covered.includes(targetRel),
-    false,
-    `Expected ${targetRel} to be moved from Tier-1 hash to Tier-2 lexical shell guard`,
-  );
+  assert.equal(covered.includes(targetRel), false);
 
   const tmpRoot = createTempOrderSplitRepoCopy();
   try {
-    const baseHash = mod.computeCoveredFilesHash(tmpRoot);
-    const baseDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+    const baseDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipSany: true });
     assert.equal(baseDrift.ok, true, `Expected baseline OrderSplitStock drift ok=true, got ${JSON.stringify(baseDrift)}`);
-    assert.ok(baseDrift.tier2CheckedFiles.includes(targetRel), `Expected ${targetRel} in tier2CheckedFiles`);
 
     const catalogAdminAbs = path.join(tmpRoot, targetRel);
     const origCatalogAdmin = fs.readFileSync(catalogAdminAbs, "utf8");
-
     try {
       fs.writeFileSync(catalogAdminAbs, `${origCatalogAdmin}\nexport const __f07CatalogAdminBenignProbe = 1;\n`, "utf8");
-      assert.equal(mod.computeCoveredFilesHash(tmpRoot), baseHash);
-      const benignDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
-      assert.equal(benignDrift.ok, true, "Benign unrelated edit in catalogAdmin.ts must produce 0 false drift");
+      const benignDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(benignDrift.ok, true, "Unrelated edit in catalogAdmin.ts must produce 0 false drift");
     } finally {
       fs.writeFileSync(catalogAdminAbs, origCatalogAdmin, "utf8");
     }
 
-    const mutations: ReadonlyArray<readonly [string, string, string, string]> = [
-      [
-        "decision tamper: drop aftersale freeze guard in reassignManualHoldPackage",
-        'if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");',
-        "void freshPkg;",
-        "reassign_manual_hold_blocks_aftersale_freeze",
-      ],
-      [
-        "bypass call: skip releaseReservationsByDocIdsTx in reassignManualHoldPackage",
-        "const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
-        "const releaseRes = { releasedUnits: 0, touchedDocs: 0 };",
-        "reassign_manual_hold_tx_order_cancel_and_release_stock",
-      ],
-      [
-        "wrong arg: drop isRestockablePackageItem filter in restockFilteredItemsTx",
-        "await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, restockStyleMap.get(it.skuCode)), now);",
-        "await restockFilteredItemsTx(tx, pkg, () => true, now);",
-        "reassign_manual_hold_tx_order_cancel_and_release_stock",
-      ],
-      [
-        "reversed tx order: release reservations before cancelPackageShipmentAndStickerTx",
-        [
-          "    const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);",
-          "    cancelledPickupTaskId = cancelRes.cancelledTaskId; cancelledPickupOrderId = cancelRes.cancelledOrderId;",
-          "    const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
-        ].join("\n"),
-        [
-          "    const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
-          "    const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);",
-          "    cancelledPickupTaskId = cancelRes.cancelledTaskId; cancelledPickupOrderId = cancelRes.cancelledOrderId;",
-        ].join("\n"),
-        "reassign_manual_hold_tx_order_cancel_and_release_stock",
-      ],
-      [
-        "bypass call: skip releaseReservationsByDocIdsTx in holdPackageByAdmin",
-        "await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);",
-        "void stockDocIds;",
-        "hold_package_by_admin_releases_offered_stock",
-      ],
-    ];
-
-    for (const [label, search, replace, expectedInvariant] of mutations) {
-      const mutated = origCatalogAdmin.replace(search, replace);
-      assert.notEqual(mutated, origCatalogAdmin, `Expected target snippet for [${label}]`);
-      try {
-        fs.writeFileSync(catalogAdminAbs, mutated, "utf8");
-        const drift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
-        assert.equal(drift.ok, false, `Tier-2 must reject [${label}]`);
-        assert.ok(
-          drift.tier2Failures.some((f) => f.includes(expectedInvariant)),
-          `Expected tier2Failures to include ${expectedInvariant} for [${label}], got ${JSON.stringify(drift.tier2Failures)}`,
-        );
-      } finally {
-        fs.writeFileSync(catalogAdminAbs, origCatalogAdmin, "utf8");
-      }
+    const stockLockAbs = path.join(tmpRoot, "packages/cloud/src/kit/stockLock.ts");
+    const origStockLock = fs.readFileSync(stockLockAbs, "utf8");
+    try {
+      fs.writeFileSync(stockLockAbs, `import "@wxtz/workstation";\n${origStockLock}`, "utf8");
+      const crossPkgDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(crossPkgDrift.ok, false);
+      assert.ok(crossPkgDrift.sidecarMismatches.some((m) => m.includes('cross-workspace package "@wxtz/workstation"')));
+    } finally {
+      fs.writeFileSync(stockLockAbs, origStockLock, "utf8");
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

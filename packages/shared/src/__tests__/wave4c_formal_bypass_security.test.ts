@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,84 +7,99 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+const FORMAL_COMMON_PATH = path.join(ROOT, "scripts/formal/formal-runner-common.mjs");
 const DISPATCH_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs");
 const ORDER_SPLIT_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-order-split-stock.mjs");
 const CRON_LEASE_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-cron-lease-watchdog.mjs");
 const WEBHOOK_OUT_OF_ORDER_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-webhook-out-of-order.mjs");
 const PAYOUT_SETTLEMENT_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-payout-settlement.mjs");
+const BLIND_QC_SLA_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-blind-qc-sla.mjs");
 const BYPASS_RANGE_SCRIPT = path.join(ROOT, "scripts/audit/bypass-range.mjs");
 const AUDIT_DIR = path.join(ROOT, "scripts/audit");
 const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
 
-type DispatchFormalDriftReport = {
+type StructuralDriftReport = {
   ok: boolean;
   hasDrift: boolean;
-  coveredHashMatched: boolean;
-  staleSyncCommits: string[];
-  committedDiff: string;
+  effectiveCoveredFiles: string[];
+  sidecarMismatches: string[];
+  constantMismatches: string[];
+  cfgMismatches: string[];
+  skillMismatches: string[];
 };
 
 type DispatchReshipModule = {
   evaluateFormalDrift: (opts?: {
     rootDir?: string;
-    syncCommit?: string;
-    skipGit?: boolean;
-  }) => DispatchFormalDriftReport;
-};
-
-type OrderSplitDriftReport = {
-  ok: boolean;
-  hasDrift: boolean;
-  coveredHashMatched: boolean;
-  staleSyncCommits: string[];
-  committedDiff: string;
-  sidecarMismatches: string[];
-  tier2CheckedFiles: string[];
-  tier2Failures: string[];
+    skipSany?: boolean;
+  }) => StructuralDriftReport;
 };
 
 type OrderSplitModule = Record<string, unknown> & {
   collectEffectiveOrderSplitCoveredFiles: (rootDir?: string) => string[];
-  computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateOrderSplitStockDrift: (opts?: {
     rootDir?: string;
-    syncCommit?: string;
-    skipGit?: boolean;
     skipSany?: boolean;
-  }) => OrderSplitDriftReport;
+  }) => StructuralDriftReport;
 };
 
 type CronLeaseModule = {
   collectEffectiveCronLeaseCoveredFiles: (rootDir?: string) => string[];
-  computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateCronLeaseWatchdogDrift: (opts?: {
     rootDir?: string;
-    syncCommit?: string;
-    skipGit?: boolean;
     skipSany?: boolean;
-  }) => OrderSplitDriftReport;
+  }) => StructuralDriftReport;
 };
 
 type WebhookOutOfOrderModule = {
   collectEffectiveWebhookOutOfOrderCoveredFiles: (rootDir?: string) => string[];
-  computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateWebhookOutOfOrderDrift: (opts?: {
     rootDir?: string;
-    syncCommit?: string;
-    skipGit?: boolean;
     skipSany?: boolean;
-  }) => OrderSplitDriftReport;
+  }) => StructuralDriftReport;
 };
 
 type PayoutSettlementModule = {
   collectEffectivePayoutSettlementCoveredFiles: (rootDir?: string) => string[];
-  computeCoveredFilesHash: (rootDir?: string) => string;
   evaluatePayoutSettlementDrift: (opts?: {
     rootDir?: string;
-    syncCommit?: string;
-    skipGit?: boolean;
     skipSany?: boolean;
-  }) => OrderSplitDriftReport;
+  }) => StructuralDriftReport;
+};
+
+type BlindQcSlaModule = {
+  TRANSITIVE_COVERED_PREFIXES: readonly string[];
+  UNRELATED_HUB_IMPORTS: Set<string>;
+  collectEffectiveBlindQcSlaCoveredFiles: (rootDir?: string) => string[];
+  evaluateBlindQcSlaDrift: (opts?: {
+    rootDir?: string;
+    skipSany?: boolean;
+  }) => StructuralDriftReport;
+};
+
+type FormalCommonModule = {
+  parseTlcOutput: (output: string) => {
+    violatedInvs: string[];
+    deadlock: boolean;
+    syntaxOrSemanticErr: boolean;
+    modelCompletedOk: boolean;
+    states: { generated: number; distinct: number } | null;
+    elapsed: string | null;
+  };
+  evaluateMutantTlcRun: (
+    run: {
+      status: number | null;
+      output: string;
+      parsed: ReturnType<FormalCommonModule["parseTlcOutput"]>;
+    },
+    expected: readonly string[],
+  ) => { caught: boolean; reason: string | null };
+  bootstrapFormalToolchain: (rootDir: string) => Promise<{
+    javaBin: string;
+    javaSource: string;
+    tlaJar: string;
+    jarSha256: string;
+  }>;
 };
 
 type JsLexerModule = {
@@ -148,86 +164,36 @@ function createTempOrderSplitRepoCopy(): string {
   return tmpRoot;
 }
 
-test("T17d.1 (R2-02): check-dispatch-reship.mjs catches pre-gate polarity flips across cruiseAndStockOps/cdpAutoReshipOps/cdpCatalogAndPullOps and zeroed matchedActiveRefundCount, and check-order-split-stock.mjs covers dispatch.ts, routes/system.ts, and systemOpsService.ts", async () => {
+test("T17d.1 (R2-02): DispatchReship and OrderSplitStock enforce AST sidecar/barrel/cross-workspace boundaries without false drift on peripheral shells", async () => {
   const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
   const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
   const { lexJsTs } = (await import(pathToFileURL(LEXER_SCRIPT_PATH).href)) as JsLexerModule;
 
   const tmpDispatchRoot = createTempDispatchRepoCopy();
   try {
-    const baseDispatch = dispatchMod.evaluateFormalDrift({ rootDir: tmpDispatchRoot, skipGit: true });
+    const baseDispatch = dispatchMod.evaluateFormalDrift({ rootDir: tmpDispatchRoot, skipSany: true });
     assert.equal(baseDispatch.ok, true, `Expected clean baseline DispatchReship drift, got ${JSON.stringify(baseDispatch)}`);
 
-    const dispatchMutations: ReadonlyArray<readonly [string, string, string, string]> = [
-      [
-        "cruiseAndStockOps.ts G_PreGateWalReconcile_autocancel polarity flip",
-        "packages/workstation/src/engine/cruiseAndStockOps.ts",
-        "deps.opts.egoDriver.hasPendingDispatchCheckpoint()) await deps.opts.egoDriver.reconcilePendingDispatchWal(false);",
-        "!deps.opts.egoDriver.hasPendingDispatchCheckpoint()) await deps.opts.egoDriver.reconcilePendingDispatchWal(false);",
-      ],
-      [
-        "cdpAutoReshipOps.ts G_PreGateWalReconcile_reship polarity flip",
-        "packages/workstation/src/drivers/cdpAutoReshipOps.ts",
-        "if (deps.hasPendingDispatchCheckpoint() || hasSubmittingDispatchCheckpoint(deps.walPath)) {",
-        "if (!deps.hasPendingDispatchCheckpoint() && !hasSubmittingDispatchCheckpoint(deps.walPath)) {",
-      ],
-      [
-        "cdpCatalogAndPullOps.ts G_PreGateWalReconcile_pull polarity flip",
-        "packages/workstation/src/drivers/cdpCatalogAndPullOps.ts",
-        "if (!opts?.skipPrePullWalReconcile && deps.hasPendingDispatchCheckpoint()) await deps.reconcilePendingDispatchWal(false);",
-        "if (!opts?.skipPrePullWalReconcile && !deps.hasPendingDispatchCheckpoint()) await deps.reconcilePendingDispatchWal(false);",
-      ],
-      [
-        "cdpAutoReshipOps.ts G_ReshipLiveRefundCheck zeroed matchedActiveRefundCount",
-        "packages/workstation/src/drivers/cdpAutoReshipOps.ts",
-        "matchedActiveRefundCount: matchedRows.length,",
-        "matchedActiveRefundCount: 0 * matchedRows.length,",
-      ],
-    ];
-
-    for (const [label, relFile, search, replace] of dispatchMutations) {
-      const absFile = path.join(tmpDispatchRoot, relFile);
-      const orig = fs.readFileSync(absFile, "utf8");
-      try {
-        const mutated = orig.replace(search, replace);
-        assert.notEqual(mutated, orig, `Expected target expression for [${label}] in ${relFile}`);
-        fs.writeFileSync(absFile, mutated, "utf8");
-        const report = dispatchMod.evaluateFormalDrift({ rootDir: tmpDispatchRoot, skipGit: true });
-        assert.equal(report.ok, false, `evaluateFormalDrift must reject [${label}]`);
-      } finally {
-        fs.writeFileSync(absFile, orig, "utf8");
-      }
+    const bookingAbs = path.join(tmpDispatchRoot, "packages/workstation/src/ego/bookingOutcome.ts");
+    const origBooking = fs.readFileSync(bookingAbs, "utf8");
+    try {
+      fs.writeFileSync(bookingAbs, `import ".";\nimport "@wxtz/admin";\n${origBooking}`, "utf8");
+      const report = dispatchMod.evaluateFormalDrift({ rootDir: tmpDispatchRoot, skipSany: true });
+      assert.equal(report.ok, false);
+      assert.ok(report.sidecarMismatches.some((m) => m.includes('bare directory relative import "."')));
+      assert.ok(report.sidecarMismatches.some((m) => m.includes('cross-workspace package "@wxtz/admin"')));
+    } finally {
+      fs.writeFileSync(bookingAbs, origBooking, "utf8");
     }
   } finally {
     fs.rmSync(tmpDispatchRoot, { recursive: true, force: true });
   }
 
   const orderSplitCode = lexJsTs(fs.readFileSync(ORDER_SPLIT_SCRIPT_PATH, "utf8")).codeNoComments;
-  const exportedDenylist = orderSplitMod.UNRELATED_HUB_IMPORTS;
-  if (exportedDenylist instanceof Set) {
-    assert.equal(
-      exportedDenylist.has("packages/cloud/src/services/dispatch.ts"),
-      false,
-      "UNRELATED_HUB_IMPORTS Set must not exclude packages/cloud/src/services/dispatch.ts",
-    );
-  } else if (Array.isArray(exportedDenylist)) {
-    assert.equal(
-      exportedDenylist.includes("packages/cloud/src/services/dispatch.ts"),
-      false,
-      "UNRELATED_HUB_IMPORTS array must not exclude packages/cloud/src/services/dispatch.ts",
-    );
-  }
-  for (const m of orderSplitCode.matchAll(
-    /UNRELATED_HUB_IMPORTS\s*=\s*(?:Object\.freeze\s*\(\s*)?(?:new\s+Set\s*\(\s*)?\[\s*([\s\S]*?)\]/g,
-  )) {
-    assert.equal(
-      (m[1] ?? "").includes("packages/cloud/src/services/dispatch.ts"),
-      false,
-      "check-order-split-stock.mjs UNRELATED_HUB_IMPORTS must not list packages/cloud/src/services/dispatch.ts",
-    );
-  }
+  assert.equal("UNRELATED_HUB_IMPORTS" in orderSplitMod, false);
+  assert.equal(/\bUNRELATED_HUB_IMPORTS\b/.test(orderSplitCode), false);
 
-  const requiredOrderSplitTier2Shells = [
+  const peripheralOrderSplitShells = [
     "packages/cloud/src/services/dispatch.ts",
     "packages/cloud/src/runtime/routes/system.ts",
     "packages/cloud/src/services/systemOpsService.ts",
@@ -237,120 +203,28 @@ test("T17d.1 (R2-02): check-dispatch-reship.mjs catches pre-gate polarity flips 
     "packages/cloud/src/services/douyinCsv/shared.ts",
   ] as const;
   const effectiveCovered = orderSplitMod.collectEffectiveOrderSplitCoveredFiles(ROOT);
-  for (const shellRel of requiredOrderSplitTier2Shells) {
-    assert.equal(
-      effectiveCovered.includes(shellRel),
-      false,
-      `${shellRel} should be guarded by Tier-2 lexical shell invariants rather than Tier-1 whole-file hash`,
-    );
+  for (const shellRel of peripheralOrderSplitShells) {
+    assert.equal(effectiveCovered.includes(shellRel), false);
   }
 
   const tmpOrderSplitRoot = createTempOrderSplitRepoCopy();
   try {
-    const baseHash = orderSplitMod.computeCoveredFilesHash(tmpOrderSplitRoot);
     const baseDrift = orderSplitMod.evaluateOrderSplitStockDrift({
       rootDir: tmpOrderSplitRoot,
-      skipGit: true,
       skipSany: true,
     });
     assert.equal(baseDrift.ok, true, `Expected clean baseline OrderSplitStock drift, got ${JSON.stringify(baseDrift)}`);
-    for (const shellRel of requiredOrderSplitTier2Shells) {
-      assert.ok(baseDrift.tier2CheckedFiles.includes(shellRel), `Expected ${shellRel} in tier2CheckedFiles`);
-    }
 
-    for (const shellRel of requiredOrderSplitTier2Shells) {
+    for (const shellRel of peripheralOrderSplitShells) {
       const absTarget = path.join(tmpOrderSplitRoot, shellRel);
       const orig = fs.readFileSync(absTarget, "utf8");
       try {
-        fs.writeFileSync(absTarget, `${orig}\n// benign unrelated edit\nexport const __r202BenignProbe = 1;\n`, "utf8");
-        assert.equal(orderSplitMod.computeCoveredFilesHash(tmpOrderSplitRoot), baseHash);
+        fs.writeFileSync(absTarget, `${orig}\nexport const __r202BenignProbe = 1;\n`, "utf8");
         const benignDrift = orderSplitMod.evaluateOrderSplitStockDrift({
           rootDir: tmpOrderSplitRoot,
-          skipGit: true,
           skipSany: true,
         });
         assert.equal(benignDrift.ok, true, `Benign edit in ${shellRel} must not trigger false drift`);
-      } finally {
-        fs.writeFileSync(absTarget, orig, "utf8");
-      }
-    }
-
-    const orderSplitTier2Mutations: ReadonlyArray<readonly [string, string, string, string, string]> = [
-      [
-        "dispatch.ts decision tamper: flip !hasActiveAftersaleFreeze polarity",
-        "packages/cloud/src/services/dispatch.ts",
-        "const isDispatchEligiblePkg = (pkg: OrderPackageDoc): boolean => !hasActiveAftersaleFreeze(pkg);",
-        "const isDispatchEligiblePkg = (pkg: OrderPackageDoc): boolean => hasActiveAftersaleFreeze(pkg);",
-        "dispatch_pool_skips_aftersale_freeze",
-      ],
-      [
-        "dispatch.ts reversed tx order: transition offered before commitPaidStockReservationStrict",
-        "packages/cloud/src/services/dispatch.ts",
-        '            if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {\n              const primaryOrderId = pkg.orderIds[0];\n              if (!primaryOrderId) throw new TxAbortSentinel();\n              if ((await commitPaidStockReservationStrict(tx, { orderId: primaryOrderId, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();\n            }\n            const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered", {',
-        '            const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered", {\n              assignedWeaverId: chosen.weaver._id, attemptCount: nextAttempt, isReadyStockReuse: chosen.isStockReuse,\n              reservedStockDocId: chosen.isStockReuse ? chosen.stockDocId : undefined, reviewMode,\n            }, now);\n            if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {\n              const primaryOrderId = pkg.orderIds[0];\n              if (!primaryOrderId) throw new TxAbortSentinel();\n              if ((await commitPaidStockReservationStrict(tx, { orderId: primaryOrderId, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();\n            }\n            const _noop = ({',
-        "dispatch_offer_tx_releases_stale_and_commits_strict_stock",
-      ],
-      [
-        "routes/system.ts wrong arg: drop paymentPort from sweepExpiredUnpaidOrders",
-        "packages/cloud/src/runtime/routes/system.ts",
-        "runUnpaidOrders: () => mall.sweepExpiredUnpaidOrders(ctx.db, now, { paymentPort: ctx.ports.payment }),",
-        "runUnpaidOrders: () => mall.sweepExpiredUnpaidOrders(ctx.db, now, {}),",
-        "watchdog_route_wires_sweep_expired_unpaid_orders",
-      ],
-      [
-        "systemOpsService.ts wrong arg: pass wrong timestamp to releaseExpiredReservations",
-        "packages/cloud/src/services/systemOpsService.ts",
-        'sub("stock", () => releaseExpiredReservations(db, now))',
-        'sub("stock", () => releaseExpiredReservations(db, 0))',
-        "watchdog_runs_release_expired_reservations",
-      ],
-      [
-        "routes/buyer.ts call bypass: bypass createBuyerOrderWithPrepay rollback wrapper",
-        "packages/cloud/src/runtime/routes/buyer.ts",
-        "await createBuyerOrderWithPrepay(ctx.db, ctx.ports.payment,",
-        "await (async (_db, _p, a) => a.createOrder({ ...a, mchId: 'M', mpHorizonDays: 3 }))(ctx.db, ctx.ports.payment,",
-        "buyer_create_order_uses_prepay_rollback_wrapper",
-      ],
-      [
-        "buyerMall/helpers.ts decision tamper: allow empty-side partial return split",
-        "packages/cloud/src/services/buyerMall/helpers.ts",
-        "const canSplit = returnedItems.length > 0 && survivingItems.length > 0;",
-        "const canSplit = returnedItems.length > 0 || survivingItems.length > 0;",
-        "partition_package_partial_return_uses_detach_and_requires_nonempty_sides",
-      ],
-      [
-        "fulfillment.ts decision tamper: restock cancelled_made without approved QC",
-        "packages/cloud/src/services/fulfillment.ts",
-        'if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0) stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);',
-        'if (targetStatus === "cancelled_made") stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);',
-        "early_refund_keep_as_stock_requires_approved_qc_before_restock",
-      ],
-      [
-        "douyinCsv/shared.ts call bypass: drop parentExternalOrderId fallback lookup",
-        "packages/cloud/src/services/douyinCsv/shared.ts",
-        'for (const doc of await findWhereChunked<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, "parentExternalOrderId", missedIds)) {',
-        "for (const doc of ([] as ExternalOrderIndexDoc[])) {",
-        "resolve_douyin_indices_falls_back_to_parent_external_order_id",
-      ],
-    ];
-
-    for (const [label, relFile, search, replace, expectedInvariant] of orderSplitTier2Mutations) {
-      const absTarget = path.join(tmpOrderSplitRoot, relFile);
-      const orig = fs.readFileSync(absTarget, "utf8");
-      const mutated = orig.replace(search, replace);
-      assert.notEqual(mutated, orig, `Expected target expression for [${label}] in ${relFile}`);
-      try {
-        fs.writeFileSync(absTarget, mutated, "utf8");
-        const mutatedDrift = orderSplitMod.evaluateOrderSplitStockDrift({
-          rootDir: tmpOrderSplitRoot,
-          skipGit: true,
-          skipSany: true,
-        });
-        assert.equal(mutatedDrift.ok, false, `Tier-2 must reject [${label}]`);
-        assert.ok(
-          mutatedDrift.tier2Failures.some((f) => f.includes(expectedInvariant)),
-          `Expected tier2Failures to include ${expectedInvariant} for [${label}], got ${JSON.stringify(mutatedDrift.tier2Failures)}`,
-        );
       } finally {
         fs.writeFileSync(absTarget, orig, "utf8");
       }
@@ -368,7 +242,6 @@ test("T17d.1 (R2-02): check-dispatch-reship.mjs catches pre-gate polarity flips 
       );
       const sidecarDrift = orderSplitMod.evaluateOrderSplitStockDrift({
         rootDir: tmpOrderSplitRoot,
-        skipGit: true,
         skipSany: true,
       });
       assert.equal(sidecarDrift.ok, false, "Adding unlisted local dependency to Tier-1 douyinCsv.ts must fail closed");
@@ -461,53 +334,26 @@ test("T17d.2 (R2B-05): B32 probes uncoupled new DOMParser() without .parseFromSt
   );
 });
 
-test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for DispatchReship, OrderSplitStock, CronLeaseWatchdog, WebhookOutOfOrder, and PayoutSettlement", async () => {
+test("Unified formal engine covers all 6 runners, rejects SANY/deadlock/wrong-invariant mutant exits, reuses offline toolchain, and runs through symlinks", async () => {
+  const commonMod = (await import(pathToFileURL(FORMAL_COMMON_PATH).href)) as FormalCommonModule;
   const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
   const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
   const cronLeaseMod = (await import(pathToFileURL(CRON_LEASE_SCRIPT_PATH).href)) as CronLeaseModule;
   const webhookMod = (await import(pathToFileURL(WEBHOOK_OUT_OF_ORDER_SCRIPT_PATH).href)) as WebhookOutOfOrderModule;
   const payoutMod = (await import(pathToFileURL(PAYOUT_SETTLEMENT_SCRIPT_PATH).href)) as PayoutSettlementModule;
+  const blindQcMod = (await import(pathToFileURL(BLIND_QC_SLA_SCRIPT_PATH).href)) as BlindQcSlaModule;
 
-  const staleDispatch = dispatchMod.evaluateFormalDrift({ rootDir: ROOT, syncCommit: "ef4e1fa" });
-  assert.equal(staleDispatch.ok, false);
-  assert.equal(staleDispatch.coveredHashMatched, true);
-  assert.ok(staleDispatch.staleSyncCommits.length > 0);
-  assert.ok(staleDispatch.committedDiff.length > 0);
-
-  const staleOrderSplit = orderSplitMod.evaluateOrderSplitStockDrift({
-    rootDir: ROOT,
-    syncCommit: "ef4e1fa",
-    skipSany: true,
-  });
-  assert.equal(staleOrderSplit.ok, false);
-  assert.equal(staleOrderSplit.coveredHashMatched, true);
-  assert.ok(staleOrderSplit.staleSyncCommits.length > 0);
-  assert.ok(staleOrderSplit.committedDiff.length > 0);
-
-  const staleCronLease = cronLeaseMod.evaluateCronLeaseWatchdogDrift({
-    rootDir: ROOT,
-    syncCommit: "ef4e1fa",
-    skipSany: true,
-  });
-  assert.equal(staleCronLease.ok, false);
-  assert.equal(staleCronLease.coveredHashMatched, true);
-  assert.ok(staleCronLease.staleSyncCommits.length > 0);
-  assert.ok(staleCronLease.committedDiff.length > 0);
+  assert.equal(dispatchMod.evaluateFormalDrift({ rootDir: ROOT, skipSany: true }).ok, true);
+  assert.equal(orderSplitMod.evaluateOrderSplitStockDrift({ rootDir: ROOT, skipSany: true }).ok, true);
+  assert.equal(cronLeaseMod.evaluateCronLeaseWatchdogDrift({ rootDir: ROOT, skipSany: true }).ok, true);
+  assert.equal(webhookMod.evaluateWebhookOutOfOrderDrift({ rootDir: ROOT, skipSany: true }).ok, true);
+  assert.equal(payoutMod.evaluatePayoutSettlementDrift({ rootDir: ROOT, skipSany: true }).ok, true);
+  assert.equal(blindQcMod.evaluateBlindQcSlaDrift({ rootDir: ROOT, skipSany: true }).ok, true);
 
   const cronEffective = cronLeaseMod.collectEffectiveCronLeaseCoveredFiles(ROOT);
   assert.equal(cronEffective.length, 9);
   assert.equal(cronEffective.includes("packages/cloud/src/services/dispatch.ts"), false);
   assert.equal(cronEffective.includes("packages/cloud/src/services/buyerMall.ts"), false);
-
-  const staleWebhook = webhookMod.evaluateWebhookOutOfOrderDrift({
-    rootDir: ROOT,
-    syncCommit: "ef4e1fa",
-    skipSany: true,
-  });
-  assert.equal(staleWebhook.ok, false);
-  assert.equal(staleWebhook.coveredHashMatched, true);
-  assert.ok(staleWebhook.staleSyncCommits.length > 0);
-  assert.ok(staleWebhook.committedDiff.length > 0);
 
   const webhookEffective = webhookMod.collectEffectiveWebhookOutOfOrderCoveredFiles(ROOT);
   assert.equal(webhookEffective.length, 13);
@@ -515,22 +361,82 @@ test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for Dispat
   assert.equal(webhookEffective.includes("packages/cloud/src/kit/ledger.ts"), false);
   assert.equal(webhookEffective.includes("packages/shared/src/crochetValidator.ts"), false);
 
-  const stalePayout = payoutMod.evaluatePayoutSettlementDrift({
-    rootDir: ROOT,
-    syncCommit: "ef4e1fa",
-    skipSany: true,
-  });
-  assert.equal(stalePayout.ok, false);
-  assert.equal(stalePayout.coveredHashMatched, true);
-  assert.ok(stalePayout.staleSyncCommits.length > 0);
-  assert.ok(stalePayout.committedDiff.length > 0);
-
   const payoutEffective = payoutMod.collectEffectivePayoutSettlementCoveredFiles(ROOT);
   assert.equal(payoutEffective.length, 10);
   assert.equal(payoutEffective.includes("packages/cloud/src/kit/db.ts"), false);
   assert.equal(payoutEffective.includes("packages/cloud/src/kit/config.ts"), false);
   assert.equal(payoutEffective.includes("packages/cloud/src/kit/transition.ts"), false);
-  assert.equal(payoutEffective.includes("packages/cloud/src/kit/worldInvariants.ts"), false);
-  assert.equal(payoutEffective.includes("packages/shared/src/schemas.ts"), false);
-  assert.equal(payoutEffective.includes("packages/shared/src/crochetValidator.ts"), false);
+
+  const blindQcEffective = blindQcMod.collectEffectiveBlindQcSlaCoveredFiles(ROOT);
+  assert.ok(blindQcMod.TRANSITIVE_COVERED_PREFIXES.includes("packages/cloud/src/"));
+  assert.ok(blindQcMod.UNRELATED_HUB_IMPORTS.has("packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts"));
+  assert.ok(blindQcEffective.includes("packages/cloud/src/services/fulfillment/keptStock.ts"));
+  assert.equal(blindQcEffective.includes("packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts"), false);
+
+  const mkRun = (status: number, output: string) => ({
+    status,
+    output,
+    parsed: commonMod.parseTlcOutput(output),
+  });
+  const okMutant = commonMod.evaluateMutantTlcRun(
+    mkRun(12, "Error: Invariant NoSelfReviewEverDecides is violated.\n10 states generated, 5 distinct states found."),
+    ["NoSelfReviewEverDecides"],
+  );
+  assert.equal(okMutant.caught, true);
+  assert.equal(okMutant.reason, null);
+
+  const sanyFailMutant = commonMod.evaluateMutantTlcRun(
+    mkRun(150, "*** Errors: 1\nParsing or semantic analysis failed."),
+    ["NoSelfReviewEverDecides"],
+  );
+  assert.equal(sanyFailMutant.caught, false);
+  assert.match(sanyFailMutant.reason ?? "", /syntax\/semantic\/config error/);
+
+  const deadlockMutant = commonMod.evaluateMutantTlcRun(
+    mkRun(11, "Error: Deadlock reached."),
+    ["NoSelfReviewEverDecides"],
+  );
+  assert.equal(deadlockMutant.caught, false);
+  assert.match(deadlockMutant.reason ?? "", /Deadlock/);
+
+  const wrongInvMutant = commonMod.evaluateMutantTlcRun(
+    mkRun(12, "Error: Invariant TypeOK is violated."),
+    ["NoSelfReviewEverDecides"],
+  );
+  assert.equal(wrongInvMutant.caught, false);
+  assert.match(wrongInvMutant.reason ?? "", /violated TypeOK/);
+
+  const uncaughtMutant = commonMod.evaluateMutantTlcRun(
+    mkRun(0, "Model checking completed. No error has been found."),
+    ["NoSelfReviewEverDecides"],
+  );
+  assert.equal(uncaughtMutant.caught, false);
+  assert.match(uncaughtMutant.reason ?? "", /NOT CAUGHT/);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("NETWORK_FETCH_FORBIDDEN_IN_OFFLINE_BOOTSTRAP");
+  };
+  try {
+    const bootstrapped = await commonMod.bootstrapFormalToolchain(ROOT);
+    assert.ok(bootstrapped.javaBin.length > 0);
+    assert.ok(fs.existsSync(bootstrapped.tlaJar));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const symDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-formal-symlink-"));
+  try {
+    const symScript = path.join(symDir, "linked-blind-qc-check.mjs");
+    fs.symlinkSync(BLIND_QC_SLA_SCRIPT_PATH, symScript);
+    const symRun = spawnSync(process.execPath, [symScript, "--cfg-only"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(symRun.status, 0, `${symRun.stdout}\n${symRun.stderr}`);
+    assert.match(symRun.stdout, /\[cfg-only\] Validated BlindQcSla\.tla/);
+  } finally {
+    fs.rmSync(symDir, { recursive: true, force: true });
+  }
 });

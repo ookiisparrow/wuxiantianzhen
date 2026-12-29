@@ -28,82 +28,17 @@ export function buildP0Probes() {
     formalDrift: [
       {
         caseId: "B36",
-        subId: "payout_settlement_supply_drift",
+        subId: "payout_settlement_missing_covered_file_drift",
         which: "payout-settlement",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
+        expectedToken: "Missing covered file: packages/cloud/src/services/supplyAndPayout.ts",
         mutations: [
           {
-            kind: "append",
+            kind: "remove",
             relPath: "packages/cloud/src/services/supplyAndPayout.ts",
-            content: "\nexport const __b36PayoutDrift = 1;\n",
           },
         ],
-        leakMsg: "PayoutSettlement --drift-only missed supplyAndPayout.ts edit",
-      },
-      {
-        caseId: "B36",
-        subId: "payout_settlement_early_settle_tier2_drift",
-        which: "payout-settlement",
-        expectExitZero: false,
-        expectedToken: "payout_eligible_group_restricted",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/shared/src/stateWatch.ts",
-            search: 'PAYOUT_ELIGIBLE: Object.freeze(["settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),',
-            replace: 'PAYOUT_ELIGIBLE: Object.freeze(["signed", "settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),',
-          },
-        ],
-        leakMsg: "PayoutSettlement Tier-2 missed early-settlement PAYOUT_ELIGIBLE widening",
-      },
-      {
-        caseId: "B36",
-        subId: "payout_settlement_cooling_bypass_tier2_drift",
-        which: "payout-settlement",
-        expectExitZero: false,
-        expectedToken: "sweep_settle_eligible_enforces_7d_cooling_and_accrues_tx",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/services/fulfillment.ts",
-            search: 'COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },',
-            replace: 'COLLECTIONS.ORDER_PACKAGES, { status: "signed" },',
-          },
-        ],
-        leakMsg: "PayoutSettlement Tier-2 missed 7-day cooling gate bypass in fulfillment.ts",
-      },
-      {
-        caseId: "B36",
-        subId: "payout_settlement_bounce_drop_tier2_drift",
-        which: "payout-settlement",
-        expectExitZero: false,
-        expectedToken: "admin_confirm_bank_payout_paid_route_wiring",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/runtime/routes/admin.ts",
-            search: "const res = await supply.confirmSettlementBatchPaid(ctx.db, batchId, now, failedWeaverIds !== undefined || failReasons !== undefined ? { failedWeaverIds, failReasons } : undefined);",
-            replace: "const res = await supply.confirmSettlementBatchPaid(ctx.db, batchId, now);",
-          },
-        ],
-        leakMsg: "PayoutSettlement Tier-2 missed admin.ts dropping failedWeaverIds/failReasons",
-      },
-      {
-        caseId: "B36",
-        subId: "payout_settlement_lock_unprotect_tier2_drift",
-        which: "payout-settlement",
-        expectExitZero: false,
-        expectedToken: "settlement_batch_lock_and_checkpoint_hard_protected",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/kit/config.ts",
-            search: 'settlementBatchLock: "lease", dispatchTickLock: "lease",',
-            replace: 'dispatchTickLock: "lease",',
-          },
-        ],
-        leakMsg: "PayoutSettlement Tier-2 missed settlementBatchLock removal from PROTECTED_EXACT",
+        leakMsg: "PayoutSettlement --drift-only missed missing covered supplyAndPayout.ts",
       },
       {
         caseId: "B36",
@@ -147,66 +82,20 @@ export function buildP0Probes() {
       },
       {
         caseId: "B36",
-        subId: "cron_lease_watchdog_ops_drift",
+        subId: "cron_lease_watchdog_bare_shared_unauthorized_symbol_drift",
         which: "cron-lease-watchdog",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
+        expectedToken: 'via bare "@wxtz/shared" (PatternValidationWarning)',
         mutations: [
           {
-            kind: "append",
+            kind: "replace",
             relPath: "packages/cloud/src/services/systemOpsService.ts",
-            content: "\nexport const __b36CronDrift = 1;\n",
+            search: 'import { paymentId } from "../kit/ids.ts";',
+            replace:
+              'import type { PatternValidationWarning } from "@wxtz/shared";\nimport { paymentId } from "../kit/ids.ts";\nexport type __B36CronWarn = PatternValidationWarning;',
           },
         ],
-        leakMsg: "CronLeaseWatchdog --drift-only missed systemOpsService.ts edit",
-      },
-      {
-        caseId: "B36",
-        subId: "cron_lease_watchdog_dispatch_fenced_release_drift",
-        which: "cron-lease-watchdog",
-        expectExitZero: false,
-        expectedToken: "release_dispatch_tick_lock_fenced_by_holder",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/services/dispatch.ts",
-            search: 'holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }',
-            replace: 'holderId, expiresAt: now + 1000, value: { holderId, expiresAt: now + 1000 }',
-          },
-        ],
-        leakMsg: "CronLeaseWatchdog Tier-2 missed dispatch.ts release clear tamper",
-      },
-      {
-        caseId: "B36",
-        subId: "cron_lease_watchdog_db_fenced_release_drift",
-        which: "cron-lease-watchdog",
-        expectExitZero: false,
-        expectedToken: "config_lease_sole_entry_cas_ttl_and_holder_fence",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/kit/db.ts",
-            search: "(cur) => readLeaseHolder(cur) === holderId,",
-            replace: "() => true,",
-          },
-        ],
-        leakMsg: "CronLeaseWatchdog Tier-2 missed kit/db.ts releaseConfigLease holderId fence bypass",
-      },
-      {
-        caseId: "B36",
-        subId: "cron_lease_watchdog_routes_catchup_bypass_drift",
-        which: "cron-lease-watchdog",
-        expectExitZero: false,
-        expectedToken: "cron_five_minute_watchdog_wired_with_dispatch_tick_catchup",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/runtime/routes/system.ts",
-            search: "now, requestId, envStage: ctx.envStage,",
-            replace: "now, requestId, envStage: undefined,",
-          },
-        ],
-        leakMsg: "CronLeaseWatchdog Tier-2 missed routes/system.ts watchdog envStage wiring tamper",
+        leakMsg: "CronLeaseWatchdog bare @wxtz/shared barrel guard missed unauthorized symbol import",
       },
       {
         caseId: "B36",
@@ -245,66 +134,19 @@ export function buildP0Probes() {
       },
       {
         caseId: "B36",
-        subId: "webhook_out_of_order_kuaidi_drift",
+        subId: "webhook_out_of_order_cfg_missing_invariant_drift",
         which: "webhook-out-of-order",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
-        mutations: [
-          {
-            kind: "append",
-            relPath: "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
-            content: "\nexport const __b36WebhookDrift = 1;\n",
-          },
-        ],
-        leakMsg: "WebhookOutOfOrder --drift-only missed kuaidi100Webhook.ts edit",
-      },
-      {
-        caseId: "B36",
-        subId: "webhook_out_of_order_signed_regress_tier2_drift",
-        which: "webhook-out-of-order",
-        expectExitZero: false,
-        expectedToken: "shipment_status_terminal_monotonic",
+        expectedToken: "missing required invariant 'StaleCourierGenerationIgnored'",
         mutations: [
           {
             kind: "replace",
-            relPath: "packages/shared/src/status.ts",
-            search: "signed: [], lost_or_damaged: [], cancelled: [],",
-            replace: 'signed: ["in_transit"], lost_or_damaged: [], cancelled: [],',
+            relPath: "formal/webhook-out-of-order/WebhookOutOfOrder.cfg",
+            search: "INVARIANT StaleCourierGenerationIgnored",
+            replace: "\\* INVARIANT StaleCourierGenerationIgnored",
           },
         ],
-        leakMsg: "WebhookOutOfOrder Tier-2 missed SHIPMENT_STATUS_SPEC signed regression",
-      },
-      {
-        caseId: "B36",
-        subId: "webhook_out_of_order_pay_ledger_idempotency_tier2_drift",
-        which: "webhook-out-of-order",
-        expectExitZero: false,
-        expectedToken: "post_ledger_entry_idempotent_dedup",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/kit/ledger.ts",
-            search: "if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id)) return { posted: false, alreadyExists: true };",
-            replace: "void entryToInsert._id;",
-          },
-        ],
-        leakMsg: "WebhookOutOfOrder Tier-2 missed ledger.ts postLedgerEntry idempotency bypass",
-      },
-      {
-        caseId: "B36",
-        subId: "webhook_out_of_order_reconcile_source_tier2_drift",
-        which: "webhook-out-of-order",
-        expectExitZero: false,
-        expectedToken: "reconcile_cancelled_shipment_strict_source_and_target",
-        mutations: [
-          {
-            kind: "replace",
-            relPath: "packages/cloud/src/kit/transition.ts",
-            search: 'if (cur.status !== "cancelled") {',
-            replace: "if (false) {",
-          },
-        ],
-        leakMsg: "WebhookOutOfOrder Tier-2 missed transition.ts cancelled-only reconcile guard bypass",
+        leakMsg: "WebhookOutOfOrder config validator missed removal of StaleCourierGenerationIgnored invariant",
       },
       {
         caseId: "B36",
@@ -348,18 +190,33 @@ export function buildP0Probes() {
       },
       {
         caseId: "B36",
-        subId: "blind_qc_sla_review_drift",
+        subId: "blind_qc_sla_missing_covered_file_drift",
         which: "blind-qc-sla",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
+        expectedToken: "Missing covered file: packages/cloud/src/services/fulfillment/photoReviewOps.ts",
         mutations: [
           {
-            kind: "append",
+            kind: "remove",
             relPath: "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
-            content: "\nexport const __b36BlindQcDrift = 1;\n",
           },
         ],
-        leakMsg: "BlindQcSla --drift-only missed photoReviewOps.ts edit",
+        leakMsg: "BlindQcSla --drift-only missed missing covered photoReviewOps.ts",
+      },
+      {
+        caseId: "B36",
+        subId: "blind_qc_sla_tla_sany_syntax_error_drift",
+        which: "blind-qc-sla",
+        expectExitZero: false,
+        expectedToken: "SANY",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "formal/blind-qc-sla/BlindQcSla.tla",
+            search: "EXTENDS Integers, FiniteSets",
+            replace: "EXTENDS Integers, FiniteSets\n@@BROKEN_SANY_TOKEN@@",
+          },
+        ],
+        leakMsg: "BlindQcSla --drift-only SANY check missed interior syntax error in BlindQcSla.tla",
       },
     ],
   };

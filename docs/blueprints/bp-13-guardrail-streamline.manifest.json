@@ -93,7 +93,7 @@
       "id": "BP13-02a",
       "title": "形式化引擎统一收口、退役自指SYNC_COMMIT与脆弱字面量Tier-2",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": false,
       "dependsOn": [
@@ -147,7 +147,10 @@
       "branch": "refactor/bp13-02a-retire-formal-sync-and-unify-engine",
       "requiresHumanGate": false,
       "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02a",
-      "acceptanceSummary": "将 check-blind-qc-sla.mjs 迁入 formal-runner-common.mjs（保留 TRANSITIVE_COVERED_PREFIXES/UNRELATED_HUB_IMPORTS/collectEffectiveBlindQcSlaCoveredFiles，bootstrapFormalToolchain 优先调 findFormalToolchain 离线复用主工作树 tla2tools.jar，6 个 check-*.mjs 统一用 isMainModule 兼容软链）；跨 formal-runner-common.mjs、6 个 check-*.mjs 与 6 份 verify-*-formal/SKILL.md 退役自指 SYNC_COMMIT/SYNC_COVERED_SHA256 与 sliceBetween/tier2Shell，同时在 validateFormalConfigs 校验 coveredFiles 磁盘存在性、在 checkTier1Sidecars 拦截裸 '.'/'..' 与跨工作区 @wxtz/* 非 shared 引用、保留默认死锁检测与 29 个突变体单不变式归因；收紧 pr-merge.mjs FORMAL_SYNC_COMMIT_DIFF_RE 仅匹配新增 '+' 行，修复 bypass-range.mjs linkSandboxNodeModules 用 candidateFormalToolsDirs 支持链接工作树，更新形式化单测与 bypass-range 负向 formalDrift 探针（>= 6 个且覆盖全部 6 个 slug），实跑 6 套 formal:* 全绿并实现显著净减行。"
+      "acceptanceSummary": "将 check-blind-qc-sla.mjs 迁入 formal-runner-common.mjs（保留 TRANSITIVE_COVERED_PREFIXES/UNRELATED_HUB_IMPORTS/collectEffectiveBlindQcSlaCoveredFiles，bootstrapFormalToolchain 优先调 findFormalToolchain 离线复用主工作树 tla2tools.jar，6 个 check-*.mjs 统一用 isMainModule 兼容软链）；跨 formal-runner-common.mjs、6 个 check-*.mjs 与 6 份 verify-*-formal/SKILL.md 退役自指 SYNC_COMMIT/SYNC_COVERED_SHA256 与 sliceBetween/tier2Shell，同时在 validateFormalConfigs 校验 coveredFiles 磁盘存在性、在 checkTier1Sidecars 拦截裸 '.'/'..' 与跨工作区 @wxtz/* 非 shared 引用、保留默认死锁检测与 29 个突变体单不变式归因；收紧 pr-merge.mjs FORMAL_SYNC_COMMIT_DIFF_RE 仅匹配新增 '+' 行，修复 bypass-range.mjs linkSandboxNodeModules 用 candidateFormalToolsDirs 支持链接工作树，更新形式化单测与 bypass-range 负向 formalDrift 探针（>= 6 个且覆盖全部 6 个 slug），实跑 6 套 formal:* 全绿并实现显著净减行。",
+      "netProdLines": -1941,
+      "cloudBundleBytes": 1001608,
+      "note": "Unified all 6 formal runners onto formal-runner-common.mjs, retired SYNC_COMMIT/SYNC_COVERED_SHA256 and Tier-2 lexical slices, added coveredFiles disk check + bare '.'/'..' and cross-workspace AST guards + strict exit=12 mutant attribution, fixed linked-worktree .tools/formal sandbox symlink, passed all 6 formal:* suites (29/29 mutants, 0 deadlocks), netProdLines -1941, dist/cloud/wxtz-api 1,001,608 B."
     },
     {
       "id": "BP13-02b",

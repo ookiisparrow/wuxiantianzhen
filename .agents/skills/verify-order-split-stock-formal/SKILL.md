@@ -7,8 +7,6 @@ description: "对「整单毒丸 SKU 隔离 × 合包部分退款拆单 × 现�
 
 本技能用 **TLA+ / TLC** 穷举两子单父单导单、合包部分退单拆单与延迟旧物流 CSV 回导并发交错，以及现货池预占在支付网关成功/失败/熔断三分支下的全部可达状态。
 
-- **SYNC_COMMIT**：`7d6be97`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`a3f78888e1696b37ea47cfc6e0c055de52e2a00db5f5900f2008e152d271c695`（仅在确认 `formal/order-split-stock/OrderSplitStock.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-order-split-stock.mjs](../../../scripts/formal/check-order-split-stock.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对并拉齐。
 
@@ -16,9 +14,9 @@ description: "对「整单毒丸 SKU 隔离 × 合包部分退款拆单 × 现�
 
 ## 1. 触发范围与一键命令
 
-双层漂移校验（Dual-Tier）、SANY 语法校验与 `SKILL.md` 一致性（`SYNC_COMMIT`、`SYNC_COVERED_SHA256`、15 个 Tier-1 根文件与 8 个 Tier-2 壳文件）由 [scripts/formal/check-order-split-stock.mjs](../../../scripts/formal/check-order-split-stock.mjs) 作为唯一代码真源并已接入 `npm run verify`（`--drift-only`）：
+结构化边界漂移校验（`COVERED_FILES` 磁盘存在性、`TIER1_ALLOWED_SUPPORT_IMPORTS` 与 `@wxtz/shared` barrel AST 导入守卫、主配置/突变体完整性）、SANY 语法校验与 `SKILL.md` `COVERED_FILES` 一致性由 [scripts/formal/check-order-split-stock.mjs](../../../scripts/formal/check-order-split-stock.mjs) 作为唯一代码真源并已接入 `npm run verify`（`--drift-only`）：
 
-**Tier-1（15 个根文件 + 5 个 `mutants/*.cfg` / `mutants/*.tla` = 20 文件非传递 SHA-256 + fail-closed 相对 sidecar 白名单 `TIER1_ALLOWED_SUPPORT_IMPORTS`）**：
+**根覆盖文件（`COVERED_FILES`）**：
 - `packages/shared/src/status.ts`
 - `packages/shared/src/outcome.ts`
 - `packages/shared/src/doudian/orderIdentity.ts`
@@ -35,19 +33,7 @@ description: "对「整单毒丸 SKU 隔离 × 合包部分退款拆单 × 现�
 - `formal/order-split-stock/OrderSplitStock.tla`
 - `formal/order-split-stock/OrderSplitStock.cfg`
 
-任何 Tier-1 文件新增未列出的本地相对 import（含 `.js -> .ts`、`@wxtz/shared/*` 子路径或不可解析的动态 `import()`）都会立即触发 fail-closed 漂移阻断。
-
-**Tier-2（8 个命令式壳文件 / 22 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：
-- `packages/cloud/src/services/catalogAdmin.ts`（`manual_hold` 改派/放行/暂挂的售后冻结拦截、退单撤运单→释放库存→无释放才回库事务顺序）
-- `packages/cloud/src/services/dispatch.ts`（拒单/超时撤邀释放库存、派单池过滤售后冻结、3 处 `manual_hold` 兜底释放库存、派单事务先清旧预占再严格提交现货后转 `offered`）
-- `packages/cloud/src/services/systemOpsService.ts`（5 分钟巡检执行 `releaseExpiredReservations(db, now)` 与 `opts.runUnpaidOrders()` 补单失败上报）
-- `packages/cloud/src/runtime/routes/system.ts`（`cron.fiveMinuteWatchdog` 注入 `sweepExpiredUnpaidOrders(..., { paymentPort })`、`webhook.wxpay` 接入 `handleWxPaySuccessWebhook`）
-- `packages/cloud/src/runtime/routes/buyer.ts`（`buyer.createOrder` 经 `createBuyerOrderWithPrepay` 承接熔断/失败回滚并剥离织女/库存关联字段）
-- `packages/cloud/src/services/buyerMall/helpers.ts`（取消运单与取消小程序约件写入 `voidedTrackingNos`、`partitionPackageForPartialReturn` 拆单守恒、`resolvePendingRefundByAdmin` 释放预占/撤运单/QC 通过才回库）
-- `packages/cloud/src/services/fulfillment.ts`（重封袋保留历史 `voidedTrackingNos`、留货入库委托 `submitKeptStockQcWork`、早期退单留货先校验已过 QC）
-- `packages/cloud/src/services/douyinCsv/shared.ts`（`resolveDouyinExternalOrderIndices` 按 `parentExternalOrderId` 回查父单索引）
-
-`--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md` 避免改规范自循环）：即使 `SYNC_COVERED_SHA256` 已匹配，只要受覆盖 Tier-1 源码存在新于 `SYNC_COMMIT` 的提交仍会 fail-closed 报错并输出 `committedDiff`。
+任何受覆盖文件新增未列出的本地相对 import（含 `.js -> .ts`、裸 `.` / `..`、跨工作区非 `@wxtz/shared` 包、未授权 `@wxtz/shared` 符号或不可解析的动态 `import()`）都会立即触发 fail-closed 漂移阻断。
 
 凡触发漂移检查或改动上述核心逻辑时，运行完整模型检验：
 
@@ -56,9 +42,9 @@ npm run formal:order-split-stock
 ```
 
 常用调试参数：
-- `node scripts/formal/check-order-split-stock.mjs --drift-only`：仅跑 Tier-1 哈希与相对 sidecar 白名单守卫、Tier-2 词法壳不变式、配置/突变体完整性、`SKILL.md` 一致性、`SYNC_COMMIT` 新鲜度与 SANY 语法检查。
+- `node scripts/formal/check-order-split-stock.mjs --drift-only`：仅跑 `COVERED_FILES` 存在性、AST sidecar/barrel 导入守卫、配置/突变体完整性、`SKILL.md` 一致性与 SANY 语法检查。
 - `node scripts/formal/check-order-split-stock.mjs --cfg-only`：仅校验 `OrderSplitStock.cfg` 与 `mutants/*.cfg`（及可选 `mutants/*.tla`）。
-- `node scripts/formal/check-order-split-stock.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略漂移（默认 fail-closed，任何漂移必退出 1）。
+- `node scripts/formal/check-order-split-stock.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略结构漂移（默认 fail-closed，任何漂移必退出 1）。
 - `node scripts/formal/check-order-split-stock.mjs --main-only --trace` / `--mutant <name> --trace`：打印原始反例轨迹。
 
 ---
@@ -99,8 +85,6 @@ npm run formal:order-split-stock
 
 1. **区分真假缺陷**：先用 `/statechart` 读最短反例路径，按 `OrderSplitStock.tla` 动作注释核对真实代码前置条件、事务/CAS 锁粒度与写库字段——真实代码已拦截的属于**建模误差**（修正模型前置条件，切勿弱化不变式）；真实代码也能走通的属于**真实缺陷**（保留发现并报告，修前不删动作凑绿）。
 2. **代码有意变更后的同步步骤**：
-   1. 审阅 `git log <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`，确认所有变更未削弱模型守卫；
-   2. 跑 `npm run formal:order-split-stock -- --allow-drift` 查看漂移文件、TLC 全量结果与输出的 `covered files SHA-256`；
-   3. 如有语义变化，同步更新 `formal/order-split-stock/OrderSplitStock.tla`（必要时补齐 `mutants/` 并在 runner 的 `MUTANT_EXPECTATIONS` 注册）；
-   4. 重跑 `npm run formal:order-split-stock -- --allow-drift` 确认主配置与全部 4 个突变体符合预期，并用 `/statechart` 复核；
-   5. 同步更新本文件与 `scripts/formal/check-order-split-stock.mjs` 中的 `SYNC_COMMIT` 与 `SYNC_COVERED_SHA256`（以及增减时的 `COVERED_FILES`），再跑 `npm run formal:order-split-stock` 与 `npm run verify`。
+   1. 核对受覆盖源码变更，确认所有改动未削弱模型守卫；
+   2. 如有语义或依赖边界变化，同步更新 `formal/order-split-stock/OrderSplitStock.tla`（必要时补齐 `mutants/` 并在 runner 的 `MUTANT_EXPECTATIONS` 注册）、`COVERED_FILES` / `TIER1_ALLOWED_SUPPORT_IMPORTS` 与本文件；
+   3. 运行 `npm run formal:order-split-stock` 确认主配置与全部 4 个突变体符合预期并用 `/statechart` 复核，再跑 `npm run verify`。

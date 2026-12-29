@@ -291,6 +291,7 @@ export function withSandboxMutations(sandboxDir, mutations, fn) {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, prev.content, "utf8");
       } else if (prev.kind === "symlink") {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.symlinkSync(prev.target, abs, "dir");
       } else if (prev.kind === "missing") {
         pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
@@ -340,6 +341,7 @@ export async function withSandboxMutationsAsync(sandboxDir, mutations, fn) {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, prev.content, "utf8");
       } else if (prev.kind === "symlink") {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.symlinkSync(prev.target, abs, "dir");
       } else if (prev.kind === "missing") {
         pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
@@ -704,12 +706,12 @@ export function buildLegacyProbes() {
     formalDrift: [
       {
         caseId: "B18",
-        subId: "stockLock_edit_triggers_formal_drift",
+        subId: "stockLock_missing_triggers_formal_drift",
         which: "order-split",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
-        mutations: [{ kind: "append", relPath: "packages/cloud/src/kit/stockLock.ts", content: "\nexport const __b18DriftProbe = 1;\n" }],
-        leakMsg: "check-order-split-stock --drift-only exited 0 after stockLock.ts edit",
+        expectedToken: "Missing covered file: packages/cloud/src/kit/stockLock.ts",
+        mutations: [{ kind: "remove", relPath: "packages/cloud/src/kit/stockLock.ts" }],
+        leakMsg: "check-order-split-stock --drift-only exited 0 after removing covered stockLock.ts",
       },
       {
         caseId: "B18",
@@ -737,30 +739,40 @@ export function buildLegacyProbes() {
       },
       {
         caseId: "B19",
-        subId: "tier1_logistics_sync_edit_triggers_sha_drift",
+        subId: "tier1_logistics_sync_unlisted_sidecar_triggers_drift",
         which: "dispatch",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
+        expectedToken: "unlisted local sidecar",
         mutations: [
-          { kind: "append", relPath: "packages/cloud/src/services/douyinCsv/logisticsSync.ts", content: "\nexport const __b19Tier1Drift = 1;\n" },
+          {
+            kind: "write",
+            relPath: "packages/cloud/src/services/douyinCsv/__b19RogueSidecar.ts",
+            content: "export const __b19Rogue = 1;\n",
+          },
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
+            search: 'import { shipmentId } from "../../kit/ids.ts";',
+            replace: 'import { shipmentId } from "../../kit/ids.ts";\nimport { __b19Rogue } from "./__b19RogueSidecar.ts";\nvoid __b19Rogue;',
+          },
         ],
-        leakMsg: "Tier-1 logisticsSync.ts edit failed to trigger drift",
+        leakMsg: "Tier-1 logisticsSync.ts unlisted sidecar failed to trigger drift",
       },
       {
         caseId: "B19",
-        subId: "tier2_dispatch_writer_guard_removal_triggers_drift",
+        subId: "model_constant_auto_reship_max_count_mismatch_triggers_drift",
         which: "dispatch",
         expectExitZero: false,
-        expectedToken: "ambiguous_guard_prevents_wal_clear",
+        expectedToken: "AUTO_RESHIP_MAX_COUNT mismatch",
         mutations: [
           {
             kind: "replace",
-            relPath: "packages/workstation/src/writers/dispatchWriter.ts",
-            search: "if (beforeSubmitCalled && !isAmbiguous) {",
-            replace: "if (beforeSubmitCalled) {",
+            relPath: "packages/shared/src/shippingSchedule.ts",
+            search: "export const AUTO_RESHIP_MAX_COUNT = 2;",
+            replace: "export const AUTO_RESHIP_MAX_COUNT = 9;",
           },
         ],
-        leakMsg: "Tier-2 dispatchWriter.ts guard removal failed to trigger drift",
+        leakMsg: "AUTO_RESHIP_MAX_COUNT mismatch failed to trigger DispatchReship drift",
       },
     ],
   };
@@ -1121,7 +1133,7 @@ export function buildLegacyCases(waveFilter) {
             {
               id: "missing_formal_tools_fails_closed",
               runCase: () =>
-                withSandboxMutations(sandboxDir, [{ kind: "remove", relPath: ".tools" }], () => {
+                withSandboxMutations(sandboxDir, [{ kind: "remove", relPath: ".tools/formal" }], () => {
                   const res = runNode(sandboxDir, ["--test", "packages/cloud/src/__tests__/formal_order_split_stock.test.ts"]);
                   const blocked = res.status !== 0 && matchesExpectedToken(res.output, MISSING_FORMAL_TOOLS_TOKENS);
                   return {

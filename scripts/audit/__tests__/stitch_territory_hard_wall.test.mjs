@@ -297,6 +297,11 @@ test("stitch-intake-insights infers formalModels and sets allowNetGrowth=false f
     inferFormalModelsForFiles(["packages/cloud/src/services/fulfillment"], modelMap).includes("blind-qc-sla"),
     "Directory prefix touchPath packages/cloud/src/services/fulfillment must infer blind-qc-sla",
   );
+  assert.deepEqual(
+    inferFormalModelsForFiles(["packages/cloud/src/kit/address.ts"], modelMap),
+    [],
+    "Support-only TIER1_ALLOWED_SUPPORT_IMPORTS files must not inflate Stitch card formalModels",
+  );
 });
 
 test("stitch-intake-insights manifest export and CLI output conform to blueprint-manifest.schema.json and planner.validate_manifest()", () => {

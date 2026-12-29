@@ -782,16 +782,13 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
   }
 });
 
-test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar drift, AUTO_RESHIP_MAX_COUNT mismatch, cfg/mutant tamper, non-ancestor SYNC_COMMIT, and SKILL.md mismatch", async () => {
+test("Formal drift guard: check-dispatch-reship fails closed on missing covered files, sidecar/cross-workspace/bare-dir imports, AUTO_RESHIP_MAX_COUNT mismatch, cfg/mutant tamper, and SKILL.md mismatch", async () => {
   const os = await import("node:os");
   const formalUrl = pathToFileURL(path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs")).href;
   const {
-    SYNC_COMMIT,
-    SYNC_COVERED_SHA256,
     MUTANT_EXPECTATIONS,
     collectEffectiveCoveredFiles,
     checkTier1RelativeSidecars,
-    computeCoveredFilesHash,
     checkModelConstantParity,
     checkSkillSyncParity,
     readInvariantsFromCfg,
@@ -799,38 +796,28 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     validateMutantConfigs,
     evaluateFormalDrift,
   } = (await import(formalUrl)) as {
-    SYNC_COMMIT: string;
-    SYNC_COVERED_SHA256: string;
     MUTANT_EXPECTATIONS: Record<string, string[]>;
     collectEffectiveCoveredFiles: (rootDir?: string, rootFiles?: readonly string[]) => string[];
     checkTier1RelativeSidecars: (rootDir?: string, rootFiles?: readonly string[]) => string[];
-    computeCoveredFilesHash: (rootDir?: string, effectiveCoveredFiles?: readonly string[]) => string;
     checkModelConstantParity: (rootDir?: string) => string[];
-    checkSkillSyncParity: (rootDir?: string, syncCommit?: string, opts?: { skipGit?: boolean; syncCoveredSha256?: string }) => string[];
+    checkSkillSyncParity: (rootDir?: string, opts?: { coveredFiles?: readonly string[] }) => string[];
     readInvariantsFromCfg: (cfgPath: string) => string[];
     validateMainInvariants: (invs: string[]) => string[];
     validateMutantConfigs: (mutantsDir: string, targetMutant?: string | null) => { ok: boolean; files: string[]; errors: string[] };
-    evaluateFormalDrift: (opts?: { rootDir?: string; syncCommit?: string; syncCoveredSha256?: string; skipGit?: boolean }) => {
+    evaluateFormalDrift: (opts?: { rootDir?: string; skipSany?: boolean }) => {
       ok: boolean;
       hasDrift: boolean;
-      actualCoveredSha256: string;
-      coveredHashMatched: boolean;
-      coveredHashMismatch: string | null;
       effectiveCoveredFiles: string[];
       sidecarMismatches: string[];
-      tier2CheckedFiles: string[];
-      tier2Failures: string[];
       constantMismatches: string[];
       skillMismatches: string[];
       cfgMismatches: string[];
-      gitError: string | null;
     };
   };
 
-  // 1) Live repo passes Dual-Tier drift (15 non-transitive Tier-1 files + 11 Tier-2 shells), constant parity, and SKILL.md parity
   const live = evaluateFormalDrift();
   assert.equal(live.ok, true, `Unexpected formal drift on clean repo: ${JSON.stringify(live)}`);
-  assert.equal(live.effectiveCoveredFiles.length, 15, `Expected 15 Tier-1 hashed files (10 root + 5 mutants), got ${live.effectiveCoveredFiles.length}`);
+  assert.equal(live.effectiveCoveredFiles.length, 15, `Expected 15 covered files (10 root + 5 mutants), got ${live.effectiveCoveredFiles.length}`);
   for (const mustCoverTier1 of [
     "packages/shared/src/shippingSchedule.ts",
     "packages/workstation/src/ego/bookingOutcome.ts",
@@ -845,12 +832,8 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
   ]) {
     assert.ok(live.effectiveCoveredFiles.includes(mustCoverTier1), `Missing required Tier-1 formal covered file: ${mustCoverTier1}`);
   }
-  assert.ok(live.tier2CheckedFiles.includes("packages/cloud/src/services/fulfillment.ts"), "Tier-2 must guard fulfillment.ts");
-  assert.equal(live.tier2CheckedFiles.length, 11, `Expected 11 Tier-2 shells, got ${live.tier2CheckedFiles.length}`);
   assert.deepEqual(live.sidecarMismatches, [], `Unexpected Tier-1 sidecar mismatches: ${JSON.stringify(live.sidecarMismatches)}`);
-  assert.deepEqual(live.tier2Failures, [], `Unexpected Tier-2 shell failures: ${JSON.stringify(live.tier2Failures)}`);
 
-  // 2) RED proofs on real wip/pre-correct-20261216 & interrogate bypass vectors
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-formal-drift-"));
   try {
     fs.mkdirSync(path.join(tmpRoot, "packages/shared/src"), { recursive: true });
@@ -867,18 +850,18 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     );
     fs.writeFileSync(
       path.join(tmpRoot, "formal/dispatch-reship/DispatchReship.tla"),
-      "\\* reshipCount \\in 0..2\nTypeOK == reshipCount \\in 0..1\nInAutoReshipQueue == reshipCount < 1\n",
+      "\\* reshipCount \\in 0..2\nTypeOK == reshipCount \\in 0..1\nInAutoReshipQueue == reshipCount < 1\n====\n",
       "utf8",
     );
     fs.writeFileSync(path.join(tmpRoot, "formal/dispatch-reship/DispatchReship.cfg"), "SPECIFICATION Spec\n", "utf8");
     fs.writeFileSync(
       path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal/SKILL.md"),
-      "Intro mentioning SYNC_COMMIT and `deadbeef`\n- **SYNC_COMMIT**：`deadbeef`\n",
+      "Intro mentioning retired pin\n- **SYNC_COMMIT**：`deadbeef`\n",
       "utf8",
     );
     fs.writeFileSync(
       path.join(tmpRoot, "packages/workstation/src/drivers/egoCdpDriver.ts"),
-      'import { x } from "./autoReshipCancelOnly.js";\nimport { y } from "../ego/newSidecar.ts";\nexport const z = () => import(\n  "../helpers/dynSidecar.ts"\n);\nexport { x, y };\n',
+      'import ".";\nimport "@wxtz/cloud/services/douyinCsv";\nimport { x } from "./autoReshipCancelOnly.js";\nimport { y } from "../ego/newSidecar.ts";\nexport const z = () => import(\n  "../helpers/dynSidecar.ts"\n);\nexport { x, y };\n',
       "utf8",
     );
     fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/drivers/autoReshipCancelOnly.ts"), "export const x = 1;\n", "utf8");
@@ -886,70 +869,36 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/helpers/dynSidecar.ts"), "export const w = 3;\n", "utf8");
 
     const sidecarErrs = checkTier1RelativeSidecars(tmpRoot, ["packages/workstation/src/drivers/egoCdpDriver.ts"]);
+    assert.ok(sidecarErrs.some((e) => e.includes('bare directory relative import "."')), `Must reject bare '.' directory import; got ${JSON.stringify(sidecarErrs)}`);
+    assert.ok(sidecarErrs.some((e) => e.includes('cross-workspace package "@wxtz/cloud/services/douyinCsv"')), `Must reject cross-workspace non-shared import; got ${JSON.stringify(sidecarErrs)}`);
     assert.ok(sidecarErrs.some((e) => e.includes("packages/workstation/src/drivers/autoReshipCancelOnly.ts")), `Must resolve NodeNext .js -> .ts and fail closed; got ${JSON.stringify(sidecarErrs)}`);
     assert.ok(sidecarErrs.some((e) => e.includes("packages/workstation/src/ego/newSidecar.ts")), `Must catch cross-dir unlisted sidecar; got ${JSON.stringify(sidecarErrs)}`);
     assert.ok(sidecarErrs.some((e) => e.includes("packages/workstation/src/helpers/dynSidecar.ts")), `Must catch multiline dynamic import sidecar; got ${JSON.stringify(sidecarErrs)}`);
-    const covered = collectEffectiveCoveredFiles(tmpRoot, ["packages/workstation/src/ego/newSidecar.ts"]);
+    assert.ok(collectEffectiveCoveredFiles(tmpRoot, ["packages/workstation/src/ego/newSidecar.ts"]).includes("packages/workstation/src/ego/newSidecar.ts"));
 
     const constErrs = checkModelConstantParity(tmpRoot);
     assert.ok(constErrs.some((e) => e.includes("AUTO_RESHIP_MAX_COUNT mismatch")), `Expected AUTO_RESHIP_MAX_COUNT mismatch; got ${JSON.stringify(constErrs)}`);
 
-    // Hardcoded reshipCount' = 1 when AUTO_RESHIP_MAX_COUNT > 1 must also fail closed
     fs.writeFileSync(
       path.join(tmpRoot, "formal/dispatch-reship/DispatchReship.tla"),
-      "TypeOK == reshipCount \\in 0..2\nInAutoReshipQueue == reshipCount < 2\nStep == reshipCount' = 1\n",
+      "TypeOK == reshipCount \\in 0..2\nInAutoReshipQueue == reshipCount < 2\nStep == reshipCount' = 1\n====\n",
       "utf8",
     );
     const hardcodeErrs = checkModelConstantParity(tmpRoot);
     assert.ok(hardcodeErrs.some((e) => e.includes("reshipCount' = 1")), `Expected hardcoded reshipCount' = 1 failure; got ${JSON.stringify(hardcodeErrs)}`);
 
-    const skillErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT, { skipGit: true });
-    assert.ok(skillErrs.some((e) => e.includes("SYNC_COMMIT mismatch")), `Expected SKILL.md SYNC_COMMIT mismatch; got ${JSON.stringify(skillErrs)}`);
+    const skillErrs = checkSkillSyncParity(tmpRoot);
+    assert.ok(skillErrs.some((e) => e.includes("retired SYNC_COMMIT / SYNC_COVERED_SHA256")), `Expected retired SYNC_COMMIT error; got ${JSON.stringify(skillErrs)}`);
+    assert.ok(skillErrs.some((e) => e.includes("COVERED_FILES entry missing")), `Expected missing COVERED_FILES error; got ${JSON.stringify(skillErrs)}`);
 
-    // Empty cfg & missing mutants must fail closed
     assert.ok(validateMainInvariants(readInvariantsFromCfg(path.join(tmpRoot, "formal/dispatch-reship/DispatchReship.cfg"))).length >= 3);
     assert.equal(validateMutantConfigs(path.join(tmpRoot, "formal/dispatch-reship/mutants")).ok, false);
     assert.equal(validateMutantConfigs(path.join(ROOT, "formal/dispatch-reship/mutants"), "nonexistent_mutant").ok, false);
     assert.ok(Object.keys(MUTANT_EXPECTATIONS).length >= 5);
 
-    const drifted = evaluateFormalDrift({ rootDir: tmpRoot, syncCommit: SYNC_COMMIT, skipGit: true });
-    assert.equal(drifted.ok, false, "evaluateFormalDrift must fail closed on constant/cfg/mutant/SKILL mismatch");
-    assert.ok(drifted.cfgMismatches.length >= 1);
-
-    // Non-ancestor SYNC_COMMIT (invalid/unrelated commit) must fail closed when git is enabled
-    const badAncestor = evaluateFormalDrift({ rootDir: ROOT, syncCommit: "0000000000000000000000000000000000000000" });
-    assert.equal(badAncestor.ok, false);
-    assert.ok(badAncestor.gitError);
-
-    // Tampered or empty SYNC_COVERED_SHA256 must fail closed even on clean git state or skipGit
-    const badHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "0".repeat(64) });
-    assert.equal(badHash.ok, false);
-    assert.equal(badHash.coveredHashMatched, false);
-    assert.ok(badHash.coveredHashMismatch);
-
-    const emptyHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "", skipGit: true });
-    assert.equal(emptyHash.ok, false, "empty SYNC_COVERED_SHA256 must fail closed, never fail open");
-    assert.equal(emptyHash.hasDrift, true);
-    assert.equal(emptyHash.coveredHashMatched, false);
-    assert.ok(emptyHash.skillMismatches.length >= 1, "empty SYNC_COVERED_SHA256 must report SKILL parity error");
-
-    fs.writeFileSync(
-      path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal/SKILL.md"),
-      `- **SYNC_COMMIT**：\`${SYNC_COMMIT}\`\n`,
-      "utf8",
-    );
-    const missingSkillShaErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT, { skipGit: true });
-    assert.ok(
-      missingSkillShaErrs.some((e) => e.includes("SYNC_COVERED_SHA256")),
-      `SKILL.md missing SYNC_COVERED_SHA256 must fail closed even when opts.syncCoveredSha256 is omitted; got ${JSON.stringify(missingSkillShaErrs)}`,
-    );
-
-    // 1-byte mutation of a covered file must change computeCoveredFilesHash
-    const hashBefore = computeCoveredFilesHash(tmpRoot, covered);
-    fs.appendFileSync(path.join(tmpRoot, "packages/workstation/src/ego/newSidecar.ts"), " ", "utf8");
-    const hashAfter = computeCoveredFilesHash(tmpRoot, covered);
-    assert.notEqual(hashAfter, hashBefore);
-    assert.equal(SYNC_COVERED_SHA256.length, 64);
+    const drifted = evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+    assert.equal(drifted.ok, false, "evaluateFormalDrift must fail closed on missing covered files, constant, cfg, mutant, and SKILL mismatch");
+    assert.ok(drifted.cfgMismatches.some((e) => e.includes("Missing covered file:")));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

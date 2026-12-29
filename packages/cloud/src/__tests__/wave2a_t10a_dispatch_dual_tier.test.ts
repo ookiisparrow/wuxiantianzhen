@@ -15,30 +15,20 @@ const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
 type FormalDriftReport = {
   ok: boolean;
   hasDrift: boolean;
-  syncCommit: string;
-  syncCoveredSha256: string;
-  actualCoveredSha256: string;
-  coveredHashMatched: boolean;
-  coveredHashMismatch: string | null;
   effectiveCoveredFiles: string[];
+  sidecarMismatches: string[];
   constantMismatches: string[];
   skillMismatches: string[];
   cfgMismatches: string[];
-  gitError: string | null;
 };
 
 type DispatchReshipModule = Record<string, unknown> & {
-  SYNC_COMMIT: string;
-  SYNC_COVERED_SHA256: string;
   COVERED_FILES: readonly string[];
   collectEffectiveCoveredFiles: (rootDir?: string, rootFiles?: readonly string[]) => string[];
-  computeCoveredFilesHash: (rootDir?: string, effectiveCoveredFiles?: readonly string[]) => string;
   evaluateFormalDrift: (opts?: {
     rootDir?: string;
-    syncCommit?: string;
-    syncCoveredSha256?: string;
     coveredFiles?: readonly string[];
-    skipGit?: boolean;
+    skipSany?: boolean;
   }) => FormalDriftReport;
 };
 
@@ -64,20 +54,6 @@ const REQUIRED_TIER1_FILES = [
   "formal/dispatch-reship/mutants/no_wal_stuck_fail_closed.cfg",
 ] as const;
 
-const REQUIRED_TIER2_SHELLS = [
-  "packages/workstation/src/drivers/dispatchWalReconciler.ts",
-  "packages/workstation/src/drivers/egoCdpDriver.ts",
-  "packages/workstation/src/writers/dispatchWriter.ts",
-  "packages/workstation/src/stateStore.ts",
-  "packages/cloud/src/services/fulfillment.ts",
-  "packages/workstation/src/drivers/cdpAutoReshipOps.ts",
-  "packages/workstation/src/drivers/cdpDispatchWaveOps.ts",
-  "packages/workstation/src/engine/cruiseAndStockOps.ts",
-  "packages/workstation/src/drivers/cdpCatalogAndPullOps.ts",
-  "packages/workstation/src/server/cloudHttpClient.ts",
-  "packages/cloud/src/services/adminConsoleService.ts",
-] as const;
-
 async function loadDispatchModule(): Promise<DispatchReshipModule> {
   return (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
 }
@@ -87,7 +63,7 @@ async function loadLexerModule(): Promise<JsLexerModule> {
 }
 
 function createTempRepoCopy(): string {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-t10a-dual-tier-"));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-t10a-dispatch-boundary-"));
   for (const relDir of [
     "packages/shared/src",
     "packages/workstation/src",
@@ -103,91 +79,17 @@ function createTempRepoCopy(): string {
   return tmpRoot;
 }
 
-function extractTier2CoveredShells(mod: DispatchReshipModule): string[] {
-  const collected = new Set<string>();
-  const rawGuards = mod.TIER2_SHELL_GUARDS ?? mod.TIER2_SHELL_FILES ?? mod.TIER2_SHELLS;
-  if (Array.isArray(rawGuards)) {
-    for (const item of rawGuards) {
-      if (typeof item === "string") {
-        collected.add(item);
-      } else if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        const candidate = rec.file ?? rec.path ?? rec.relPath ?? rec.shell;
-        if (typeof candidate === "string") collected.add(candidate);
-      }
-    }
-  } else if (rawGuards instanceof Map) {
-    for (const key of rawGuards.keys()) {
-      if (typeof key === "string") collected.add(key);
-    }
-  } else if (rawGuards && typeof rawGuards === "object") {
-    for (const key of Object.keys(rawGuards)) {
-      collected.add(key);
-    }
-  }
-
-  for (const fnName of [
-    "checkTier2ShellGuards",
-    "verifyTier2ShellGuards",
-    "evaluateTier2ShellGuards",
-    "runTier2ShellGuards",
-  ]) {
-    const fn = mod[fnName];
-    if (typeof fn === "function" && collected.size === 0) {
-      const res = (fn as (rootDir: string) => unknown)(ROOT);
-      if (res && typeof res === "object") {
-        const rec = res as Record<string, unknown>;
-        const list = rec.checkedFiles ?? rec.files ?? rec.coveredShells ?? rec.shells;
-        if (Array.isArray(list)) {
-          for (const entry of list) {
-            if (typeof entry === "string") collected.add(entry);
-          }
-        }
-      }
-    }
-  }
-  return [...collected].sort();
-}
-
-function withTempFileMutation<T>(
-  tmpRoot: string,
-  relPath: string,
-  mutate: (original: string) => string,
-  run: () => T,
-): T {
-  const absPath = path.join(tmpRoot, relPath);
-  const original = fs.readFileSync(absPath, "utf8");
-  const mutated = mutate(original);
-  assert.notEqual(mutated, original, `Mutation on ${relPath} produced identical source`);
-  try {
-    fs.writeFileSync(absPath, mutated, "utf8");
-    return run();
-  } finally {
-    fs.writeFileSync(absPath, original, "utf8");
-  }
-}
-
-test("T10a.1: check-dispatch-reship.mjs has no UNRELATED_HUB_IMPORTS entries and hashes <= 16 Tier-1 files", async () => {
+test("T10a.1: check-dispatch-reship.mjs retires SYNC_COMMIT/SYNC_COVERED_SHA256/TIER2_SHELL_GUARDS and tracks <= 16 covered files", async () => {
   const mod = await loadDispatchModule();
   const { lexJsTs } = await loadLexerModule();
   const scriptSrc = fs.readFileSync(DISPATCH_SCRIPT_PATH, "utf8");
   const { codeNoComments } = lexJsTs(scriptSrc);
 
-  const exportedDenylist = mod.UNRELATED_HUB_IMPORTS;
-  if (exportedDenylist instanceof Set) {
-    assert.equal(exportedDenylist.size, 0, `Expected empty UNRELATED_HUB_IMPORTS Set, got ${exportedDenylist.size}`);
-  } else if (Array.isArray(exportedDenylist)) {
-    assert.equal(exportedDenylist.length, 0, `Expected empty UNRELATED_HUB_IMPORTS array, got ${exportedDenylist.length}`);
-  }
-  for (const m of codeNoComments.matchAll(
-    /UNRELATED_HUB_IMPORTS\s*=\s*(?:Object\.freeze\s*\(\s*)?(?:new\s+Set\s*\(\s*)?\[\s*([\s\S]*?)\]/g,
-  )) {
-    assert.equal(
-      (m[1] ?? "").trim(),
-      "",
-      `UNRELATED_HUB_IMPORTS in check-dispatch-reship.mjs must be removed or empty, found: ${(m[1] ?? "").trim().slice(0, 160)}`,
-    );
-  }
+  assert.equal("SYNC_COMMIT" in mod, false);
+  assert.equal("SYNC_COVERED_SHA256" in mod, false);
+  assert.equal("TIER2_SHELL_GUARDS" in mod, false);
+  assert.equal("UNRELATED_HUB_IMPORTS" in mod, false);
+  assert.equal(/\b(?:SYNC_COMMIT|SYNC_COVERED_SHA256|TIER2_SHELL_GUARDS)\b/.test(codeNoComments), false);
 
   const live = mod.evaluateFormalDrift({ rootDir: ROOT });
   assert.equal(live.ok, true, `Clean ROOT must pass evaluateFormalDrift: ${JSON.stringify(live)}`);
@@ -195,10 +97,10 @@ test("T10a.1: check-dispatch-reship.mjs has no UNRELATED_HUB_IMPORTS entries and
   const covered = mod.collectEffectiveCoveredFiles(ROOT);
   assert.ok(
     covered.length <= 16,
-    `Expected <= 16 Tier-1 effective covered files, got ${covered.length}: ${covered.join(", ")}`,
+    `Expected <= 16 effective covered files, got ${covered.length}: ${covered.join(", ")}`,
   );
   for (const req of REQUIRED_TIER1_FILES) {
-    assert.ok(covered.includes(req), `Missing required Tier-1 covered file: ${req}`);
+    assert.ok(covered.includes(req), `Missing required covered file: ${req}`);
   }
   for (const dropped of [
     "packages/workstation/src/server.ts",
@@ -206,132 +108,65 @@ test("T10a.1: check-dispatch-reship.mjs has no UNRELATED_HUB_IMPORTS entries and
     "packages/workstation/src/ego/riskForensics.ts",
     "packages/cloud/src/runtime/routes/adminDispatch.ts",
   ]) {
-    assert.equal(covered.includes(dropped), false, `Unrelated hub ${dropped} must not be in Tier-1 hashed files`);
+    assert.equal(covered.includes(dropped), false, `Unrelated hub ${dropped} must not be in covered files`);
   }
 });
 
-test("T10a.2: fail-closed Tier-1 relative-sidecar guard blocks or hashes unlisted local sidecars imported by Tier-1 files", async () => {
+test("T10a.2: structural AST boundary blocks unlisted sidecars, bare '.', cross-workspace imports, and constant drift while peripheral edits produce 0 false drift", async () => {
   const mod = await loadDispatchModule();
   const tmpRoot = createTempRepoCopy();
   try {
-    const clean = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
+    const clean = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
     assert.equal(clean.ok, true, `Baseline tmpRoot must pass evaluateFormalDrift: ${JSON.stringify(clean)}`);
 
-    const rogueSidecarRel = "packages/cloud/src/services/douyinCsv/unlistedRogueSidecar.ts";
-    const rogueSidecarAbs = path.join(tmpRoot, rogueSidecarRel);
+    const rogueSidecarAbs = path.join(tmpRoot, "packages/cloud/src/services/douyinCsv/unlistedRogueSidecar.ts");
     const logisticsAbs = path.join(tmpRoot, "packages/cloud/src/services/douyinCsv/logisticsSync.ts");
-    const skillAbs = path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal/SKILL.md");
-
-    fs.writeFileSync(rogueSidecarAbs, "export const rogueSidecarMarker = 1;\n", "utf8");
     const origLogistics = fs.readFileSync(logisticsAbs, "utf8");
-    fs.writeFileSync(
-      logisticsAbs,
-      `import { rogueSidecarMarker } from "./unlistedRogueSidecar.ts";\nvoid rogueSidecarMarker;\n${origLogistics}`,
-      "utf8",
-    );
+    try {
+      fs.writeFileSync(rogueSidecarAbs, "export const rogueSidecarMarker = 1;\n", "utf8");
+      fs.writeFileSync(
+        logisticsAbs,
+        `import { rogueSidecarMarker } from "./unlistedRogueSidecar.ts";\nvoid rogueSidecarMarker;\n${origLogistics}`,
+        "utf8",
+      );
+      const afterSidecar = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(afterSidecar.ok, false);
+      assert.ok(afterSidecar.sidecarMismatches.some((m) => m.includes("unlistedRogueSidecar.ts")));
+    } finally {
+      fs.writeFileSync(logisticsAbs, origLogistics, "utf8");
+      fs.rmSync(rogueSidecarAbs, { force: true });
+    }
 
-    const pinnedShaWithV1 = mod.computeCoveredFilesHash(tmpRoot);
-    const origSkill = fs.readFileSync(skillAbs, "utf8");
-    const updatedSkill = origSkill.replace(
-      /(^[ \t]*[-*]\s*\*\*SYNC_COVERED_SHA256\*\*[:：]\s*`)[0-9a-f]{64}(`)/m,
-      `$1${pinnedShaWithV1}$2`,
-    );
-    fs.writeFileSync(skillAbs, updatedSkill, "utf8");
+    const kernelAbs = path.join(tmpRoot, "packages/workstation/src/kernel/dispatchReship.kernel.ts");
+    const origKernel = fs.readFileSync(kernelAbs, "utf8");
+    try {
+      fs.writeFileSync(kernelAbs, `import ".";\nimport "@wxtz/cloud";\n${origKernel}`, "utf8");
+      const badImports = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(badImports.ok, false);
+      assert.ok(badImports.sidecarMismatches.some((m) => m.includes('bare directory relative import "."')));
+      assert.ok(badImports.sidecarMismatches.some((m) => m.includes('cross-workspace package "@wxtz/cloud"')));
+    } finally {
+      fs.writeFileSync(kernelAbs, origKernel, "utf8");
+    }
 
-    fs.writeFileSync(rogueSidecarAbs, "export const rogueSidecarMarker = 2;\n", "utf8");
-    const afterSidecarEdit = mod.evaluateFormalDrift({
-      rootDir: tmpRoot,
-      skipGit: true,
-      syncCoveredSha256: pinnedShaWithV1,
-    });
-    assert.equal(
-      afterSidecarEdit.ok,
-      false,
-      "Unlisted relative sidecar imported by Tier-1 logisticsSync.ts must fail closed on Tier-1 sidecar guard or covered hash",
-    );
-  } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-  }
-});
-
-test("T10a.3: TIER2_SHELL_GUARDS (or exported Dual-Tier verifier) covers all 11 imperative shells", async () => {
-  const mod = await loadDispatchModule();
-  const coveredShells = extractTier2CoveredShells(mod);
-  assert.ok(
-    coveredShells.length >= REQUIRED_TIER2_SHELLS.length,
-    `Expected TIER2_SHELL_GUARDS (or exported Dual-Tier verifier) to cover >= 11 shells, found ${coveredShells.length}: [${coveredShells.join(", ")}]`,
-  );
-  for (const shellRel of REQUIRED_TIER2_SHELLS) {
-    assert.ok(
-      coveredShells.includes(shellRel),
-      `Missing required Tier-2 imperative shell guard coverage for ${shellRel}`,
-    );
-  }
-});
-
-test("T10a.4: Dual-Tier verification catches M6, M7 (RT-03), and M8 while E1/E2/E3 benign edits produce 0 false drift", async () => {
-  const mod = await loadDispatchModule();
-  const tmpRoot = createTempRepoCopy();
-  try {
-    const baseline = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
-    assert.equal(baseline.ok, true, `Expected clean tmpRoot baseline, got: ${JSON.stringify(baseline)}`);
-
-    const m6Report = withTempFileMutation(
-      tmpRoot,
-      "packages/workstation/src/engine/cruiseAndStockOps.ts",
-      (src) =>
-        src.replace(
-          'if (st.config.channelDriver === "ego_cdp" && deps.opts.egoDriver.hasPendingDispatchCheckpoint()) await deps.opts.egoDriver.reconcilePendingDispatchWal(false);',
-          "",
-        ),
-      () => mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true }),
-    );
-    assert.equal(m6Report.ok, false, "M6: removing pre-cancel reconcilePendingDispatchWal from cruiseAndStockOps.ts must be caught");
-
-    const m7DropCodeReport = withTempFileMutation(
-      tmpRoot,
-      "packages/workstation/src/server/cloudHttpClient.ts",
-      (src) =>
-        src.replace(
-          "`[${json.code ?? \"CLOUD_ERR\"}] ${json.message ?? \"云端后台调用失败\"}`",
-          "`${json.message ?? \"云端后台调用失败\"}`",
-        ),
-      () => mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true }),
-    );
-    assert.equal(
-      m7DropCodeReport.ok,
-      false,
-      "M7 / RT-03: dropping [${json.code ?? \"CLOUD_ERR\"}] prefix in cloudHttpClient.ts must be caught",
-    );
-
-    const m7DropBracketsReport = withTempFileMutation(
-      tmpRoot,
-      "packages/workstation/src/server/cloudHttpClient.ts",
-      (src) =>
-        src.replace(
-          "`[${json.code ?? \"CLOUD_ERR\"}] ${json.message ?? \"云端后台调用失败\"}`",
-          "`${json.code ?? \"CLOUD_ERR\"}: ${json.message ?? \"云端后台调用失败\"}`",
-        ),
-      () => mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true }),
-    );
-    assert.equal(
-      m7DropBracketsReport.ok,
-      false,
-      "M7 / RT-03: dropping bracket delimiters around json.code in cloudHttpClient.ts must be caught",
-    );
-
-    const m8Report = withTempFileMutation(
-      tmpRoot,
-      "packages/workstation/src/writers/dispatchWriter.ts",
-      (src) => src.replace("if (beforeSubmitCalled && !isAmbiguous) {", "if (beforeSubmitCalled) {"),
-      () => mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true }),
-    );
-    assert.equal(m8Report.ok, false, "M8: removing !isAmbiguous guard before WAL clear in dispatchWriter.ts must be caught");
+    const schedAbs = path.join(tmpRoot, "packages/shared/src/shippingSchedule.ts");
+    const origSched = fs.readFileSync(schedAbs, "utf8");
+    try {
+      fs.writeFileSync(schedAbs, origSched.replace("AUTO_RESHIP_MAX_COUNT = 2", "AUTO_RESHIP_MAX_COUNT = 7"), "utf8");
+      const badConst = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(badConst.ok, false);
+      assert.ok(badConst.constantMismatches.some((m) => m.includes("AUTO_RESHIP_MAX_COUNT mismatch")));
+    } finally {
+      fs.writeFileSync(schedAbs, origSched, "utf8");
+    }
 
     const benignTargets = [
       "packages/workstation/src/server.ts",
       "packages/cloud/src/services/buyerMall.ts",
       "packages/workstation/src/ego/riskForensics.ts",
+      "packages/workstation/src/drivers/dispatchWalReconciler.ts",
+      "packages/workstation/src/writers/dispatchWriter.ts",
+      "packages/workstation/src/server/cloudHttpClient.ts",
     ] as const;
     const saved = new Map<string, string>();
     try {
@@ -339,15 +174,10 @@ test("T10a.4: Dual-Tier verification catches M6, M7 (RT-03), and M8 while E1/E2/
         const abs = path.join(tmpRoot, rel);
         const orig = fs.readFileSync(abs, "utf8");
         saved.set(abs, orig);
-        fs.writeFileSync(abs, `${orig}\n// benign comment edit E${idx + 1}\n`, "utf8");
+        fs.writeFileSync(abs, `${orig}\nexport const __benignDispatchProbe${idx} = 1;\n`, "utf8");
       }
-      const benignReport = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipGit: true });
-      assert.equal(
-        benignReport.ok,
-        true,
-        `E1/E2/E3 benign comment edits in server.ts, buyerMall.ts, riskForensics.ts must produce 0 false drift: ${JSON.stringify(benignReport)}`,
-      );
-      assert.equal(benignReport.coveredHashMatched, true);
+      const benignReport = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(benignReport.ok, true, JSON.stringify(benignReport));
     } finally {
       for (const [abs, orig] of saved.entries()) {
         fs.writeFileSync(abs, orig, "utf8");
