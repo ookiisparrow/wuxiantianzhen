@@ -501,6 +501,7 @@ export function checkSuppressionGuard(opts = {}) {
   if (!isValidCalendarIsoDate(todayIso)) {
     throw new Error(`Invalid opts.todayIso "${String(todayIso)}"`);
   }
+  const pkgSet = opts.packages === undefined || opts.packages === null ? null : new Set(opts.packages);
 
   const violations = [];
   const proseCommentLinesByFile = {};
@@ -509,6 +510,7 @@ export function checkSuppressionGuard(opts = {}) {
   let scannedScriptFiles = 0;
 
   for (const pkgSpec of PROD_PACKAGE_DIRS) {
+    if (pkgSet && !pkgSet.has(pkgSpec.name)) continue;
     const walkRelDir = SRC_SCOPED_PACKAGE_SET.has(pkgSpec.name) ? `packages/${pkgSpec.name}` : pkgSpec.relDir;
     const absDir = path.join(rootDir, walkRelDir);
     for (const absFile of walkGuardSourceFiles(absDir, rootDir, violations)) {
@@ -540,21 +542,23 @@ export function checkSuppressionGuard(opts = {}) {
     }
   }
 
-  const scriptsAbsDir = path.join(rootDir, "scripts");
-  for (const absFile of walkGuardSourceFiles(scriptsAbsDir, rootDir, violations)) {
-    const relPath = path.relative(rootDir, absFile).replace(/\\/g, "/");
-    const rawSrc = fs.readFileSync(absFile, "utf8");
-    const scan = scanSourceSuppressions(rawSrc, relPath, { todayIso, scope: "scripts" });
-    scannedScriptFiles += 1;
-    if (MISPLACED_TEST_FILE_RE.test(path.basename(relPath))) {
-      violations.push({
-        relPath,
-        line: 1,
-        ruleId: "RT04_misplaced_test",
-        message: "Test file outside __tests__/ is forbidden; move to __tests__/ or __repro__/",
-      });
+  if (!pkgSet) {
+    const scriptsAbsDir = path.join(rootDir, "scripts");
+    for (const absFile of walkGuardSourceFiles(scriptsAbsDir, rootDir, violations)) {
+      const relPath = path.relative(rootDir, absFile).replace(/\\/g, "/");
+      const rawSrc = fs.readFileSync(absFile, "utf8");
+      const scan = scanSourceSuppressions(rawSrc, relPath, { todayIso, scope: "scripts" });
+      scannedScriptFiles += 1;
+      if (MISPLACED_TEST_FILE_RE.test(path.basename(relPath))) {
+        violations.push({
+          relPath,
+          line: 1,
+          ruleId: "RT04_misplaced_test",
+          message: "Test file outside __tests__/ is forbidden; move to __tests__/ or __repro__/",
+        });
+      }
+      violations.push(...scan.violations);
     }
-    violations.push(...scan.violations);
   }
 
   const formattedViolations = violations.map(
