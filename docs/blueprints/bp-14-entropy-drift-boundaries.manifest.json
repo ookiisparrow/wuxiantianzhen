@@ -45,7 +45,7 @@
       "id": "BP14-A2",
       "title": "test-hygiene.mjs 惰性行号闭包消除 O(N) 急切扫描（实测省 ~10.4s）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
       "dependsOn": [],
@@ -63,7 +63,10 @@
       "branch": "perf/bp14-a2-lazy-line-number",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-A2",
-      "acceptanceSummary": "对应 D1-03：在 scripts/audit/test-hygiene.mjs:614,691 将对每个 CallExpression 急切调用 lineNumberAtOffset(rawSrc, node.start) 改为仅在产生违规记录时计算的惰性闭包 getCallLine()/getLine()（洁净路径零数组分配，+2 净行）；实测 check:test-hygiene 由 14.2s 降至 ~3.8s（-10.4s），突变注入 test.skip() 仍须精确报错行号。"
+      "acceptanceSummary": "对应 D1-03：在 scripts/audit/test-hygiene.mjs:614,691 将对每个 CallExpression 急切调用 lineNumberAtOffset(rawSrc, node.start) 改为仅在产生违规记录时计算的惰性闭包 getCallLine()/getLine()（洁净路径零数组分配，+2 净行）；实测 check:test-hygiene 由 14.2s 降至 ~3.8s（-10.4s），突变注入 test.skip() 仍须精确报错行号。",
+      "netProdLines": 2,
+      "cloudBundleBytes": 1001608,
+      "note": "Replaced eager lineNumberAtOffset() at test-hygiene.mjs:614,691 with cached lazy closures getCallLine()/getLine() (+14/-12, netProdLines=+2). 5x alternating fresh-process benchmark across 241 test files: median 14,114.0 ms (13,685.6-14,328.5 ms) -> 3,664.0 ms (3,607.7-4,157.1 ms), delta -10,450.0 ms (3.85x), bound by lineNumberAtOffset (72.3% baseline CPU self-time). 7 mutation parity samples identical; disk mutation test.skip() at line 3 exits 1 reporting :3:. Cloud bundle unchanged at 1,001,608 B."
     },
     {
       "id": "BP14-B1",

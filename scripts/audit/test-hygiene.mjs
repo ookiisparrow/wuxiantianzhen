@@ -611,17 +611,18 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
   const inspectTestCall = (callNode, calleeLabel, isSuite) => {
     if (visitedCallOffsets.has(callNode.start)) return;
     visitedCallOffsets.add(callNode.start);
-    const callLine = lineNumberAtOffset(rawSrc, callNode.start);
+    let callLine;
+    const getCallLine = () => (callLine ??= lineNumberAtOffset(rawSrc, callNode.start));
     const args = callNode.arguments ?? [];
 
     for (let ai = 0; ai < Math.min(args.length, 2); ai += 1) {
       const a = unwrapExpr(args[ai]);
       if (a?.type === "ObjectExpression") {
         for (const key of getTruthySkipOptionKeys(a)) {
-          violations.push(`${relPath}:${callLine}: forbidden { ${key} } test option on ${calleeLabel}() — do not skip/todo/only tests in __tests__/`);
+          violations.push(`${relPath}:${getCallLine()}: forbidden { ${key} } test option on ${calleeLabel}() — do not skip/todo/only tests in __tests__/`);
         }
       } else if (a?.type === "Identifier" && truthyOptVars.has(a.name)) {
-        violations.push(`${relPath}:${callLine}: forbidden options variable '${a.name}' containing skip/todo/only passed to ${calleeLabel}()`);
+        violations.push(`${relPath}:${getCallLine()}: forbidden options variable '${a.name}' containing skip/todo/only passed to ${calleeLabel}()`);
       }
     }
 
@@ -648,18 +649,18 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
       if (n.type !== "CallExpression") return;
       const c = unwrapExpr(n.callee);
       if (c?.type === "Identifier" && directSkipNames.has(c.name)) {
-        violations.push(`${relPath}:${callLine}: forbidden destructured context skip()/todo() inside ${calleeLabel}()`);
+        violations.push(`${relPath}:${getCallLine()}: forbidden destructured context skip()/todo() inside ${calleeLabel}()`);
       } else if (c?.type === "MemberExpression" && c.object?.type === "Identifier" && ctxNames.has(c.object.name)) {
         const prop = getMemberPropName(c);
         if (prop === "skip" || prop === "todo") {
-          violations.push(`${relPath}:${callLine}: forbidden runtime ${c.object.name}.skip()/todo() inside ${calleeLabel}() — do not skip/todo tests in __tests__/`);
+          violations.push(`${relPath}:${getCallLine()}: forbidden runtime ${c.object.name}.skip()/todo() inside ${calleeLabel}() — do not skip/todo tests in __tests__/`);
         }
       }
     });
 
     if (!isSuite) {
       if (!bodyGuaranteesAssertionAst(lastArg.body, localFnDefs)) {
-        violations.push(`${relPath}:${callLine}: zero-assertion ${calleeLabel}() body — every test in __tests__/ must assert observable behavior`);
+        violations.push(`${relPath}:${getCallLine()}: zero-assertion ${calleeLabel}() body — every test in __tests__/ must assert observable behavior`);
       }
       if (lastArg.body?.type === "BlockStatement") {
         const earlyRet = findOwnScopeEarlyReturnAst(lastArg.body);
@@ -688,30 +689,31 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
     if (node.type !== "CallExpression") return;
     const callee = unwrapExpr(node.callee);
     if (!callee) return;
-    const line = lineNumberAtOffset(rawSrc, node.start);
+    let line;
+    const getLine = () => (line ??= lineNumberAtOffset(rawSrc, node.start));
 
     if (callee.type === "MemberExpression" && callee.object?.type === "Identifier") {
       const prop = getMemberPropName(callee);
       if (prop && NODE_TEST_SKIP_METHODS.has(prop)) {
         if (testFns.has(callee.object.name)) {
-          violations.push(`${relPath}:${line}: forbidden test.skip/todo/only call (${callee.object.name}.${prop}()) — do not skip/todo/only tests in __tests__/; move unfixed bug repros to __repro__/`);
+          violations.push(`${relPath}:${getLine()}: forbidden test.skip/todo/only call (${callee.object.name}.${prop}()) — do not skip/todo/only tests in __tests__/; move unfixed bug repros to __repro__/`);
         } else if (namespaceIds.has(callee.object.name)) {
-          violations.push(`${relPath}:${line}: forbidden node:test namespace skip/todo/only call (${callee.object.name}.${prop}())`);
+          violations.push(`${relPath}:${getLine()}: forbidden node:test namespace skip/todo/only call (${callee.object.name}.${prop}())`);
         }
       }
       if (callee.object.name === "assert" && (!prop || TRIVIAL_ASSERT_METHODS.has(prop))) {
         if (isTriviallyTrueAssertionAst(prop ?? "", node.arguments)) {
           const snippet = rawSrc.slice(node.start, node.end).replace(/\s+/g, " ").slice(0, 70);
-          violations.push(`${relPath}:${line}: trivial always-true assertion (${snippet}) — assert real observable behavior instead`);
+          violations.push(`${relPath}:${getLine()}: trivial always-true assertion (${snippet}) — assert real observable behavior instead`);
         }
       }
     } else if (callee.type === "Identifier") {
       if (forbiddenDirectFns.has(callee.name)) {
-        violations.push(`${relPath}:${line}: forbidden node:test direct skip/todo/only call (${callee.name}()) — do not skip/todo/only tests in __tests__/`);
+        violations.push(`${relPath}:${getLine()}: forbidden node:test direct skip/todo/only call (${callee.name}()) — do not skip/todo/only tests in __tests__/`);
       }
       if (callee.name === "assert" && isTriviallyTrueAssertionAst("", node.arguments)) {
         const snippet = rawSrc.slice(node.start, node.end).replace(/\s+/g, " ").slice(0, 70);
-        violations.push(`${relPath}:${line}: trivial always-true assertion (${snippet}) — assert real observable behavior instead`);
+        violations.push(`${relPath}:${getLine()}: trivial always-true assertion (${snippet}) — assert real observable behavior instead`);
       }
     }
 
