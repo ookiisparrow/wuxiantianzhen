@@ -301,9 +301,11 @@
       "id": "BP12-B3",
       "title": "工作站非 WAL 状态减负与 docs/08 四尾卡集中勾选（PR-22b）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -15,
+      "cloudBundleBytes": 1007832,
       "dependsOn": [
         "BP12-B2",
         "BP12-C2",
@@ -323,7 +325,8 @@
       "branch": "refactor/bp12-b3-workstation-state-split-and-bp08-sync",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B3",
-      "acceptanceSummary": "实现 docs/08 PR-22b（在 stateStore.ts/server.ts/httpRouteHandlers.ts/wsServer.ts 隔离无需跨文件原子提交的非 WAL 瞬态状态或消除冗余快照写放大，保留原 HTTP/WS 快照格式、同代恢复、环境切换与 ENOSPC 拒写语义，严守 netProdLines <= 0），并在 docs/08-模块解耦与局部开发长期蓝图.md 集中勾选 PR-18b、PR-19a、PR-19b、PR-22b 附已合入 PR/SHA 证据。"
+      "acceptanceSummary": "实现 docs/08 PR-22b（在 stateStore.ts/server.ts/httpRouteHandlers.ts/wsServer.ts 隔离无需跨文件原子提交的非 WAL 瞬态状态或消除冗余快照写放大，保留原 HTTP/WS 快照格式、同代恢复、环境切换与 ENOSPC 拒写语义，严守 netProdLines <= 0），并在 docs/08-模块解耦与局部开发长期蓝图.md 集中勾选 PR-18b、PR-19a、PR-19b、PR-22b 附已合入 PR/SHA 证据。",
+      "note": "netProdLines=-15 (+191/-206 across stateStore.ts/server.ts/httpRouteHandlers.ts; wsServer.ts audited unchanged since broadcastJson already short-circuits at 0 clients). Dirty-checked .ext.json writes (gated on primary state write ok), withDeferredPersist single-generation switch-env commits, redundant handleConfig double-persist removed, 0-client WS snapshot build skipped, shared PERSISTED_*_CONFIG_KEYS & checkpoint/scope-switch helpers deduplicated. dist/cloud/wxtz-api=1,007,832 B (984.21 KiB), smoke:cloud OK (coldStartMs 0.48ms). docs/08 tail cards PR-18b/PR-19a (#223 4e074e8), PR-19b (#225 7397eaa), and PR-22b checked off."
     },
     {
       "id": "BP12-C3",

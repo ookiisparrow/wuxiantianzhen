@@ -195,14 +195,15 @@ function sanitizeLearnedProductIds(raw: unknown, maxEntries = MAX_LEARNED_PRODUC
   return entries.length > 0 ? Object.fromEntries(entries.length > limit ? entries.slice(-limit) : entries) : undefined;
 }
 
+const SYNC_CURSOR_KEYS = ["aftersaleWatermarkSec", "parcelWatermarkSec", "shippingBillWatermarkSec"] as const;
 const VALID_TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-const PERSISTED_BOOL_CONFIG_KEYS = new Set<string>([
+export const PERSISTED_BOOL_CONFIG_KEYS = new Set<string>([
   "autopilotEnabled", "enableAutoStockCruise", "onlinePostDirectRpc", "enableFrontierPush",
   "autoCancelUnpickedRefunds", "autoSkipBadAddress", "autoResumeAfterVerify",
   "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled", "prodEndpointLocked",
 ]);
-const PERSISTED_TIME_CONFIG_KEYS = new Set<string>(["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"]);
-const PERSISTED_POS_INT_CONFIG_KEYS = new Set<string>(["syncIntervalMin", "maxFreightFen"]);
+export const PERSISTED_TIME_CONFIG_KEYS = new Set<string>(["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"]);
+export const PERSISTED_POS_INT_CONFIG_KEYS = new Set<string>(["syncIntervalMin", "maxFreightFen"]);
 export const PERSISTED_STRING_CONFIG_KEYS = new Set<string>([
   "doudianShopId", "primaryCarrier", "fallbackCarrier", "templateProductId", "leafCategoryId",
   "cloudEndpointUrl", "cloudAdminToken", "deviceId", "deviceRefreshToken", "csvHotFolderDir", "alertWebhookUrl",
@@ -440,7 +441,7 @@ function sanitizeEnvRuntimeSlot(raw: unknown): PersistedEnvRuntimeSlot | undefin
   if (!isRecord(raw)) return undefined;
   const dailySchedule = sanitizeDailySchedule(raw.dailySchedule);
   const dailySlotFailures = sanitizeDailySlotFailures(raw.dailySlotFailures);
-  const syncCursors = pickFields(raw.syncCursors, ["aftersaleWatermarkSec", "parcelWatermarkSec", "shippingBillWatermarkSec"], asPosInt);
+  const syncCursors = pickFields(raw.syncCursors, SYNC_CURSOR_KEYS, asPosInt);
   const lastDeltaProbe = sanitizeDeltaProbeSnapshot(raw.lastDeltaProbe);
   const lastAutoStockCruiseAt = asPosInt(raw.lastAutoStockCruiseAt);
   const lastSyncedTargetStockBySku = sanitizeSyncedTargetStockBySku(raw.lastSyncedTargetStockBySku);
@@ -495,6 +496,19 @@ export function sanitizeShopProfiles(raw: unknown): Record<string, DoudianShopPr
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function backupCorruptFile(filePath: string, label: string): string {
+  const backupPath = `${filePath}.corrupt-${Date.now()}`;
+  try {
+    fs.copyFileSync(filePath, backupPath);
+    try { fs.chmodSync(backupPath, 0o600); } catch (chmodErr) {
+      console.warn(`[workstation] chmod corrupt ${label} backup failed:`, errMsg(chmodErr));
+    }
+  } catch (err) {
+    console.warn(`[workstation] backup corrupt ${label} file failed:`, errMsg(err));
+  }
+  return backupPath;
+}
+
 function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt: boolean): PersistedWorkstationState {
   const fields: Partial<PersistedWorkstationState> = {
     config: sanitizeWorkstationConfig(obj.config),
@@ -506,7 +520,7 @@ function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt
     workstationToken: asStr(obj.workstationToken) || undefined,
     dailySchedule: sanitizeDailySchedule(obj.dailySchedule),
     dailySlotFailures: sanitizeDailySlotFailures(obj.dailySlotFailures),
-    syncCursors: pickFields(obj.syncCursors, ["aftersaleWatermarkSec", "parcelWatermarkSec", "shippingBillWatermarkSec"], asPosInt),
+    syncCursors: pickFields(obj.syncCursors, SYNC_CURSOR_KEYS, asPosInt),
     processedCsvHashes: sanitizeProcessedCsvHashes(obj.processedCsvHashes),
     lastDeltaProbe: sanitizeDeltaProbeSnapshot(obj.lastDeltaProbe),
     exportCooldownUntil: pickFields(obj.exportCooldownUntil, EXPORT_REPORT_KINDS, asPosInt),
@@ -539,16 +553,7 @@ export function loadWorkstationStateWithBackup(statePath?: string | null): {
     // Fall through to backup corrupt state file before resetting.
     console.warn("[workstation] parse state file failed:", errMsg(err));
   }
-  const corruptBackupPath = `${statePath}.corrupt-${Date.now()}`;
-  try {
-    fs.copyFileSync(statePath, corruptBackupPath);
-    try { fs.chmodSync(corruptBackupPath, 0o600); } catch (chmodErr) {
-      console.warn("[workstation] chmod corrupt state backup failed:", errMsg(chmodErr));
-    }
-  } catch (err) {
-    console.warn("[workstation] backup corrupt state file failed:", errMsg(err));
-  }
-  return { state: {}, corruptBackupPath };
+  return { state: {}, corruptBackupPath: backupCorruptFile(statePath, "state") };
 }
 
 export function saveWorkstationState(
@@ -646,20 +651,25 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
     );
   }
   return valid.map((item) => {
-    const cleanKey = optTrimmed(item.checkpointKey, 256);
     const cleanShop = item.doudianShopId !== undefined ? normalizeDoudianShopId(item.doudianShopId) : undefined;
     const cleanStage = item.cloudEnvStage !== undefined ? parseEnvStage(item.cloudEnvStage) : undefined;
-    let next = item;
-    if (cleanKey) {
-      if (next.checkpointKey !== cleanKey) next = { ...next, checkpointKey: cleanKey };
-    } else if ("checkpointKey" in next) {
-      const { checkpointKey: _omit, ...rest } = next;
-      next = rest;
-    }
+    let next = normalizeCheckpointEntryKey(item);
     if (cleanShop && next.doudianShopId !== cleanShop) next = { ...next, doudianShopId: cleanShop };
     if (cleanStage && next.cloudEnvStage !== cleanStage) next = { ...next, cloudEnvStage: cleanStage };
     return next;
   });
+}
+
+function normalizeOrderIdsKey(ids: readonly string[]): string {
+  return [...new Set(ids.map((s) => String(s ?? "").trim()).filter(Boolean))].sort().join(",");
+}
+
+function normalizeCheckpointEntryKey(entry: DispatchWeaverCheckpoint): DispatchWeaverCheckpoint {
+  const cleanKey = optTrimmed(entry.checkpointKey, 256);
+  if (cleanKey) return entry.checkpointKey === cleanKey ? entry : { ...entry, checkpointKey: cleanKey };
+  if (!("checkpointKey" in entry)) return entry;
+  const { checkpointKey: _omit, ...rest } = entry;
+  return rest;
 }
 
 export function deriveDispatchCheckpointKey(
@@ -696,9 +706,6 @@ export function findPendingDispatchCheckpoint(
     (c) => c.weaverId === cleanId && isPendingDispatchCheckpoint(c),
   );
   if (pending.length === 0) return undefined;
-
-  const normalizeOrderIdsKey = (ids: readonly string[]): string =>
-    [...new Set(ids.map((s) => String(s ?? "").trim()).filter(Boolean))].sort().join(",");
 
   const matchByOrderIds = (orderIds: readonly string[]): DispatchWeaverCheckpoint | undefined => {
     const cleanTargetIds = orderIds.map((s) => String(s ?? "").trim()).filter(Boolean);
@@ -778,15 +785,7 @@ export function removeDispatchCheckpoint(
     existing = loadDispatchCheckpoints(cleanWalPath);
   } catch (err) {
     if (err instanceof DispatchWalStuckError && cleanId === "wal_corrupt" && fs.existsSync(cleanWalPath)) {
-      const backupPath = `${cleanWalPath}.corrupt-${Date.now()}`;
-      try {
-        fs.copyFileSync(cleanWalPath, backupPath);
-        try { fs.chmodSync(backupPath, 0o600); } catch (chmodErr) {
-          console.warn("[workstation] chmod corrupt WAL backup failed:", errMsg(chmodErr));
-        }
-      } catch (backupErr) {
-        console.warn("[workstation] backup corrupt WAL file failed:", errMsg(backupErr));
-      }
+      backupCorruptFile(cleanWalPath, "WAL");
       saveDispatchCheckpoints(cleanWalPath, []);
       return true;
     }
@@ -796,8 +795,7 @@ export function removeDispatchCheckpoint(
     const cleanKey = optTrimmed(opts?.checkpointKey, 256);
     if (!cleanKey) return false;
     const next = existing.filter((e) => {
-      if (e.weaverId !== cleanId) return true;
-      if (e.status !== "submitting" && e.status !== "pending_waybill_upload") return true;
+      if (e.weaverId !== cleanId || !isPendingDispatchCheckpoint(e)) return true;
       return !(e.checkpointKey === cleanKey || deriveDispatchCheckpointKey(e) === cleanKey);
     });
     if (next.length === existing.length) return false;
@@ -805,15 +803,12 @@ export function removeDispatchCheckpoint(
     return true;
   }
   if (hasOrderIdsFilter) {
-    const normalizeOrderIdsKey = (ids: readonly string[]): string =>
-      [...new Set(ids.map((s) => String(s ?? "").trim()).filter(Boolean))].sort().join(",");
     const targetKey = normalizeOrderIdsKey(opts?.orderIds ?? []);
     if (!targetKey) return false;
     const matchedIndices: number[] = [];
     for (let i = 0; i < existing.length; i++) {
       const e = existing[i]!;
-      if (e.weaverId !== cleanId) continue;
-      if (e.status !== "submitting" && e.status !== "pending_waybill_upload") continue;
+      if (e.weaverId !== cleanId || !isPendingDispatchCheckpoint(e)) continue;
       if (normalizeOrderIdsKey(e.targetOrderIds) === targetKey) {
         matchedIndices.push(i);
       }
@@ -827,11 +822,7 @@ export function removeDispatchCheckpoint(
     saveDispatchCheckpoints(cleanWalPath, next);
     return true;
   }
-  const next = existing.filter((e) => {
-    if (e.weaverId !== cleanId) return true;
-    if (e.status !== "submitting" && e.status !== "pending_waybill_upload") return true;
-    return false;
-  });
+  const next = existing.filter((e) => e.weaverId !== cleanId || !isPendingDispatchCheckpoint(e));
   if (next.length === existing.length) return false;
   saveDispatchCheckpoints(cleanWalPath, next);
   return true;
@@ -841,14 +832,8 @@ export function upsertDispatchCheckpoint(
   walPath: string | null | undefined,
   entry: DispatchWeaverCheckpoint,
 ): DispatchWeaverCheckpoint[] {
-  const cleanKey = optTrimmed(entry.checkpointKey, 256);
-  const normalizedEntry: DispatchWeaverCheckpoint = cleanKey
-    ? { ...entry, checkpointKey: cleanKey }
-    : (() => {
-        if (!("checkpointKey" in entry)) return entry;
-        const { checkpointKey: _omit, ...rest } = entry;
-        return rest;
-      })();
+  const normalizedEntry = normalizeCheckpointEntryKey(entry);
+  const cleanKey = normalizedEntry.checkpointKey;
   const shouldReplace = (e: DispatchWeaverCheckpoint): boolean => {
     if (cleanKey) {
       return (
