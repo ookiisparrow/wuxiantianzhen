@@ -70,9 +70,11 @@
       "id": "BP12-C1",
       "title": "领线导出清单原子预占、结款事务清租约与工单调用方特权隔离",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 12,
+      "cloudBundleBytes": 1006987,
       "dependsOn": [],
       "touchPaths": [
         "packages/cloud/src/services/supplyAndPayout.ts",
