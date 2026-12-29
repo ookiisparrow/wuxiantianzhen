@@ -228,14 +228,34 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
       skippedActiveWorktree.push({ name: `(detached:${sha})`, sha, worktreePath: wt.path, activePids, reason: `存在存活进程持有锁: ${pidSummary}` });
       continue;
     }
-    const wtStatus = tryGit(wt.path, ["status", "--porcelain=v1", "-uall"]);
+    const gitDirRes = tryGit(wt.path, ["rev-parse", "--git-dir"]);
+    if (!gitDirRes.ok || !gitDirRes.out) {
+      skippedDirtyWorktree.push({
+        name: `(detached:${sha})`,
+        sha,
+        worktreePath: wt.path,
+        reason: `无法解析 worktree gitdir: ${gitDirRes.error || "empty output"}`,
+      });
+      continue;
+    }
+    const wtGitDir = path.isAbsolute(gitDirRes.out) ? gitDirRes.out : path.resolve(wt.path, gitDirRes.out);
+    if (fs.existsSync(path.join(wtGitDir, "BISECT_LOG"))) {
+      skippedDirtyWorktree.push({
+        name: `(detached:${sha})`,
+        sha,
+        worktreePath: wt.path,
+        reason: "存在进行中的 git bisect（BISECT_LOG）",
+      });
+      continue;
+    }
+    const wtStatus = tryGit(wt.path, ["status", "--porcelain=v1", "-uall", "--ignored"]);
     const dirtyLines = wtStatus.ok && wtStatus.out ? wtStatus.out.split(/\r?\n/).filter(Boolean) : [];
     if (!wtStatus.ok || dirtyLines.length > 0) {
       skippedDirtyWorktree.push({
         name: `(detached:${sha})`,
         sha,
         worktreePath: wt.path,
-        reason: wtStatus.ok ? `存在 ${dirtyLines.length} 处未提交文件` : `无法读取 worktree 状态: ${wtStatus.error}`,
+        reason: wtStatus.ok ? `存在 ${dirtyLines.length} 处未提交或被忽略本地文件` : `无法读取 worktree 状态: ${wtStatus.error}`,
       });
     } else {
       detachedWorktreeClean.push({ name: `(detached:${sha})`, sha, worktreePath: wt.path, worktreeState: "clean" });

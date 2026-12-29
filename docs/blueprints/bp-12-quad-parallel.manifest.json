@@ -133,7 +133,7 @@
       "id": "BP12-A2",
       "title": "守护进程就绪标记、回滚部分进度账单、审查器清理与跨工作树锁原子回收",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -164,7 +164,10 @@
       "branch": "fix/bp12-a2-daemons-rollback-review-and-bizflow",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A2",
-      "acceptanceSummary": "Closes #166, Closes #165, Closes #75, Closes #55, Closes #131, Closes #209：在 manage-daemons.mjs 写入/校验 .wxtz-release-ready 与 node_modules/@wxtz 并在 rmSync 后兜底 git worktree prune；在 release-rollback.mjs 预检 admin-entry/release.json、结构化 try/catch 返回 { ok: false, blockedAt, executed } 并记录 rollback-partial；在 ai-review-runner.mjs 剥离 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL 并统一 parseDurationMs 单位；在 audit-prepaid-yarn.ts 空 stdout Fail-Closed 并在 clean-merged-branches.mjs 防护 BISECT_LOG/ignored；在 control-bizflow.ts cmdCleanup 失败返回 closed: false（订阅模板 ID 待微信审核留空并注明）；在 run-verify.mjs/pr-merge.mjs/cli.py/run_blueprint_workflow.py 完成 #209 原子 linkSync + renameSync 回收、结构化锁超时返回、checksWatchTimeoutMs 超时与小预算地板裁剪（更新 test_cli.py）。"
+      "acceptanceSummary": "Closes #166, Closes #165, Closes #75, Closes #55, Closes #131, Closes #209：在 manage-daemons.mjs 写入/校验 .wxtz-release-ready 与 node_modules/@wxtz 并在 rmSync 后兜底 git worktree prune；在 release-rollback.mjs 预检 admin-entry/release.json、结构化 try/catch 返回 { ok: false, blockedAt, executed } 并记录 rollback-partial；在 ai-review-runner.mjs 剥离 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL 并统一 parseDurationMs 单位；在 audit-prepaid-yarn.ts 空 stdout Fail-Closed 并在 clean-merged-branches.mjs 防护 BISECT_LOG/ignored；在 control-bizflow.ts cmdCleanup 失败返回 closed: false（订阅模板 ID 待微信审核留空并注明）；在 run-verify.mjs/pr-merge.mjs/cli.py/run_blueprint_workflow.py 完成 #209 原子 linkSync + renameSync 回收、结构化锁超时返回、checksWatchTimeoutMs 超时与小预算地板裁剪（更新 test_cli.py）。",
+      "netProdLines": 244,
+      "cloudBundleBytes": 1009005,
+      "note": "10 touchPaths +400/-156 (+244 net); dist/cloud/wxtz-api unchanged from origin/main (1,009,005 B / 985.36 KiB, smoke:cloud coldStartMs=0.43ms); check-fix-feedback 6/6 red-then-green; #55 item 2 already landed in PR #208; #131 item 2 WeChat subscribe template IDs remain empty strings pending external WeChat approval."
     },
     {
       "id": "BP12-B2",
