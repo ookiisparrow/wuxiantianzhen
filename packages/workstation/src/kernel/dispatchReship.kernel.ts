@@ -318,6 +318,7 @@ export function matchParcelRowsForWalReconciliation<TRow extends ParcelLogistics
     for (const oid of hitTargets) {
       const reshipCp = params.reshipCheckpointsByOrderId[oid];
       if (reshipCp) {
+        if (reshipCp.cancelOnlyPendingSync) continue;
         const cpKey = deriveWalCheckpointKey(reshipCp);
         const pkgId = resolveReshipWalPackageId(reshipCp);
         if (pkgId && !reshipMatches.has(cpKey)) {
@@ -354,7 +355,7 @@ export function matchParcelRowsForWalReconciliation<TRow extends ParcelLogistics
     : targetedDispatchRows.length > 0
       ? targetedDispatchRows
       : reshipMatches.size === 0
-        ? [...params.logisticsRows]
+        ? params.logisticsRows.filter((_r, ri) => !consumedRowIndices.has(ri))
         : [];
 
   return {
@@ -509,7 +510,7 @@ export function isReshipInvalidStateTransitionError(err: unknown): boolean {
   if (explicitCode) {
     return explicitCode === "INVALID_STATE_TRANSITION";
   }
-  return /状态已变更|存在进行中的?售后|不允许自动换发|不允许释放已撤件运单/.test(msg);
+  return /(?:^|[^\w])INVALID_STATE_TRANSITION(?:$|[^\w])|状态已变更|存在进行中的?售后|不允许自动换发|不允许释放已撤件运单/.test(msg);
 }
 
 export function resolveReshipCancelTargetOrderId(
