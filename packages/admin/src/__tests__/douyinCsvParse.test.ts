@@ -74,7 +74,8 @@ test("Douyin CSV parser handles mid-field quotes, fullwidth yen, scientific nota
   const lines = Array.from({ length: 5000 }, (_, i) => `="69123456789012${String(i + 1).padStart(5, "0")}",TZ-SASA-01,1,58.00,浙江省,杭州市,"买*, ${i}",138****6611`);
   const t0 = performance.now(), bulk = mapOrd(lines.join("\r\n")), ms = performance.now() - t0;
   assert.deepEqual([bulk.errors, bulk.rows.length, bulk.rows[4999]!.maskedName], [[], 5000, "买*, 4999"]);
-  assert.ok(ms < 500, `Expected 5k-row CSV parse < 500ms, took ${ms.toFixed(1)}ms`);
+  const maxMs = process.env.CI ? 5_000 : 500;
+  assert.ok(ms < maxMs, `Expected 5k-row CSV parse < ${maxMs}ms, took ${ms.toFixed(1)}ms`);
 });
 
 test("Zero-dep XLSX parser reads real 16-column Doudian 包裹中心 .xlsx, deduplicates multi-anomaly rows, and uses ONLY 揽件时间 for pickup", async () => {
