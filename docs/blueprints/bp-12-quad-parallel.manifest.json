@@ -44,7 +44,7 @@
       "id": "BP12-B1",
       "title": "工作站漂移断路器归一化、配置防火墙与 T11b.5 静态守卫",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [],
@@ -64,15 +64,20 @@
       "branch": "fix/bp12-b1-workstation-drift-firewall-and-t11b",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B1",
-      "acceptanceSummary": "Closes #163, Closes #136, Closes #102：在 edgePackSchema.ts 强校验 active === (Object.keys(modules).length > 0)；在 autopilotEngine.ts createProductFromTemplate 包裹同步兜底 XLSX 写入于 async try/catch 并保留告警追踪；在 dev-flever.mjs --write-breaker 保留其他店铺槽位 modules 并使用 realpathSync 主入口守卫；在 manage-daemons.mjs 对齐 install all / restart all 对 sentinel 的处理；在 httpRouteHandlers.ts 对仅改 cloudEndpointUrl 至 prod 的 test_shop 配置 PATCH 也返回 409 SHOP_MISMATCH；在 wave2b_t11b_inpage_dom_types.test.ts T11b.5 改为全文跨行正则匹配并补充多行插值负向夹具；在 bp10_06_edge_pack_and_sentinel.test.ts 按 CI 分档 < 2000ms 断言。"
+      "acceptanceSummary": "Closes #163, Closes #136, Closes #102：在 edgePackSchema.ts 强校验 active === (Object.keys(modules).length > 0)；在 autopilotEngine.ts createProductFromTemplate 包裹同步兜底 XLSX 写入于 async try/catch 并保留告警追踪；在 dev-flever.mjs --write-breaker 保留其他店铺槽位 modules 并使用 realpathSync 主入口守卫；在 manage-daemons.mjs 对齐 install all / restart all 对 sentinel 的处理；在 httpRouteHandlers.ts 对仅改 cloudEndpointUrl 至 prod 的 test_shop 配置 PATCH 也返回 409 SHOP_MISMATCH；在 wave2b_t11b_inpage_dom_types.test.ts T11b.5 改为全文跨行正则匹配并补充多行插值负向夹具；在 bp10_06_edge_pack_and_sentinel.test.ts 按 CI 分档 < 2000ms 断言。",
+      "netProdLines": 26,
+      "cloudBundleBytes": 1006345,
+      "note": "#163 item 5 already CI-gated in PR #176 (93b52a4); follow-up Issue #211 filed for escaped \\nconst preamble guard vs listingAndAddressDom.ts:60."
     },
     {
       "id": "BP12-C1",
       "title": "领线导出清单原子预占、结款事务清租约与工单调用方特权隔离",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 12,
+      "cloudBundleBytes": 1006987,
       "dependsOn": [],
       "touchPaths": [
         "packages/cloud/src/services/supplyAndPayout.ts",

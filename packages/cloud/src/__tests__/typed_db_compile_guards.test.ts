@@ -773,4 +773,33 @@ test("Runtime PR-09b SETTLEMENT_BATCHES guard rejects direct put/remove/status a
     assert.equal((await transitionSettlementBatchStatus(tx, batch2._id, "voided", (b) => b.status === "exported", () => ({ voidedAt: T0, voidReason: "test" }))).updated, true);
     await assert.rejects(() => transitionSettlementBatchStatus(tx, batch2._id, "confirming", () => true), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   });
+  // Clearing non-empty lease fields via wx.transaction transitionSettlementBatchStatus must remove them (not retain stale values)
+  const batch3: SettlementBatchDoc = {
+    ...batch1,
+    _id: asSettlementBatchId("batch_rt_09b_3"),
+    payeeCount: 0,
+    totalAmountFen: ZERO_FEN,
+    items: [],
+    status: "confirming",
+    confirmingAt: T0,
+    confirmLeaseOwner: "l_wx_tx",
+    confirmLeaseExpiresAt: T0 + 5000,
+  };
+  await mem.insert(COLLECTIONS.SETTLEMENT_BATCHES, batch3);
+  const wxTxPaid = await wx.transaction((tx) =>
+    transitionSettlementBatchStatus(
+      tx,
+      batch3._id,
+      "paid",
+      (b) => b.status === "confirming" && b.confirmLeaseOwner === "l_wx_tx",
+      () => ({ paidAt: T0 + 100, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }),
+    ),
+  );
+  assert.equal(wxTxPaid.updated, true);
+  const batch3After = await wx.get(COLLECTIONS.SETTLEMENT_BATCHES, batch3._id);
+  assert.equal(batch3After?.status, "paid");
+  assert.equal(batch3After?.confirmLeaseOwner, undefined);
+  assert.equal(batch3After?.confirmLeaseExpiresAt, undefined);
+  assert.equal(batch3After !== null && Object.hasOwn(batch3After, "confirmLeaseOwner"), false);
+  assert.equal(batch3After !== null && Object.hasOwn(batch3After, "confirmLeaseExpiresAt"), false);
 });

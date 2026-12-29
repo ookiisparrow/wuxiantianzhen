@@ -538,14 +538,23 @@ export async function runCanaryPackCheck(opts = {}) {
     let savedBreaker = null;
     if (opts.writeBreaker ?? plan.writeBreaker) {
       const existing = readDriftBreakerState(opts.breakerPath);
+      const isManualActive = Boolean(existing?.active && existing.source === "manual");
+      const isOtherSlotActive = Boolean(
+        existing?.active &&
+        !isManualActive &&
+        existing.shopSlot.trim().toUpperCase() !== plan.testShopSlot.trim().toUpperCase(),
+      );
       const nextBreaker = createDriftBreakerState({
-        source: existing?.active && existing.source === "manual" ? "manual" : (opts.breakerSource ?? "canary_pack"),
-        shopSlot: existing?.active && existing.source === "manual" ? existing.shopSlot : plan.testShopSlot,
+        source: isManualActive ? "manual" : (opts.breakerSource ?? "canary_pack"),
+        shopSlot: isManualActive ? existing.shopSlot : plan.testShopSlot,
         driftedModules,
       });
-      if (existing?.active && existing.source === "manual") {
+      if (isManualActive) {
         nextBreaker.modules = { ...nextBreaker.modules, ...existing.modules };
-        nextBreaker.active = true;
+        nextBreaker.active = Object.keys(nextBreaker.modules).length > 0;
+      } else if (isOtherSlotActive) {
+        nextBreaker.modules = { ...existing.modules, ...nextBreaker.modules };
+        nextBreaker.active = Object.keys(nextBreaker.modules).length > 0;
       }
       breakerPath = writeDriftBreakerState(nextBreaker, opts.breakerPath);
       savedBreaker = nextBreaker;
@@ -712,6 +721,6 @@ async function runFleverCli() {
   wsChild.on("exit", (code, sig) => onChildExit("workstation", code, sig));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolveCanonical(process.argv[1]) === resolveCanonical(fileURLToPath(import.meta.url))) {
   void runFleverCli();
 }

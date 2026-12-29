@@ -12,7 +12,7 @@ import type { CloudRequestContext, RouteContext } from "./types.ts";
 
 export const MAX_UGC_IMAGES_PER_REQUEST = 9;
 export const SAFE_ADDRESS_SPEC = "_id ownerUserId type contactName contactPhone province city district detail isDefault createdAt updatedAt";
-const projectSafeTicket = (t: TicketDoc): WeaverSafeTicketView => ({ ...pick(t, "_id type relatedId content voiceFileId status reply createdAt updatedAt"), photoFileIds: pickStrArr(t.photoFileIds) });
+export const projectSafeTicket = (t: TicketDoc): WeaverSafeTicketView => ({ ...pick(t, "_id type relatedId content voiceFileId status reply createdAt updatedAt"), photoFileIds: pickStrArr(t.photoFileIds) });
 const TRACKING_NO_RE = /^[A-Za-z0-9_-]{6,40}$/;
 const UNSAFE_MEDIA_CHAR_RE = /[\s\x00-\x1f\x7f]/;
 const CLOUD_FILE_ID_RE = /^cloud:\/\/[A-Za-z0-9._-]+(?:\/[^\s?#]+)*$/;
@@ -113,5 +113,5 @@ export async function handleTicketSubmit({ ctx, now }: RC, payload: Readonly<Clo
 }
 export async function handleTicketList({ ctx }: RC, payload: Readonly<{ limit?: number }>, role: "weaver" | "buyer") {
   const u = await requireMiniProgramUser(ctx, role === "weaver" ? "mp-weaver" : "mp-buyer");
-  return mapObjects(await listTickets(ctx.db, { userId: u._id, role, limit: optionalBoundedInt(payload.limit, "limit", 1, 100) ?? 50 }), projectSafeTicket);
+  return mapObjects(await listTickets(ctx.db, { userId: u._id, role, includeInternalAlerts: false, limit: optionalBoundedInt(payload.limit, "limit", 1, 100) ?? 50 }), projectSafeTicket);
 }

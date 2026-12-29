@@ -149,31 +149,37 @@ test("T11b.4: dispatchDom.ts contains 0 hardcoded /_\\d+$/ regexes and uses app.
 
 const WORKSTATION_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+function offsetToLine(src: string, offset: number): number {
+  return src.slice(0, offset).split(/\r\n|\r|\n|\u2028|\u2029/).length;
+}
+
 function findUnparameterizedInterpolations(
   fileName: string,
   codeNoComments: string,
   mode: "in-page" | "driver-script",
 ): string[] {
   const violations: string[] = [];
-  const lines = codeNoComments.split(/\r\n|\r|\n|\u2028|\u2029/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    const lineNo = i + 1;
-    if (mode === "in-page") {
-      if (/\bconst\s+__\w+\s*=\s*\$\{/.test(line)) {
-        violations.push(`${fileName}:${lineNo}: dynamic preamble binding (\`const __... = \${...}\`) must pass structured arg via page.evaluate`);
-      }
-      if (/\$\{\s*JSON\.stringify\s*\(/.test(line)) {
-        violations.push(`${fileName}:${lineNo}: raw \${JSON.stringify(...)} inside in-page template must use structured argExpr`);
-      }
-      continue;
+  if (mode === "in-page") {
+    for (const m of codeNoComments.matchAll(/\bconst\s+__\w+\s*=\s*\$\{/g)) {
+      const lineNo = offsetToLine(codeNoComments, m.index ?? 0);
+      violations.push(`${fileName}:${lineNo}: dynamic preamble binding (\`const __... = \${...}\`) must pass structured arg via page.evaluate`);
     }
-    if (/\$\{\s*JSON\.stringify\s*\(/.test(line) && !/\.jsonl["']\)\s*,\s*`\$\{\s*JSON\.stringify\(/.test(line)) {
-      violations.push(`${fileName}:${lineNo}: raw \${JSON.stringify(...)} inside browser script template must pass via __P structured params`);
+    for (const m of codeNoComments.matchAll(/\$\{\s*JSON\s*\.\s*stringify\s*\(/g)) {
+      const lineNo = offsetToLine(codeNoComments, m.index ?? 0);
+      violations.push(`${fileName}:${lineNo}: raw \${JSON.stringify(...)} inside in-page template must use structured argExpr`);
     }
-    if (/\$\{\s*(?:DOUDIAN_\w+_RE|LOGIN_URL_RE|VERIFY_URL_RE)\b[^}]*\.toString\s*\(\s*\)\s*\}/.test(line)) {
-      violations.push(`${fileName}:${lineNo}: raw regex .toString() interpolation inside browser script template must pass via __P + parseHostRe`);
-    }
+    return violations;
+  }
+  for (const m of codeNoComments.matchAll(/\$\{\s*JSON\s*\.\s*stringify\s*\(/g)) {
+    const idx = m.index ?? 0;
+    const before = codeNoComments.slice(Math.max(0, idx - 80), idx);
+    if (/\.jsonl["']\)\s*,\s*`$/.test(before)) continue;
+    const lineNo = offsetToLine(codeNoComments, idx);
+    violations.push(`${fileName}:${lineNo}: raw \${JSON.stringify(...)} inside browser script template must pass via __P structured params`);
+  }
+  for (const m of codeNoComments.matchAll(/\$\{\s*(?:DOUDIAN_\w+_RE|LOGIN_URL_RE|VERIFY_URL_RE)\b[^}]*\.\s*toString\s*\(\s*\)\s*\}/g)) {
+    const lineNo = offsetToLine(codeNoComments, m.index ?? 0);
+    violations.push(`${fileName}:${lineNo}: raw regex .toString() interpolation inside browser script template must pass via __P + parseHostRe`);
   }
   return violations;
 }
@@ -220,14 +226,33 @@ test("T11b.5 (PR-21b static guard): forbids unparameterized template interpolati
     findUnparameterizedInterpolations("virtual-inpage.ts", lexJsTs(badInPage).codeNoComments, "in-page").length >= 1,
     "static guard must reject dynamic preamble interpolation in in-page modules",
   );
+  const badInPageMultiline = "export const bad = (h: string, re: string) =>\n  evalInPageWithPreamble(`${h}\nconst\n  __loginRe = ${\n    JSON\n      .stringify(re)\n  };`, () => 1);";
+  const badInPageMlViolations = findUnparameterizedInterpolations("virtual-inpage-ml.ts", lexJsTs(badInPageMultiline).codeNoComments, "in-page");
+  assert.equal(badInPageMlViolations.length, 2, `expected preamble + JSON.stringify violations, got: ${badInPageMlViolations.join("; ")}`);
+  assert.match(badInPageMlViolations[0]!, /^virtual-inpage-ml\.ts:3:/);
+  assert.match(badInPageMlViolations[1]!, /^virtual-inpage-ml\.ts:4:/);
+
   const badDriverJson = "export const bad = (oid: string) => `const TARGET = ${JSON.stringify(oid)};`;";
   assert.ok(
     findUnparameterizedInterpolations("virtual-driver.ts", lexJsTs(badDriverJson).codeNoComments, "driver-script").length >= 1,
     "static guard must reject ${JSON.stringify(...)} inside driver scripts",
   );
+  const badDriverJsonMultiline = "export const bad = (oid: string) =>\n  `const TARGET = ${\n    JSON.stringify(oid)\n  };`;";
+  const badDriverJsonMlViolations = findUnparameterizedInterpolations("virtual-driver-ml.ts", lexJsTs(badDriverJsonMultiline).codeNoComments, "driver-script");
+  assert.equal(badDriverJsonMlViolations.length, 1);
+  assert.match(badDriverJsonMlViolations[0]!, /^virtual-driver-ml\.ts:2:/);
+
+  const mixedJsonlAndBad = "fs.appendFileSync(path.join(d, \"index.jsonl\"), `${JSON.stringify(a)}\\n`); const bad = `${JSON.stringify(b)}`;";
+  const mixedViolations = findUnparameterizedInterpolations("virtual-driver-mixed.ts", lexJsTs(mixedJsonlAndBad).codeNoComments, "driver-script");
+  assert.equal(mixedViolations.length, 1, "only the immediate .jsonl append interpolation should be exempted");
+
   const badDriverRe = "export const bad = () => `if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(href)) return 1;`;";
   assert.ok(
     findUnparameterizedInterpolations("virtual-driver-re.ts", lexJsTs(badDriverRe).codeNoComments, "driver-script").length >= 1,
     "static guard must reject ${DOUDIAN_*_RE.toString()} inside driver scripts",
   );
+  const badDriverReMultiline = "export const bad = () =>\n  `if (${DOUDIAN_LOGIN_URL_RE\n    .toString()}.test(href)) return 1;`;";
+  const badDriverReMlViolations = findUnparameterizedInterpolations("virtual-driver-re-ml.ts", lexJsTs(badDriverReMultiline).codeNoComments, "driver-script");
+  assert.equal(badDriverReMlViolations.length, 1);
+  assert.match(badDriverReMlViolations[0]!, /^virtual-driver-re-ml\.ts:2:/);
 });
