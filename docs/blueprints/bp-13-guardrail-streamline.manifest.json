@@ -156,7 +156,7 @@
       "id": "BP13-02b",
       "title": "verify.yml形式化重型TLC按路径触发、新建nightly-deep.yml夜间深检与文档同源收口",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -181,7 +181,10 @@
       "branch": "feat/bp13-02b-formal-path-gate-and-nightly-deep",
       "requiresHumanGate": false,
       "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02b",
-      "acceptanceSummary": "在 .github/workflows/verify.yml 严格保持 3 个必过 Job 名、3 处 Gate 0、jobs.verify 中 test:fuzz/sim:soak 与 jobs.formal 内 6 条 npm run formal:<slug> 原文不变，在 jobs.formal 内新增防 pipefail SIGPIPE 141 的路径检测步骤（先读入 git -c core.quotepath=false diff --name-only 变量再匹配 formal/**/scripts/formal/**/verify.yml，非 PR 事件默认 run_tlc=true，未命中时 ~5s 绿灯结束绝不 skipped）并补齐 >128KiB 大变更 pipefail 实跑单测；新建 .github/workflows/nightly-deep.yml（17 19 * * * + workflow_dispatch）跑 6 套 formal:*、test:fuzz + shared/cloud 2000 轮属性深检（Refs #246）、sim:soak、guard-env.mjs --release 与 Node 20.19 smoke:cloud；同步校准 AGENTS.md、REVIEW_POLICY.md、planner.py 与 bootstrap-cloud-dev.mjs。"
+      "acceptanceSummary": "在 .github/workflows/verify.yml 严格保持 3 个必过 Job 名、3 处 Gate 0、jobs.verify 中 test:fuzz/sim:soak 与 jobs.formal 内 6 条 npm run formal:<slug> 原文不变，在 jobs.formal 内新增防 pipefail SIGPIPE 141 的路径检测步骤（先读入 git -c core.quotepath=false diff --name-only 变量再匹配 formal/**/scripts/formal/**/verify.yml，非 PR 事件默认 run_tlc=true，未命中时 ~5s 绿灯结束绝不 skipped）并补齐 >128KiB 大变更 pipefail 实跑单测；新建 .github/workflows/nightly-deep.yml（17 19 * * * + workflow_dispatch）跑 6 套 formal:*、test:fuzz + shared/cloud 2000 轮属性深检（Refs #246）、sim:soak、guard-env.mjs --release 与 Node 20.19 smoke:cloud；同步校准 AGENTS.md、REVIEW_POLICY.md、planner.py 与 bootstrap-cloud-dev.mjs。",
+      "netProdLines": 148,
+      "cloudBundleBytes": 1001608,
+      "note": "Added pipe-free temp-file detect-formal path gate in verify.yml jobs.formal (--no-renames + LC_ALL=C grep, fail-safe run_tlc=true on non-PR/empty/error base, ~5s green skip without job-level skipped) with >192 KiB UTF-8 pipefail regression tests, created nightly-deep.yml (17 19 * * * + workflow_dispatch) for full 6-model TLC + FC_NUM_RUNS=2000 fuzz (Refs #246) + sim:soak + guard-env --release + Node 20.19 build/smoke, and synced AGENTS.md/REVIEW_POLICY.md/planner.py/bootstrap-cloud-dev.mjs preserving BP13-03 additions; netProdLines +148, dist/cloud/wxtz-api unchanged at 1,001,608 B."
     },
     {
       "id": "BP13-03",

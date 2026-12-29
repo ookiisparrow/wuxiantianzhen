@@ -123,53 +123,95 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout (full history for formal-drift ancestry check)
+      - name: Checkout (full history for formal-drift and PR path diff)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js (.nvmrc)
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: ".nvmrc"
-          cache: "pnpm"
 
       - name: Enforce Stitch Loop territory hard-wall (Gate 0)
         if: github.event_name == 'pull_request'
         run: node scripts/check-stitch-territory.mjs
 
+      - name: Detect formal model or runner changes
+        id: detect-formal
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_tlc=true" >> "$GITHUB_OUTPUT"
+            echo "[detect-formal] event=$EVENT_NAME -> running full 6-model TLC suite."
+            exit 0
+          fi
+          if [ -z "${PR_BASE_SHA:-}" ] || [[ "$PR_BASE_SHA" =~ ^0+$ ]]; then
+            echo "run_tlc=true" >> "$GITHUB_OUTPUT"
+            echo "[detect-formal] missing or zero PR_BASE_SHA -> fail-safe run_tlc=true."
+            exit 0
+          fi
+          DIFF_FILE="$(mktemp)"
+          trap 'rm -f "$DIFF_FILE"' EXIT
+          if ! git -c core.quotepath=false diff --no-renames --name-only "${PR_BASE_SHA}...HEAD" >"$DIFF_FILE"; then
+            echo "run_tlc=true" >> "$GITHUB_OUTPUT"
+            echo "[detect-formal] git diff failed for base=$PR_BASE_SHA -> fail-safe run_tlc=true."
+            exit 0
+          fi
+          if LC_ALL=C grep -Eq '^(formal/|scripts/formal/|"formal/|"scripts/formal/|\.github/workflows/verify\.yml$)' "$DIFF_FILE"; then
+            echo "run_tlc=true" >> "$GITHUB_OUTPUT"
+            echo "[detect-formal] PR touched formal/**, scripts/formal/**, or .github/workflows/verify.yml -> running full 6-model TLC suite."
+          else
+            echo "run_tlc=false" >> "$GITHUB_OUTPUT"
+            echo "[detect-formal] No formal/**, scripts/formal/**, or .github/workflows/verify.yml changes (SANY + AST drift covered in jobs.verify) -> skipping heavy TLC."
+          fi
+
+      - name: Setup pnpm
+        if: steps.detect-formal.outputs.run_tlc == 'true'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js (.nvmrc)
+        if: steps.detect-formal.outputs.run_tlc == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
       - name: Install dependencies
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Setup Java 21 (Temurin)
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         uses: actions/setup-java@v5
         with:
           distribution: "temurin"
           java-version: "21"
 
       - name: Cache tla2tools.jar
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         uses: actions/cache@v4
         with:
           path: .tools/formal/tla2tools.jar
           key: tla2tools-v1.7.4
 
       - name: Run TLA+ main model and 5 mutants
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: npm run formal:dispatch-reship
 
       - name: Run OrderSplitStock TLA+ main model and 4 mutants
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: npm run formal:order-split-stock
 
       - name: Run PayoutSettlement TLA+ main model and 5 mutants
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: npm run formal:payout-settlement
 
       - name: Run CronLeaseWatchdog TLA+ main model and 5 mutants
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: npm run formal:cron-lease-watchdog
 
       - name: Run WebhookOutOfOrder TLA+ main model and 6 mutants
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: npm run formal:webhook-out-of-order
 
       - name: Run BlindQcSla TLA+ main model and 4 mutants
+        if: steps.detect-formal.outputs.run_tlc == 'true'
         run: npm run formal:blind-qc-sla
