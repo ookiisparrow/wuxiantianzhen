@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { acquireDevDataDirLock, isPidAlive } from "../../dev-server.ts";
+import { CrossWorktreeLockTimeoutError, withCrossWorktreeLock } from "../../run-verify.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const DEV_SERVER_SCRIPT = path.join(REPO_ROOT, "scripts/dev-server.ts");
@@ -184,6 +185,230 @@ test("second dev-server process exits non-zero on locked data-dir without corrup
   } finally {
     if (second) await stopChild(second);
     if (first) await stopChild(first);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BP14-C1: withCrossWorktreeLock serializes stale reaping behind .reap.lock and recovers dead .reap.lock", async () => {
+  const dir = makeTmpDir("wxtz-verify-reap-mutex-");
+  const lockPath = path.join(dir, "verify.lock");
+  const reapLockPath = `${lockPath}.reap.lock`;
+  try {
+    const deadPid = await getDeadPid();
+    const deadPayload = JSON.stringify({ pid: deadPid, nonce: "dead-holder", startedAtMs: Date.now() - 10_000 });
+    fs.writeFileSync(lockPath, deadPayload, "utf8");
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: process.pid, nonce: "live-reaper", startedAtMs: Date.now() }), "utf8");
+
+    assert.throws(
+      () => withCrossWorktreeLock(lockPath, () => {}, { maxWaitMs: 60, pollMs: 10 }),
+      (err) => err instanceof CrossWorktreeLockTimeoutError && err.code === "LOCK_TIMEOUT",
+    );
+    assert.equal(fs.readFileSync(lockPath, "utf8"), deadPayload, "live .reap.lock must block stale-lock reaping");
+
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: deadPid, nonce: "dead-reaper", startedAtMs: Date.now() - 10_000 }), "utf8");
+    let ran = false;
+    withCrossWorktreeLock(lockPath, () => {
+      ran = true;
+      assert.equal(fs.existsSync(reapLockPath), false, ".reap.lock must be released before entering critical section");
+    }, { maxWaitMs: 250, pollMs: 10 });
+    assert.equal(ran, true);
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(fs.existsSync(reapLockPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BP14-C1: withCrossWorktreeLock restores live lock when vacant and preserves reapPath on restore EEXIST (#224)", () => {
+  const dir = makeTmpDir("wxtz-verify-reap-restore-");
+  const lockPath = path.join(dir, "verify.lock");
+  try {
+    const originalLivePayload = JSON.stringify({ pid: 424242, nonce: "live-orig", startedAtMs: Date.now() });
+    fs.writeFileSync(lockPath, originalLivePayload, "utf8");
+
+    // Case 1: lock flips dead->live while lockPath is vacant => original lock is restored and reapPath cleaned up
+    let calls1 = 0;
+    assert.throws(
+      () => withCrossWorktreeLock(lockPath, () => {}, {
+        maxWaitMs: 40,
+        pollMs: 10,
+        isPidAlive: (pid) => pid === 424242 && ++calls1 > 1,
+      }),
+      (err) => err instanceof CrossWorktreeLockTimeoutError && err.code === "LOCK_TIMEOUT",
+    );
+    assert.equal(fs.readFileSync(lockPath, "utf8"), originalLivePayload);
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes(".reap-")), []);
+
+    // Case 2: lock flips dead->live after an external contender occupies lockPath => reapPath MUST be preserved
+    const contenderPayload = JSON.stringify({ pid: process.pid, nonce: "external-contender", startedAtMs: Date.now() });
+    let calls2 = 0;
+    assert.throws(
+      () => withCrossWorktreeLock(lockPath, () => {}, {
+        maxWaitMs: 40,
+        pollMs: 10,
+        warn: () => {},
+        isPidAlive: (pid) => {
+          if (pid === 424242) {
+            calls2 += 1;
+            if (calls2 === 2) {
+              fs.writeFileSync(lockPath, contenderPayload, "utf8");
+              return true;
+            }
+            return calls2 > 2;
+          }
+          return true;
+        },
+      }),
+      (err) => err instanceof CrossWorktreeLockTimeoutError && err.code === "LOCK_TIMEOUT",
+    );
+    assert.equal(fs.readFileSync(lockPath, "utf8"), contenderPayload);
+    const preserved = fs.readdirSync(dir).filter((n) => n.startsWith("verify.lock.reap-"));
+    assert.equal(preserved.length, 1, `expected preserved reapPath diagnostic file, got: ${JSON.stringify(preserved)}`);
+    assert.equal(fs.readFileSync(path.join(dir, preserved[0]), "utf8"), originalLivePayload);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BP14-C1: acquireDevDataDirLock respects .reap.lock, recovers dead .reap.lock, and reaps symlinks safely", async () => {
+  const dir = makeTmpDir("wxtz-dev-reap-mutex-");
+  const lockPath = path.join(dir, "db.json.lock");
+  const reapLockPath = `${lockPath}.reap.lock`;
+  try {
+    const deadPid = await getDeadPid();
+    fs.writeFileSync(lockPath, `${deadPid}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: process.pid, nonce: "live-reaper", startedAtMs: Date.now() }), "utf8");
+
+    const blocked = acquireDevDataDirLock(dir, process.pid, Date.now, { maxReapWaitMs: 50 });
+    assert.equal(blocked.acquired, false);
+    assert.equal(fs.readFileSync(lockPath, "utf8").trim(), String(deadPid), "live .reap.lock must block stale reap");
+
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: deadPid, nonce: "dead-reaper", startedAtMs: Date.now() - 10_000 }), "utf8");
+    const acquired = acquireDevDataDirLock(dir, process.pid, Date.now, { maxReapWaitMs: 250 });
+    assert.equal(acquired.acquired, true);
+    assert.equal(fs.existsSync(reapLockPath), false);
+    acquired.release();
+
+    const target = path.join(dir, "do-not-delete.txt");
+    fs.writeFileSync(target, "keep", "utf8");
+    fs.symlinkSync(target, lockPath);
+    const afterSymlink = acquireDevDataDirLock(dir, process.pid);
+    assert.equal(afterSymlink.acquired, true);
+    assert.equal(fs.readFileSync(target, "utf8"), "keep");
+    afterSymlink.release();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BP14-C1: acquireDevDataDirLock preserves reapPath when restore fails with EEXIST", () => {
+  const dir = makeTmpDir("wxtz-dev-reap-preserve-");
+  const lockPath = path.join(dir, "db.json.lock");
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    fs.writeFileSync(lockPath, "424242\n", "utf8");
+    let calls = 0;
+    const res = acquireDevDataDirLock(dir, process.pid, Date.now, {
+      maxReapWaitMs: 200,
+      isPidAlive: (pid) => {
+        if (pid === 424242) {
+          calls += 1;
+          if (calls === 2) {
+            fs.writeFileSync(lockPath, `${process.pid}\n`, "utf8");
+            return true;
+          }
+          return calls > 2;
+        }
+        return true;
+      },
+    });
+    assert.equal(res.acquired, false);
+    assert.equal(fs.readFileSync(lockPath, "utf8").trim(), String(process.pid));
+    const preserved = fs.readdirSync(dir).filter((n) => n.startsWith("db.json.lock.reap-"));
+    assert.equal(preserved.length, 1, `expected preserved reapPath, got: ${JSON.stringify(preserved)}`);
+    assert.equal(fs.readFileSync(path.join(dir, preserved[0]), "utf8"), "424242\n");
+  } finally {
+    console.warn = origWarn;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BP14-C1 interrogate regressions: non-numeric JSON pid, release/reap race, NaN opts, and reap_busy log", () => {
+  const dir = makeTmpDir("wxtz-bp14-c1-interrogate-");
+  const lockPath = path.join(dir, "verify.lock");
+  const reapLockPath = `${lockPath}.reap.lock`;
+  const devLockPath = path.join(dir, "db.json.lock");
+  const devReapLockPath = `${devLockPath}.reap.lock`;
+  const oldTime = new Date(Date.now() - 60_000);
+  const origWarn = console.warn;
+  const origLog = console.log;
+  const logs = [];
+  console.warn = () => {};
+  console.log = (...args) => { logs.push(args.join(" ")); };
+  try {
+    // 1. Non-numeric JSON pid (true / [1] / " 1 ") must NOT coerce to PID 1
+    for (const raw of ['{"pid":true}', '{"pid":[1]}', '{"pid":" 1 "}']) {
+      fs.writeFileSync(reapLockPath, raw, "utf8");
+      fs.utimesSync(reapLockPath, oldTime, oldTime);
+      let ran = false;
+      withCrossWorktreeLock(lockPath, () => { ran = true; }, { maxWaitMs: 120, pollMs: 10 });
+      assert.equal(ran, true, `expected aged corrupt reap.lock ${raw} to be reaped`);
+
+      fs.writeFileSync(devReapLockPath, raw, "utf8");
+      fs.utimesSync(devReapLockPath, oldTime, oldTime);
+      const devLock = acquireDevDataDirLock(dir, process.pid, Date.now, { maxReapWaitMs: 120 });
+      assert.equal(devLock.acquired, true, `expected aged corrupt dev reap.lock ${raw} to be reaped`);
+      devLock.release();
+    }
+    fs.writeFileSync(lockPath, '{"pid":true}', "utf8");
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    let ranOuter = false;
+    withCrossWorktreeLock(lockPath, () => { ranOuter = true; }, { maxWaitMs: 120, pollMs: 10, corruptGraceMs: 1_000 });
+    assert.equal(ranOuter, true, "expected aged corrupt verify.lock {pid:true} to be reaped");
+
+    // 2. release() during reap-restore race must not latch released=true while .reap.lock is busy
+    const first = acquireDevDataDirLock(dir, process.pid);
+    assert.equal(first.acquired, true);
+    let checks = 0;
+    const reaper = acquireDevDataDirLock(dir, process.pid + 1, Date.now, {
+      maxReapWaitMs: 120,
+      isPidAlive: () => {
+        checks += 1;
+        if (checks === 2) {
+          first.release();
+          return true;
+        }
+        return checks > 2;
+      },
+    });
+    assert.equal(reaper.acquired, false);
+    assert.equal(fs.existsSync(devLockPath), true, "restored lock stays alive until holder releases after reap");
+    first.release();
+    assert.equal(fs.existsSync(devLockPath), false, "post-reap release() must unlink restored live lock");
+
+    // 3. NaN options fall back to defaults instead of spinning or failing on an empty dir
+    fs.writeFileSync(reapLockPath, '{"pid":"bad"}', "utf8");
+    fs.utimesSync(reapLockPath, oldTime, oldTime);
+    let nanRan = false;
+    withCrossWorktreeLock(lockPath, () => { nanRan = true; }, {
+      maxWaitMs: Number.NaN,
+      pollMs: Number.NaN,
+      reapCorruptGraceMs: Number.NaN,
+    });
+    assert.equal(nanRan, true);
+
+    // 4. withCrossWorktreeLock emits "reap mutex busy" log instead of silently blocking full maxWaitMs
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: process.pid, nonce: "live", startedAtMs: Date.now() }), "utf8");
+    logs.length = 0;
+    assert.throws(
+      () => withCrossWorktreeLock(lockPath, () => {}, { maxWaitMs: 100, pollMs: 10 }),
+      (err) => err instanceof CrossWorktreeLockTimeoutError && err.code === "LOCK_TIMEOUT",
+    );
+    assert.ok(logs.some((l) => l.includes("reap mutex busy")), `expected reap mutex busy log, got: ${JSON.stringify(logs)}`);
+  } finally {
+    console.warn = origWarn;
+    console.log = origLog;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { BrowserSession } from "../browserSession.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
-import { DEFAULT_PROD_CLOUD_ENDPOINT_URL } from "../server.ts";
+import { DEFAULT_PROD_CLOUD_ENDPOINT_URL, acquireWorkstationInstanceLock } from "../server.ts";
 import {
   DispatchWalStuckError,
   hasSubmittingDispatchCheckpoint,
@@ -841,5 +841,110 @@ test("PR-21a.7: dead_letter queue tasks block both shop switch and switch-env (#
         assert.equal(ws.engine.getConfig().cloudEndpointUrl, PROD_DB);
       },
     );
+  });
+});
+
+test("BP14-C1: acquireWorkstationInstanceLock serializes stale reaping behind .reap.lock, preserves reapPath on restore failure, reaps symlinks safely, and guards release idempotency", async () => {
+  const { spawn } = await import("node:child_process");
+  const getDeadPid = () =>
+    new Promise<number>((resolve, reject) => {
+      const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+      const pid = child.pid;
+      child.on("error", reject);
+      child.on("exit", () => (pid ? resolve(pid) : reject(new Error("Missing child pid"))));
+    });
+
+  await withTempDir("wxtz-bp14-c1-ws-lock-", async (dir) => {
+    const statePath = path.join(dir, "workstation-state.json");
+    const lockPath = `${statePath}.lock`;
+    const reapLockPath = `${lockPath}.reap.lock`;
+    const deadPid = await getDeadPid();
+
+    fs.writeFileSync(lockPath, `${deadPid}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: process.pid, nonce: "live-reaper", startedAtMs: Date.now() }), "utf8");
+
+    const blocked = acquireWorkstationInstanceLock(statePath, process.pid, Date.now, { maxReapWaitMs: 50 });
+    assert.equal(blocked.acquired, false);
+    assert.equal(fs.readFileSync(lockPath, "utf8").trim(), String(deadPid), "live .reap.lock must block stale reap");
+
+    fs.writeFileSync(reapLockPath, JSON.stringify({ pid: deadPid, nonce: "dead-reaper", startedAtMs: Date.now() - 10_000 }), "utf8");
+    const lock1 = acquireWorkstationInstanceLock(statePath, process.pid, Date.now, { maxReapWaitMs: 250 });
+    assert.equal(lock1.acquired, true);
+    assert.equal(fs.existsSync(reapLockPath), false);
+    lock1.release();
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.doesNotThrow(() => lock1.release());
+
+    const lock2 = acquireWorkstationInstanceLock(statePath, process.pid);
+    assert.equal(lock2.acquired, true);
+    lock1.release();
+    assert.equal(fs.existsSync(lockPath), true);
+    lock2.release();
+    assert.equal(fs.existsSync(lockPath), false);
+
+    const target = path.join(dir, "do-not-delete.txt");
+    fs.writeFileSync(target, "keep", "utf8");
+    fs.symlinkSync(target, lockPath);
+    const afterSymlink = acquireWorkstationInstanceLock(statePath, process.pid);
+    assert.equal(afterSymlink.acquired, true);
+    assert.equal(fs.readFileSync(target, "utf8"), "keep");
+    afterSymlink.release();
+
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      fs.writeFileSync(lockPath, "424242\n", "utf8");
+      let calls = 0;
+      const preserveRes = acquireWorkstationInstanceLock(statePath, process.pid, Date.now, {
+        maxReapWaitMs: 200,
+        isPidAlive: (pid: number) => {
+          if (pid === 424242) {
+            calls += 1;
+            if (calls === 2) {
+              fs.writeFileSync(lockPath, `${process.pid}\n`, "utf8");
+              return true;
+            }
+            return calls > 2;
+          }
+          return true;
+        },
+      });
+      assert.equal(preserveRes.acquired, false);
+      assert.equal(fs.readFileSync(lockPath, "utf8").trim(), String(process.pid));
+      const preserved = fs.readdirSync(dir).filter((n) => n.startsWith("workstation-state.json.lock.reap-"));
+      assert.equal(preserved.length, 1, `expected preserved reapPath, got: ${JSON.stringify(preserved)}`);
+      assert.equal(fs.readFileSync(path.join(dir, preserved[0]!), "utf8"), "424242\n");
+
+      const oldTime = new Date(Date.now() - 60_000);
+      for (const raw of ['{"pid":true}', '{"pid":[1]}', '{"pid":" 1 "}']) {
+        fs.writeFileSync(reapLockPath, raw, "utf8");
+        fs.utimesSync(reapLockPath, oldTime, oldTime);
+        const recovered = acquireWorkstationInstanceLock(statePath, process.pid, Date.now, { maxReapWaitMs: 120 });
+        assert.equal(recovered.acquired, false, `live lock at lockPath should still block after reaping ${raw}`);
+        assert.equal(fs.existsSync(reapLockPath), false, `aged corrupt reap.lock ${raw} must be reaped`);
+      }
+
+      fs.unlinkSync(lockPath);
+      const holder = acquireWorkstationInstanceLock(statePath, process.pid, Date.now, { maxReapWaitMs: Number.NaN });
+      assert.equal(holder.acquired, true, "NaN maxReapWaitMs must fall back cleanly");
+      let checks = 0;
+      const contender = acquireWorkstationInstanceLock(statePath, process.pid + 1, Date.now, {
+        maxReapWaitMs: 120,
+        isPidAlive: () => {
+          checks += 1;
+          if (checks === 2) {
+            holder.release();
+            return true;
+          }
+          return checks > 2;
+        },
+      });
+      assert.equal(contender.acquired, false);
+      assert.equal(fs.existsSync(lockPath), true, "restored lock remains until post-reap release()");
+      holder.release();
+      assert.equal(fs.existsSync(lockPath), false, "post-reap release() must unlink restored lock");
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });
