@@ -8,9 +8,9 @@
     "minCloudBundleHeadroomKiB": 15,
     "maxConsecutiveNetLineGrowth": 2,
     "maxAttemptsPerCard": 2,
-    "maxCardsPerRun": 4,
-    "maxWallSeconds": 14400,
-    "maxTotalTokens": 200000000
+    "maxCardsPerRun": 5,
+    "maxWallSeconds": 21600,
+    "maxTotalTokens": 250000000
   },
   "cards": [
     {
@@ -53,13 +53,45 @@
       "requiresHumanGate": false,
       "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-01",
       "acceptanceSummary": "在 stateful_conformance.test.ts CmdWatchdogSweep 断言 res.data.errors === undefined；修复 scripts/blueprint/test_planner.py:2031,2034 _check_run_budget(0.0, ...) 改为基于 time.monotonic() 消除宿主机长开机时长误报，并将 test:blueprint 接入 verify-receipt.mjs REQUIRED_VERIFY_STEPS（保持 audit:bypass-range 为第 14 道末位门禁）及同步更新 REVIEW_POLICY.md/AGENTS.md/planner.py/wave2c_t13；在 bypass-range.mjs 新增 --list-cases --json 快查并将 T13.3 与 T16.3 改为注册清单全检 + 定向 --case 实跑以消除 npm test 内重复跑 2 次全量靶场；抽出 workstation __tests__/_archGuardHelpers.ts 使 architecture-guards.test.ts 仅执行 1 次；修复 mp-buyer/__tests__/utils.test.ts:133 TS2352，新增 mp-buyer/mp-weaver tsconfig.test.json 接入 typecheck（严禁污染生产小程序 tsconfig.json）；修复 stitch-intake-insights.mjs 导出合法清单并通过 planner.validate_manifest() 零报错。",
+      "prNumber": 244,
+      "mergedSha": "7ebf6067124f73af379a8fc9d62070e2c81dc667",
       "netProdLines": 423,
       "cloudBundleBytes": 1001608,
-      "note": "netProdLines +423 (verify-receipt.mjs +1, bypass-range.mjs +134, stitch-intake-insights.mjs +272, mp-buyer/tsconfig.test.json +8, mp-weaver/tsconfig.test.json +8). dist/cloud/wxtz-api unchanged at 1,001,608 B (978.13 KiB, 557.87 KiB headroom vs 1,572,864 B); smoke:cloud OK (coldStartMs 0.53ms). Wired test:blueprint as gate 13 keeping audit:bypass-range as final gate 14, added --list-cases --json zero-sandbox audit, extracted workstation _archGuardHelpers.ts to deduplicate 4x test execution, added isolated mp-buyer/mp-weaver tsconfig.test.json typecheck, and aligned stitch-intake-insights.mjs with blueprint-manifest.schema.json and planner.validate_manifest()."
+      "note": "PR #244 (7ebf606): netProdLines +423, dist/cloud/wxtz-api unchanged at 1,001,608 B (978.13 KiB); wired test:blueprint as gate 13 keeping audit:bypass-range as final gate 14, deduplicated 4x workstation guards and 2x full bypass-range inside npm test, added isolated mp-buyer/mp-weaver tsconfig.test.json typecheck, and aligned stitch-intake-insights.mjs with planner.validate_manifest()."
     },
     {
       "id": "BP13-02",
-      "title": "形式化校验去空转（退役自指SYNC_COMMIT与字面量Tier-2）与PR按路径触发+夜间深检分流",
+      "title": "（已拆分为 BP13-02a 与 BP13-02b）形式化校验去空转与夜间深检分流总卡",
+      "mode": "optional",
+      "status": "deferred",
+      "profile": "heavy",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP13-01"
+      ],
+      "touchPaths": [
+        "scripts/formal/formal-runner-common.mjs"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "cron-lease-watchdog",
+        "dispatch-reship",
+        "order-split-stock",
+        "payout-settlement",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "refactor/bp13-02-retire-formal-sync-sha-and-tier2",
+      "requiresHumanGate": false,
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02a / BP13-02b",
+      "acceptanceSummary": "因原 26 文件单卡在 2 轮 /interrogate 对抗审查阶段触及旧版 3600s 墙钟上限，已保留完整 SQLite/TSV 尝试记录并拆分为聚焦的形式化引擎卡 BP13-02a 与 CI 工作流分流卡 BP13-02b。",
+      "note": "Split into BP13-02a and BP13-02b after 26-file card hit legacy 3600s heavy wall-clock cap during /interrogate; SQLite/TSV history preserved intact."
+    },
+    {
+      "id": "BP13-02a",
+      "title": "形式化引擎统一收口、退役自指SYNC_COMMIT与脆弱字面量Tier-2",
       "mode": "required",
       "status": "todo",
       "profile": "heavy",
@@ -81,13 +113,7 @@
         ".agents/skills/verify-order-split-stock-formal/SKILL.md",
         ".agents/skills/verify-payout-settlement-formal/SKILL.md",
         ".agents/skills/verify-webhook-out-of-order-formal/SKILL.md",
-        ".github/workflows/verify.yml",
-        ".github/workflows/nightly-deep.yml",
-        ".github/REVIEW_POLICY.md",
-        "AGENTS.md",
         "scripts/pr-merge.mjs",
-        "scripts/blueprint/planner.py",
-        "scripts/bootstrap-cloud-dev.mjs",
         "scripts/stitch-intake-insights.mjs",
         "scripts/audit/bypass-range.mjs",
         "scripts/audit/bypass-range-cases.mjs",
@@ -105,7 +131,6 @@
       ],
       "localTests": [
         "packages/cloud/src/__tests__/correct_phase2_guards.test.ts",
-        "packages/cloud/src/__tests__/ci_workflow_guards.test.ts",
         "packages/cloud/src/__tests__/formal_order_split_stock.test.ts",
         "packages/cloud/src/__tests__/wave2a_t10a_dispatch_dual_tier.test.ts",
         "packages/cloud/src/__tests__/wave2a_t10b_order_split_drift.test.ts",
@@ -116,12 +141,44 @@
         "scripts/audit/__tests__/formal_payout_settlement.test.mjs",
         "scripts/audit/__tests__/formal_webhook_out_of_order.test.mjs",
         "scripts/audit/__tests__/pr_merge_interlock.test.mjs",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs",
         "scripts/blueprint/test_planner.py"
       ],
-      "branch": "refactor/bp13-02-retire-formal-sync-sha-and-tier2",
+      "branch": "refactor/bp13-02a-retire-formal-sync-and-unify-engine",
       "requiresHumanGate": false,
-      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02",
-      "acceptanceSummary": "将 check-blind-qc-sla.mjs 迁入 formal-runner-common.mjs；跨 formal-runner-common.mjs、全部 6 个 check-*.mjs 与 6 份 verify-*-formal/SKILL.md 退役自指 SYNC_COMMIT/SYNC_COVERED_SHA256 与脆弱 sliceBetween/tier2Shell 字符串匹配，完整保留 COVERED_FILES、TIER1_ALLOWED_SUPPORT_IMPORTS、#58 裸 barrel 与侧车 AST 审计、SKILL 覆盖对账、SANY 检查、默认死锁检测、29 个突变体单不变式归因及 --bootstrap-only；将 pr-merge.mjs FORMAL_SYNC_COMMIT_DIFF_RE 收紧为仅匹配新增行以恢复默认 Squash Merge；在 verify.yml 保持 3 个必过 Job 名与 6-way 注册不变，在 jobs.formal 内按 formal/**/scripts/formal/** 变更条件执行重型 Java+TLC 步骤，并新增 nightly-deep.yml（17 19 * * *）跑全套 6 模型 TLC + fuzz + soak + release guard + Node 20.19 smoke:cloud；原子更新单测与 bypass-range 负向 formalDrift 探针（保持 >= 6 个且覆盖全部 6 个 slug），实跑 6 套 formal:* 全绿且实现显著净减行。"
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02a",
+      "acceptanceSummary": "将 check-blind-qc-sla.mjs 迁入 formal-runner-common.mjs（保留 TRANSITIVE_COVERED_PREFIXES/UNRELATED_HUB_IMPORTS/collectEffectiveBlindQcSlaCoveredFiles，bootstrapFormalToolchain 优先调 findFormalToolchain 离线复用主工作树 tla2tools.jar，6 个 check-*.mjs 统一用 isMainModule 兼容软链）；跨 formal-runner-common.mjs、6 个 check-*.mjs 与 6 份 verify-*-formal/SKILL.md 退役自指 SYNC_COMMIT/SYNC_COVERED_SHA256 与 sliceBetween/tier2Shell，同时在 validateFormalConfigs 校验 coveredFiles 磁盘存在性、在 checkTier1Sidecars 拦截裸 '.'/'..' 与跨工作区 @wxtz/* 非 shared 引用、保留默认死锁检测与 29 个突变体单不变式归因；收紧 pr-merge.mjs FORMAL_SYNC_COMMIT_DIFF_RE 仅匹配新增 '+' 行，修复 bypass-range.mjs linkSandboxNodeModules 用 candidateFormalToolsDirs 支持链接工作树，更新形式化单测与 bypass-range 负向 formalDrift 探针（>= 6 个且覆盖全部 6 个 slug），实跑 6 套 formal:* 全绿并实现显著净减行。"
+    },
+    {
+      "id": "BP13-02b",
+      "title": "verify.yml形式化重型TLC按路径触发、新建nightly-deep.yml夜间深检与文档同源收口",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP13-02a"
+      ],
+      "touchPaths": [
+        ".github/workflows/verify.yml",
+        ".github/workflows/nightly-deep.yml",
+        ".github/REVIEW_POLICY.md",
+        "AGENTS.md",
+        "scripts/blueprint/planner.py",
+        "scripts/bootstrap-cloud-dev.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/correct_phase2_guards.test.ts",
+        "packages/cloud/src/__tests__/ci_workflow_guards.test.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs",
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "feat/bp13-02b-formal-path-gate-and-nightly-deep",
+      "requiresHumanGate": false,
+      "specRef": "docs/13-防错与交付门禁纠偏瘦身蓝图.md §3 BP13-02b",
+      "acceptanceSummary": "在 .github/workflows/verify.yml 严格保持 3 个必过 Job 名、3 处 Gate 0、jobs.verify 中 test:fuzz/sim:soak 与 jobs.formal 内 6 条 npm run formal:<slug> 原文不变，在 jobs.formal 内新增防 pipefail SIGPIPE 141 的路径检测步骤（先读入 git -c core.quotepath=false diff --name-only 变量再匹配 formal/**/scripts/formal/**/verify.yml，非 PR 事件默认 run_tlc=true，未命中时 ~5s 绿灯结束绝不 skipped）并补齐 >128KiB 大变更 pipefail 实跑单测；新建 .github/workflows/nightly-deep.yml（17 19 * * * + workflow_dispatch）跑 6 套 formal:*、test:fuzz + shared/cloud 2000 轮属性深检（Refs #246）、sim:soak、guard-env.mjs --release 与 Node 20.19 smoke:cloud；同步校准 AGENTS.md、REVIEW_POLICY.md、planner.py 与 bootstrap-cloud-dev.mjs。"
     },
     {
       "id": "BP13-03",
@@ -131,7 +188,7 @@
       "profile": "heavy",
       "allowNetGrowth": true,
       "dependsOn": [
-        "BP13-02"
+        "BP13-02b"
       ],
       "touchPaths": [
         ".github/workflows/ai-review.yml",
