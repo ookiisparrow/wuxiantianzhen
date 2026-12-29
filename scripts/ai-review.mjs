@@ -334,11 +334,15 @@ function classifyPackageKey(relPath) {
   return parts[0];
 }
 
-function parseFilePathFromDiffHeader(block) {
+function parseDiffHeaderPaths(block) {
   const firstLine = block.split("\n", 1)[0] ?? "";
   const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(firstLine);
-  if (!match) return "unknown";
-  return match[2] === "/dev/null" ? match[1] : match[2];
+  if (!match) return { primaryPath: "unknown", candidatePaths: [] };
+  const oldPath = match[1];
+  const newPath = match[2];
+  const primaryPath = newPath === "/dev/null" ? oldPath : newPath;
+  const candidatePaths = [...new Set([oldPath, newPath].filter((p) => p && p !== "/dev/null"))];
+  return { primaryPath, candidatePaths };
 }
 
 function splitDiffIntoFileEntries(rawDiff, sectionOrder = 0, sectionLabel = null) {
@@ -372,10 +376,11 @@ function splitDiffIntoFileEntries(rawDiff, sectionOrder = 0, sectionLabel = null
     const end = i + 1 < starts.length ? starts[i + 1] : text.length;
     const block = text.slice(start, end).replace(/\n+$/, "");
     if (!block) continue;
-    const filePath = parseFilePathFromDiffHeader(block);
+    const { primaryPath, candidatePaths } = parseDiffHeaderPaths(block);
     entries.push({
-      filePath,
-      packageKey: classifyPackageKey(filePath),
+      filePath: primaryPath,
+      candidatePaths,
+      packageKey: classifyPackageKey(primaryPath),
       sectionOrder,
       sectionLabel,
       text: block,
@@ -587,10 +592,14 @@ function filterSummaryPartForExcludedFiles(rawPart, includeExcludedFiles, exclud
       continue;
     }
     const cols = trimmed.split("\t");
-    const targetRaw = cols[cols.length - 1] ?? "";
-    if (isExcludedReviewFilePath(targetRaw)) {
-      const norm = normalizeRepoPath(targetRaw);
-      if (norm) excludedSet.add(norm);
+    const pathCols = (cols.length > 1 ? cols.slice(1) : [cols[0]])
+      .map((c) => c.replace(/ \(untracked\)$/, "").trim())
+      .filter(Boolean);
+    if (pathCols.length > 0 && pathCols.every((p) => isExcludedReviewFilePath(p))) {
+      for (const p of pathCols) {
+        const norm = normalizeRepoPath(p);
+        if (norm) excludedSet.add(norm);
+      }
       continue;
     }
     if (pendingHeader) {
@@ -691,9 +700,15 @@ export function collectDiffContext(rootDir, opts = {}) {
   const diffEntries = includeExcludedFiles
     ? rawDiffEntries
     : rawDiffEntries.filter((entry) => {
-        if (isExcludedReviewFilePath(entry.filePath)) {
-          const norm = normalizeRepoPath(entry.filePath);
-          if (norm) excludedSet.add(norm);
+        const pathsToCheck =
+          Array.isArray(entry.candidatePaths) && entry.candidatePaths.length > 0
+            ? entry.candidatePaths
+            : [entry.filePath];
+        if (pathsToCheck.length > 0 && pathsToCheck.every((p) => isExcludedReviewFilePath(p))) {
+          for (const p of pathsToCheck) {
+            const norm = normalizeRepoPath(p);
+            if (norm) excludedSet.add(norm);
+          }
           return false;
         }
         return true;

@@ -2467,6 +2467,8 @@ test("Architecture guard: BP13-03 isolates ai-review.yml to trusted parallel wor
   assert.doesNotMatch(aiReviewYaml, /continue-on-error:\s*true/, "ai-review.yml must propagate real Check Run conclusions");
   assert.doesNotMatch(aiReviewYaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/, "ai-review.yml must never run package install hooks");
   assert.match(aiReviewYaml, /^\s*workflow_run:\s*$/m);
+  assert.match(aiReviewYaml, /github\.event\.workflow_run\.event\s*==\s*'pull_request'/);
+  assert.match(aiReviewYaml, /github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/);
   assert.match(aiReviewYaml, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
   assert.match(aiReviewYaml, /persist-credentials:\s*false/);
   assert.match(aiReviewYaml, /github\.event\.comment\.author_association\s*==\s*'OWNER'/);

@@ -215,7 +215,7 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
     /-\s*Verify\b/,
     /-\s*requested\b/,
     /github\.event_name\s*==\s*'workflow_run'\s*&&\s*github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*&&\s*github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
-    /github\.event_name\s*==\s*'issue_comment'\s*&&\s*github\.event\.issue\.pull_request\s*&&\s*github\.event\.comment\.author_association\s*==\s*'OWNER'\s*&&\s*contains\(github\.event\.comment\.body,\s*'\/wxtz-arbitrate'\)/,
+    /github\.event_name\s*==\s*'issue_comment'\s*&&\s*github\.event\.issue\.pull_request\s*&&\s*github\.event\.comment\.author_association\s*==\s*'OWNER'\s*&&\s*\(startsWith\(github\.event\.comment\.body,\s*'\/wxtz-arbitrate'\)\s*\|\|\s*contains\(github\.event\.comment\.body,\s*fromJSON\('"\\n\/wxtz-arbitrate"'\)\)\)/,
     /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.workflow_run\.head_branch\s*\|\|\s*github\.event\.issue\.number\s*\|\|\s*github\.event\.pull_request\.number\s*\|\|\s*github\.run_id\s*\}\}/,
     /cancel-in-progress:\s*\$\{\{\s*github\.event_name\s*!=\s*'issue_comment'\s*\}\}/,
     /contents:\s*read/,
@@ -234,7 +234,7 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
     /AI_REVIEW_API_MAX_CHUNKS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_CHUNKS\s*\}\}/,
     /AI_REVIEW_API_CONCURRENCY:\s*\$\{\{\s*vars\.AI_REVIEW_API_CONCURRENCY\s*\}\}/,
     /--base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA" --comments-in "\$COMMENTS_PATH" --comment-out "\$COMMENT_PATH"/,
-    /--arbitrate-only --head "\$PR_HEAD_SHA" --comments-in "\$COMMENTS_PATH" --comment-out "\$COMMENT_PATH"/,
+    /--arbitrate-only --head "\$PR_HEAD_SHA" --expected-state-sha256 "\$EXPECTED_STATE_SHA256" --comments-in "\$COMMENTS_PATH" --comment-out "\$COMMENT_PATH"/,
     /skip=true/,
     /<!-- wxtz-ci-ai-review -->/,
   ]) {
@@ -246,9 +246,11 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
   assert.doesNotMatch(yaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/);
   assert.doesNotMatch(yaml, /echo\s+.*\$(\{)?(DEEPSEEK|AI_REVIEW)_API_KEY\b/);
   assert.doesNotMatch(yaml, /printenv\s+.*API_KEY/);
-  const arbStepSlice = yaml.slice(yaml.indexOf("- name: Evaluate Owner arbitration"));
-  const postStepIdx = arbStepSlice.indexOf("- name: Post or update PR comment");
-  assert.doesNotMatch(arbStepSlice.slice(0, postStepIdx), /DEEPSEEK_API_KEY|AI_REVIEW_API_KEY/);
+  const arbIdx = yaml.indexOf("- name: Evaluate Owner arbitration");
+  assert.ok(arbIdx >= 0, "Expected Evaluate Owner arbitration step in ai-review.yml");
+  const postIdx = yaml.indexOf("- name: Post or update PR comment", arbIdx);
+  assert.ok(postIdx > arbIdx, "Expected Post or update PR comment step after arbitration step");
+  assert.doesNotMatch(yaml.slice(arbIdx, postIdx), /DEEPSEEK_API_KEY|AI_REVIEW_API_KEY/);
 
   const startStepIdx = yaml.indexOf("id: start-check");
   const nextStepIdx = yaml.indexOf("- name: Checkout trusted default branch", startStepIdx);
@@ -270,9 +272,17 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
     const commentsOut = path.join(tmpDir, "comments.json");
     process.env.COMMENTS_PATH = commentsOut;
 
-    const invokeStartCheck = async ({ eventName, payload, getPr, listPrs = [], comments = [] }) => {
+    const invokeStartCheck = async ({
+      eventName,
+      payload,
+      getPr,
+      listPrs = [],
+      comments = [],
+      existingChecks = [],
+    }) => {
       const outputs = {};
       const createdChecks = [];
+      const updatedChecks = [];
       const github = {
         paginate: async () => comments,
         rest: {
@@ -286,9 +296,14 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
           },
           issues: { listComments: {} },
           checks: {
+            listForRef: async () => ({ data: { check_runs: existingChecks } }),
             create: async (params) => {
               createdChecks.push(params);
               return { data: { id: 98765 } };
+            },
+            update: async (params) => {
+              updatedChecks.push(params);
+              return { data: { id: params.check_run_id } };
             },
           },
         },
@@ -310,7 +325,7 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
         if (modName === "node:fs") return fs;
         throw new Error(`Unexpected require: ${modName}`);
       });
-      return { outputs, createdChecks };
+      return { outputs, createdChecks, updatedChecks };
     };
 
     const samplePr = (overrides = {}) => ({
@@ -369,20 +384,69 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
 
     const closedSkip = await invokeStartCheck({
       eventName: "issue_comment",
-      payload: { issue: { number: 271 } },
+      payload: {
+        issue: { number: 271 },
+        comment: { body: `/wxtz-arbitrate head_sha=${"a".repeat(40)} finding_id=F-12345678` },
+      },
       getPr: samplePr({ number: 271, state: "closed" }),
     });
     assert.equal(closedSkip.outputs.skip_no_pr, "true");
     assert.equal(closedSkip.createdChecks.length, 0);
+    assert.equal(closedSkip.updatedChecks.length, 0);
+
+    const proseMentionSkip = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: {
+        issue: { number: 272 },
+        comment: { body: "Discussion note: see `/wxtz-arbitrate` docs\n```\n/wxtz-arbitrate head_sha=...\n```" },
+      },
+      getPr: samplePr({ number: 272, draft: false }),
+    });
+    assert.equal(proseMentionSkip.outputs.skip_no_pr, "true");
+    assert.equal(proseMentionSkip.createdChecks.length, 0);
+    assert.equal(proseMentionSkip.updatedChecks.length, 0);
+
+    const staleCommentOnGreenSkip = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: {
+        issue: { number: 272 },
+        comment: { body: `/wxtz-arbitrate head_sha=${"e".repeat(40)} finding_id=F-12345678` },
+      },
+      getPr: samplePr({ number: 272, draft: false }),
+      existingChecks: [
+        {
+          id: 54321,
+          conclusion: "success",
+          app: { slug: "github-actions" },
+          external_id: `wxtz-ai-review-state:${"f".repeat(64)}`,
+        },
+      ],
+    });
+    assert.equal(staleCommentOnGreenSkip.outputs.skip_no_pr, "true");
+    assert.equal(staleCommentOnGreenSkip.updatedChecks.length, 0);
 
     const issueCommentOk = await invokeStartCheck({
       eventName: "issue_comment",
-      payload: { issue: { number: 272 } },
+      payload: {
+        issue: { number: 272 },
+        comment: { body: `/wxtz-arbitrate head_sha=${"a".repeat(40)} finding_id=F-12345678` },
+      },
       getPr: samplePr({ number: 272, draft: false }),
+      existingChecks: [
+        {
+          id: 54321,
+          conclusion: "failure",
+          app: { slug: "github-actions" },
+          external_id: `wxtz-ai-review-state:${"f".repeat(64)}`,
+        },
+      ],
     });
     assert.equal(issueCommentOk.outputs.skip_no_pr, "false");
     assert.equal(issueCommentOk.outputs.pr_number, "272");
-    assert.equal(issueCommentOk.createdChecks.length, 1);
+    assert.equal(issueCommentOk.outputs.check_run_id, "54321");
+    assert.equal(issueCommentOk.outputs.expected_state_sha256, "f".repeat(64));
+    assert.equal(issueCommentOk.createdChecks.length, 0);
+    assert.equal(issueCommentOk.updatedChecks.length, 1);
   } finally {
     if (prevCommentsPath === undefined) delete process.env.COMMENTS_PATH;
     else process.env.COMMENTS_PATH = prevCommentsPath;
@@ -802,7 +866,7 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
       line: 1,
       category: "security",
       title: "False positive boundary check",
-      detail: "Contains tricky HTML comment closer --> and -- inside detail.",
+      detail: 'Contains tricky HTML comment closer --> and -- and JSON closer "} plus </script> inside detail.',
     });
     const f2 = makeFinding({
       scope: "introduced",
@@ -865,13 +929,56 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
     assert.match(initialBotBody, new RegExp(`\\[${fid1}\\]\\[BLOCKER\\]`));
     assert.match(initialBotBody, new RegExp(`\\[${fid2}\\]\\[BLOCKER\\]`));
     const parsedState = mod.extractReviewStateFromCommentBody(initialBotBody);
-    assert.ok(parsedState, "Embedded state must round-trip cleanly even when detail contains --> and --");
+    assert.ok(parsedState, "Embedded state must round-trip cleanly even when detail contains -->, --, </script>, and }");
     assert.equal(parsedState.headSha, headSha);
     assert.equal(parsedState.baseFindings.length, 3);
+    const initialStateSha256 = mod.extractReviewStateDigestFromCommentBody(initialBotBody);
+    assert.match(initialStateSha256, /^[0-9a-f]{64}$/);
+    assert.equal(
+      mod.extractReviewStateFromCommentBody(initialBotBody, { expectedStateSha256: "0".repeat(64) }),
+      null,
+    );
+    assert.equal(
+      mod.extractReviewStateFromCommentBody(initialBotBody.replace("blockers=2", "blockers=0")),
+      null,
+    );
+    assert.equal(mod.parseAndValidateEvidenceRef("packages/-flag/parse.ts:1").ok, false);
+    assert.equal(mod.parseAndValidateEvidenceRef("dir:foo/parse.ts").ok, false);
+    assert.equal(mod.verifyGitBlobAtCommit(dir, headSha, "packages/-flag/parse.ts"), false);
+    assert.equal(mod.verifyGitBlobAtCommit(dir, headSha.slice(0, 7), "packages/cloud/src/kit/parse.ts"), false);
+
+    const shortHeadBotBody = mod.formatPrReviewComment(initialVerdict, {
+      model: "deepseek-reasoner",
+      headSha: headSha.slice(0, 7),
+    });
+    assert.equal(
+      mod.arbitrateExistingPrReview({
+        comments: [{ id: 9, user: { login: "github-actions[bot]", type: "Bot" }, body: shortHeadBotBody }],
+        headSha,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      mod.arbitrateExistingPrReview({
+        comments: [
+          {
+            id: 9,
+            user: { login: "github-actions[bot]", id: 41898282, type: "Bot" },
+            performed_via_github_app: { id: 99999, slug: "spoofed-app" },
+            body: initialBotBody,
+          },
+        ],
+        headSha,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
 
     const botComment = {
       id: 10,
-      user: { login: "github-actions[bot]", type: "Bot" },
+      user: { login: "github-actions[bot]", id: 41898282, type: "Bot" },
+      performed_via_github_app: { id: 15368, slug: "github-actions" },
       author_association: "NONE",
       body: initialBotBody,
     };
@@ -969,6 +1076,8 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
         "--arbitrate-only",
         "--head",
         headSha,
+        "--expected-state-sha256",
+        initialStateSha256,
         "--comments-in",
         commentsInPath,
         "--comment-out",
@@ -978,6 +1087,21 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
       { cwd: dir, env: cleanEnv, encoding: "utf8" },
     );
     assert.equal(cliArb.status, 0, cliArb.stderr);
+    const mismatchedDigestArb = spawnSync(
+      process.execPath,
+      [
+        CI_REVIEW_SCRIPT,
+        "--arbitrate-only",
+        "--head",
+        headSha,
+        "--expected-state-sha256",
+        "0".repeat(64),
+        "--comments-in",
+        commentsInPath,
+      ],
+      { cwd: dir, env: cleanEnv, encoding: "utf8" },
+    );
+    assert.equal(mismatchedDigestArb.status, 1);
     const cliVerdict = JSON.parse(cliArb.stdout);
     assert.equal(cliVerdict.status, "pass_with_arbitration");
     assert.equal(cliVerdict.blockers.length, 0);

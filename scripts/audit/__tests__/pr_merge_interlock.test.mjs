@@ -1149,15 +1149,48 @@ test("evaluateDeepseekPrComment and runPrMerge validate PASS_WITH_ARBITRATION ag
     };
 
     const greenChecks = makeGreenCheckRuns(requiredChecks);
+    const expectedDigest = ciMod.extractReviewStateDigestFromCommentBody(botBody);
+    const pinnedChecks = greenChecks.map((r) =>
+      r.name === "AI PR 自动审查（Advisory）"
+        ? { ...r, app: { id: 15368, slug: "github-actions" }, external_id: `wxtz-ai-review-state:${expectedDigest}` }
+        : r,
+    );
     const okEval = evaluateDeepseekPrComment({
       comments: [validOwnerComment, botComment],
       headSha: featSha,
-      checkRuns: greenChecks,
+      checkRuns: pinnedChecks,
       rootDir: dir,
     });
     assert.equal(okEval.ok, true, JSON.stringify(okEval));
     assert.equal(okEval.status, "pass_with_arbitration");
     assert.equal(okEval.arbitratedBlockers, 1);
+
+    const tamperedCheckDigest = greenChecks.map((r) =>
+      r.name === "AI PR 自动审查（Advisory）"
+        ? { ...r, app: { id: 15368, slug: "github-actions" }, external_id: `wxtz-ai-review-state:${"0".repeat(64)}` }
+        : r,
+    );
+    assert.equal(
+      evaluateDeepseekPrComment({
+        comments: [validOwnerComment, botComment],
+        headSha: featSha,
+        checkRuns: tamperedCheckDigest,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      evaluateDeepseekPrComment({
+        comments: [
+          validOwnerComment,
+          { ...botComment, performed_via_github_app: { id: 99999, slug: "forged-app" } },
+        ],
+        headSha: featSha,
+        checkRuns: pinnedChecks,
+        rootDir: dir,
+      }).ok,
+      false,
+    );
 
     const stitchBlocked = evaluateDeepseekPrComment({
       comments: [validOwnerComment, botComment],

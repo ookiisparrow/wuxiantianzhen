@@ -995,6 +995,15 @@ test("collectDiffContext excludes lockfiles and EXACT_SYNCED_GENERATED_FILES by 
     assert.equal(unfiltered.excludedFiles.length, 0);
     assert.match(unfiltered.filesSummary, /pnpm-lock\.yaml/);
     assert.match(unfiltered.filesSummary, /sharedDoudianRules\.js/);
+
+    runGit(repoDir, ["rm", "-f", "packages/admin/src/sharedDoudianRules.js"]);
+    runGit(repoDir, ["mv", "packages/shared/src/doudian/rulesCore.ts", "packages/admin/src/sharedDoudianRules.js"]);
+    runGit(repoDir, ["commit", "-m", "rename source file into excluded generated path"]);
+    const renameSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+    const renameCtx = mod.collectDiffContext(repoDir, { base: headSha, head: renameSha });
+    assert.equal(renameCtx.hasChanges, true);
+    assert.match(renameCtx.filesSummary, /rulesCore\.ts/);
+    assert.match(renameCtx.diffText, /rulesCore\.ts/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

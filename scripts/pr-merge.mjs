@@ -15,9 +15,13 @@ import {
   resolveGhBinary,
 } from "./check-remote-ci.mjs";
 import {
-  PR_COMMENT_MARKER,
+  CHECK_RUN_STATE_EXTERNAL_ID_PREFIX,
+  GITHUB_ACTIONS_APP_ID,
+  GITHUB_ACTIONS_APP_SLUG,
   evaluateOwnerArbitrationComments,
-  extractReviewStateFromCommentBody,
+  extractReviewStateEnvelopeFromCommentBody,
+  isTrustedGithubActionsBotComment,
+  timingSafeEqualHex,
 } from "./ci-ai-review.mjs";
 import {
   classifyPrActorAndBranch,
@@ -79,9 +83,14 @@ export function evaluateDeepseekPrComment({
     return { ok: false, reason: `非法 PR HEAD SHA：${String(headSha)}` };
   }
 
-  const dsRuns = (Array.isArray(checkRuns) ? checkRuns : []).filter(
-    (run) => run && run.name === DEEPSEEK_CHECK_RUN_NAME,
-  );
+  const dsRuns = (Array.isArray(checkRuns) ? checkRuns : []).filter((run) => {
+    if (!run || run.name !== DEEPSEEK_CHECK_RUN_NAME) return false;
+    if (run.app !== undefined && run.app !== null) {
+      if (run.app.slug && run.app.slug !== GITHUB_ACTIONS_APP_SLUG) return false;
+      if (run.app.id !== undefined && run.app.id !== null && Number(run.app.id) !== GITHUB_ACTIONS_APP_ID) return false;
+    }
+    return true;
+  });
   const latestDsRun = pickLatestById(dsRuns);
   if (!latestDsRun) {
     return { ok: false, reason: `缺少远端 DeepSeek 审查任务 "${DEEPSEEK_CHECK_RUN_NAME}"` };
@@ -93,14 +102,7 @@ export function evaluateDeepseekPrComment({
     return { ok: false, reason: `远端 DeepSeek 审查任务未成功 (${String(latestDsRun.conclusion)})` };
   }
 
-  const botComments = (Array.isArray(comments) ? comments : []).filter(
-    (c) =>
-      c &&
-      typeof c.body === "string" &&
-      c.body.includes(PR_COMMENT_MARKER) &&
-      c.user?.login === "github-actions[bot]" &&
-      c.user?.type === "Bot",
-  );
+  const botComments = (Array.isArray(comments) ? comments : []).filter((c) => isTrustedGithubActionsBotComment(c));
   const latestComment = pickLatestById(botComments);
   if (!latestComment) {
     return {
@@ -171,6 +173,20 @@ export function evaluateDeepseekPrComment({
     };
   }
 
+  const rawExternalId = String(latestDsRun.external_id ?? "").trim();
+  const checkStateSha = rawExternalId.startsWith(CHECK_RUN_STATE_EXTERNAL_ID_PREFIX)
+    ? rawExternalId.slice(CHECK_RUN_STATE_EXTERNAL_ID_PREFIX.length).trim().toLowerCase()
+    : "";
+  if (checkStateSha && checkStateSha !== "none") {
+    const envForCheck = extractReviewStateEnvelopeFromCommentBody(body);
+    if (!envForCheck || !timingSafeEqualHex(envForCheck.sha256, checkStateSha)) {
+      return {
+        ok: false,
+        reason: "DeepSeek 审查评论内嵌状态摘要与 GitHub Actions Check Run external_id 不一致（拒绝篡改或伪造评论）",
+      };
+    }
+  }
+
   if (verdict === "PASS_WITH_ARBITRATION") {
     const arbEval = evaluateOwnerArbitrationComments(comments, {
       headSha: normalizedHead,
@@ -183,27 +199,32 @@ export function evaluateDeepseekPrComment({
         reason: `PASS_WITH_ARBITRATION 缺少匹配当前 40 位 HEAD 的合法 OWNER /wxtz-arbitrate 证据评论（需 >= ${arbitratedBlockers} 条，实得 ${arbEval.acceptedByFindingId.size} 条）`,
       };
     }
-    const embeddedState = extractReviewStateFromCommentBody(body);
-    if (embeddedState) {
-      const stateHead = String(embeddedState.headSha ?? "").trim().toLowerCase();
-      if (FULL_SHA_RE.test(stateHead) && stateHead !== normalizedHead) {
-        return {
-          ok: false,
-          reason: `DeepSeek 仲裁评论内嵌状态提交 ${stateHead.slice(0, 7)} 与当前 PR HEAD ${normalizedHead.slice(0, 7)} 不一致`,
-        };
-      }
-      const stateBlockerIds = (embeddedState.baseFindings ?? [])
-        .filter((f) => f && f.severity === "blocker" && typeof f.findingId === "string")
-        .map((f) => `F-${f.findingId.slice(2).toLowerCase()}`);
-      if (
-        stateBlockerIds.length !== arbitratedBlockers ||
-        stateBlockerIds.some((fid) => !arbEval.acceptedByFindingId.has(fid))
-      ) {
-        return {
-          ok: false,
-          reason: "PASS_WITH_ARBITRATION 内嵌 blocker 清单未被 OWNER /wxtz-arbitrate 完整覆盖",
-        };
-      }
+    const envelope = extractReviewStateEnvelopeFromCommentBody(body);
+    if (!envelope) {
+      return {
+        ok: false,
+        reason: "PASS_WITH_ARBITRATION 评论缺少与可见正文严格一致的 v2 内嵌审查状态",
+      };
+    }
+    const embeddedState = envelope.state;
+    const stateHead = String(embeddedState.headSha ?? "").trim().toLowerCase();
+    if (!FULL_SHA_RE.test(stateHead) || stateHead !== normalizedHead) {
+      return {
+        ok: false,
+        reason: `DeepSeek 仲裁评论内嵌状态提交 (${stateHead.slice(0, 7) || "invalid"}) 与当前 40 位 PR HEAD ${normalizedHead.slice(0, 7)} 不一致`,
+      };
+    }
+    const stateBlockerIds = (embeddedState.baseFindings ?? [])
+      .filter((f) => f && f.severity === "blocker" && typeof f.findingId === "string")
+      .map((f) => `F-${f.findingId.slice(2).toLowerCase()}`);
+    if (
+      stateBlockerIds.length !== arbitratedBlockers ||
+      stateBlockerIds.some((fid) => !arbEval.acceptedByFindingId.has(fid))
+    ) {
+      return {
+        ok: false,
+        reason: "PASS_WITH_ARBITRATION 内嵌 blocker 清单未被 OWNER /wxtz-arbitrate 完整覆盖",
+      };
     }
   }
 

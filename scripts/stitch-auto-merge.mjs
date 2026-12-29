@@ -426,18 +426,19 @@ export function resolveCandidatePrNumbers({
   execGh,
 }) {
   if (Number.isInteger(explicitPrNumber) && explicitPrNumber > 0) {
-    return { ok: true, prNumbers: [explicitPrNumber], skipReason: null };
+    return { ok: true, prNumbers: [explicitPrNumber], headShaByPr: {}, skipReason: null };
   }
 
   if (eventName === "workflow_run") {
     const wfRun = eventPayload?.workflow_run;
     if (!wfRun) {
-      return { ok: true, prNumbers: [], skipReason: "workflow_run payload 缺失，跳过" };
+      return { ok: true, prNumbers: [], headShaByPr: {}, skipReason: "workflow_run payload 缺失，跳过" };
     }
     if (wfRun.conclusion !== "success" && wfRun.conclusion !== "failure") {
       return {
         ok: true,
         prNumbers: [],
+        headShaByPr: {},
         skipReason: `触发工作流 ${String(wfRun.name ?? "unknown")} 结论为 ${String(wfRun.conclusion)}（非 success/failure），跳过`,
       };
     }
@@ -446,6 +447,7 @@ export function resolveCandidatePrNumbers({
       return {
         ok: true,
         prNumbers: [],
+        headShaByPr: {},
         skipReason: `触发事件为 ${String(wfRun.event)}（非 pull_request/pull_request_target/workflow_run），跳过`,
       };
     }
@@ -454,13 +456,21 @@ export function resolveCandidatePrNumbers({
       return {
         ok: true,
         prNumbers: [],
+        headShaByPr: {},
         skipReason: `来自 Fork 仓库 (${headRepoFull || "unknown"})，跳过`,
       };
     }
 
     const headSha = String(wfRun.head_sha ?? "").trim().toLowerCase();
     const headBranch = String(wfRun.head_branch ?? "").trim();
+    const headShaByPr = {};
     const rawEventPrs = Array.isArray(wfRun.pull_requests) ? wfRun.pull_requests : [];
+    for (const p of rawEventPrs) {
+      const sha = String(p?.head?.sha ?? "").trim().toLowerCase();
+      if (Number.isInteger(p?.number) && FULL_SHA_RE.test(sha)) {
+        headShaByPr[p.number] = sha;
+      }
+    }
     const exactShaMatches = rawEventPrs
       .filter((p) => Number.isInteger(p?.number) && String(p?.head?.sha ?? "").toLowerCase() === headSha)
       .map((p) => p.number);
@@ -472,69 +482,98 @@ export function resolveCandidatePrNumbers({
           : [];
 
     if (fromEvent.length > 0) {
-      return { ok: true, prNumbers: [...new Set(fromEvent)], skipReason: null };
+      return { ok: true, prNumbers: [...new Set(fromEvent)], headShaByPr, skipReason: null };
     }
 
     if (isIndirectPrEvent && (!headBranch || headBranch === defaultBranch)) {
+      const wfName = String(wfRun.name ?? "").trim();
+      if (wfName && wfName !== "AI PR Review") {
+        return {
+          ok: true,
+          prNumbers: [],
+          headShaByPr: {},
+          skipReason: `间接触发工作流 ${wfName} 非 AI PR Review，跳过全量扫描`,
+        };
+      }
       const baseQuery = `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`;
       const basePulls = flattenPaginatedArray(
         parseJsonOrFail(execGh(["api", "--paginate", "--slurp", baseQuery]), "open pulls by base"),
       );
-      const candidates = basePulls
-        .filter(
-          (p) =>
-            Number.isInteger(p?.number) &&
-            !p?.draft &&
-            String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
-            p?.head?.repo?.fork !== true,
-        )
-        .map((p) => p.number);
-      if (candidates.length === 0) {
-        return { ok: true, prNumbers: [], skipReason: `主仓无指向 ${defaultBranch} 的非 Draft Open PR，跳过` };
+      const candidates = [];
+      for (const p of basePulls) {
+        if (
+          Number.isInteger(p?.number) &&
+          !p?.draft &&
+          String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
+          p?.head?.repo?.fork !== true
+        ) {
+          candidates.push(p.number);
+          const pSha = String(p?.head?.sha ?? "").trim().toLowerCase();
+          if (FULL_SHA_RE.test(pSha)) {
+            headShaByPr[p.number] = pSha;
+          }
+        }
       }
-      return { ok: true, prNumbers: [...new Set(candidates)], skipReason: null };
+      if (candidates.length === 0) {
+        return { ok: true, prNumbers: [], headShaByPr: {}, skipReason: `主仓无指向 ${defaultBranch} 的非 Draft Open PR，跳过` };
+      }
+      return { ok: true, prNumbers: [...new Set(candidates)], headShaByPr, skipReason: null };
     }
 
     if (!headBranch) {
-      return { ok: true, prNumbers: [], skipReason: `workflow_run 缺少 head_branch（commit=${headSha.slice(0, 7)}），跳过` };
+      return { ok: true, prNumbers: [], headShaByPr: {}, skipReason: `workflow_run 缺少 head_branch（commit=${headSha.slice(0, 7)}），跳过` };
     }
     const owner = ownerRepo.split("/")[0];
     const query = `repos/${ownerRepo}/pulls?state=open&head=${encodeURIComponent(owner)}:${encodeURIComponent(headBranch)}&per_page=100`;
     const pulls = flattenPaginatedArray(parseJsonOrFail(execGh(["api", "--paginate", "--slurp", query]), "open pulls by head"));
-    const matched = pulls
-      .filter(
-        (p) =>
-          Number.isInteger(p?.number) &&
-          (isIndirectPrEvent || String(p?.head?.sha ?? "").toLowerCase() === headSha) &&
-          String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
-          p?.head?.repo?.fork !== true,
-      )
-      .map((p) => p.number);
+    const matched = [];
+    for (const p of pulls) {
+      const pSha = String(p?.head?.sha ?? "").trim().toLowerCase();
+      if (
+        Number.isInteger(p?.number) &&
+        (isIndirectPrEvent || pSha === headSha) &&
+        String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
+        p?.head?.repo?.fork !== true
+      ) {
+        matched.push(p.number);
+        if (FULL_SHA_RE.test(pSha)) {
+          headShaByPr[p.number] = pSha;
+        }
+      }
+    }
     if (matched.length === 0) {
       return {
         ok: true,
         prNumbers: [],
+        headShaByPr: {},
         skipReason: `未找到匹配提交 ${headSha.slice(0, 7)} 的主仓 Open PR，跳过`,
       };
     }
-    return { ok: true, prNumbers: [...new Set(matched)], skipReason: null };
+    return { ok: true, prNumbers: [...new Set(matched)], headShaByPr, skipReason: null };
   }
 
   const query = `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`;
   const pulls = flattenPaginatedArray(parseJsonOrFail(execGh(["api", "--paginate", "--slurp", query]), "open pulls"));
-  const prNumbers = pulls
-    .filter(
-      (p) =>
-        Number.isInteger(p?.number) &&
-        !p?.draft &&
-        String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
-        p?.head?.repo?.fork !== true,
-    )
-    .map((p) => p.number);
-  if (prNumbers.length === 0) {
-    return { ok: true, prNumbers: [], skipReason: `主仓无指向 ${defaultBranch} 的非 Draft Open PR，跳过` };
+  const headShaByPr = {};
+  const prNumbers = [];
+  for (const p of pulls) {
+    if (
+      Number.isInteger(p?.number) &&
+      !p?.draft &&
+      String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
+      p?.head?.repo?.fork !== true
+    ) {
+      prNumbers.push(p.number);
+      const pSha = String(p?.head?.sha ?? "").trim().toLowerCase();
+      if (FULL_SHA_RE.test(pSha)) {
+        headShaByPr[p.number] = pSha;
+      }
+    }
   }
-  return { ok: true, prNumbers: [...new Set(prNumbers)], skipReason: null };
+  if (prNumbers.length === 0) {
+    return { ok: true, prNumbers: [], headShaByPr: {}, skipReason: `主仓无指向 ${defaultBranch} 的非 Draft Open PR，跳过` };
+  }
+  return { ok: true, prNumbers: [...new Set(prNumbers)], headShaByPr, skipReason: null };
 }
 
 export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
@@ -1120,6 +1159,8 @@ function main() {
         (p) => Number(p?.number) === Number(prNum) && FULL_SHA_RE.test(String(p?.head?.sha ?? "").trim()),
       );
       if (matched) return String(matched.head.sha).trim();
+      const pinned = String(candidateRes.headShaByPr?.[prNum] ?? "").trim();
+      if (FULL_SHA_RE.test(pinned)) return pinned;
       const wfBranch = String(wfRun.head_branch ?? "").trim();
       return wfBranch && wfBranch !== defaultBranch ? String(wfRun.head_sha ?? "").trim() : "";
     }

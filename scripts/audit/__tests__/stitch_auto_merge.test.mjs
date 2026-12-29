@@ -421,6 +421,27 @@ test("resolveCandidatePrNumbers accepts success/failure workflow_run, skips fork
       ]),
   });
   assert.deepEqual(wfrRun.prNumbers, [418]);
+  assert.equal(wfrRun.headShaByPr[418], HEAD_SHA.toLowerCase());
+
+  const unrelatedIndirectRun = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "Unrelated Indirect Workflow",
+        conclusion: "success",
+        event: "pull_request_target",
+        head_sha: BASE_SHA,
+        head_branch: "main",
+        head_repository: { full_name: OWNER_REPO },
+        pull_requests: [],
+      },
+    },
+    execGh: () => {
+      throw new Error("unrelated indirect workflow must not scan open PRs");
+    },
+  });
+  assert.deepEqual(unrelatedIndirectRun.prNumbers, []);
 });
 
 test("evaluateAndMaybeMergePr squash-merges eligible PR with --match-head-commit and retries lazy mergeable=null", () => {

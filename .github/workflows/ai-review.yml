@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 20
     if: >-
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) ||
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.author_association == 'OWNER' && contains(github.event.comment.body, '/wxtz-arbitrate'))
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.author_association == 'OWNER' && (startsWith(github.event.comment.body, '/wxtz-arbitrate') || contains(github.event.comment.body, fromJSON('"\n/wxtz-arbitrate"'))))
     steps:
       - name: Check API key configuration
         id: check-secret
@@ -52,8 +52,48 @@ jobs:
             const fs = require("node:fs");
             const { owner, repo } = context.repo;
             const repoFullName = `${owner}/${repo}`;
+            const extractUnfencedDirectives = (rawBody) => {
+              const lines = String(rawBody || "").split(/\r?\n/);
+              const blocks = [];
+              let inFence = false;
+              let fenceTok = "";
+              for (let i = 0; i < lines.length; i += 1) {
+                const t = lines[i].trim();
+                const fm = /^(```+|~~~+)/.exec(t);
+                if (fm) {
+                  const tok = fm[1].slice(0, 3);
+                  if (!inFence) {
+                    inFence = true;
+                    fenceTok = tok;
+                  } else if (tok === fenceTok) {
+                    inFence = false;
+                    fenceTok = "";
+                  }
+                  continue;
+                }
+                if (inFence || t.startsWith(">")) continue;
+                if (/^\/wxtz-arbitrate(?:\s|$)/.test(t)) {
+                  let block = t;
+                  while (i + 1 < lines.length) {
+                    const nt = lines[i + 1].trim();
+                    if (!nt || /^(```+|~~~+|>|\/wxtz-arbitrate(?:\s|$))/.test(nt)) break;
+                    block += `\n${nt}`;
+                    i += 1;
+                  }
+                  blocks.push(block);
+                }
+              }
+              return blocks;
+            };
             let pr = null;
+            let commentDirectives = [];
             if (context.eventName === "issue_comment") {
+              commentDirectives = extractUnfencedDirectives(context.payload.comment?.body);
+              if (commentDirectives.length === 0) {
+                core.info("No unfenced line-start /wxtz-arbitrate directive found in comment; skipping.");
+                core.setOutput("skip_no_pr", "true");
+                return;
+              }
               const pull_number = context.payload.issue.number;
               const { data } = await github.rest.pulls.get({ owner, repo, pull_number });
               pr = data;
@@ -102,15 +142,57 @@ jobs:
 
             const head_sha = String(pr.head.sha);
             const details_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            const { data: checkRun } = await github.rest.checks.create({
-              owner,
-              repo,
-              name: "AI PR 自动审查（Advisory）",
-              head_sha,
-              details_url,
-              status: "in_progress",
-              started_at: new Date().toISOString(),
-            });
+            let checkRunId = "";
+            let expectedStateSha256 = "";
+            if (context.eventName === "issue_comment") {
+              const { data: checkData } = await github.rest.checks.listForRef({
+                owner,
+                repo,
+                ref: head_sha,
+                check_name: "AI PR 自动审查（Advisory）",
+                per_page: 20,
+              });
+              const ghChecks = (checkData?.check_runs || [])
+                .filter((r) => !r.app || r.app.slug === "github-actions")
+                .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+              const latestCheck = ghChecks[0] || null;
+              const extMatch = /^wxtz-ai-review-state:([0-9a-f]{64})$/i.exec(
+                String(latestCheck?.external_id || ""),
+              );
+              if (!latestCheck || !extMatch) {
+                core.info("No authenticated AI PR review check run state found on current PR HEAD; skipping.");
+                core.setOutput("skip_no_pr", "true");
+                return;
+              }
+              const targetsHead = commentDirectives.some((b) =>
+                b.toLowerCase().includes(head_sha.toLowerCase()),
+              );
+              if (latestCheck.conclusion === "success" && !targetsHead) {
+                core.info("PR HEAD check run is already green and comment does not target HEAD; skipping.");
+                core.setOutput("skip_no_pr", "true");
+                return;
+              }
+              expectedStateSha256 = extMatch[1].toLowerCase();
+              checkRunId = String(latestCheck.id);
+              await github.rest.checks.update({
+                owner,
+                repo,
+                check_run_id: latestCheck.id,
+                details_url,
+                status: "in_progress",
+              });
+            } else {
+              const { data: checkRun } = await github.rest.checks.create({
+                owner,
+                repo,
+                name: "AI PR 自动审查（Advisory）",
+                head_sha,
+                details_url,
+                status: "in_progress",
+                started_at: new Date().toISOString(),
+              });
+              checkRunId = String(checkRun.id);
+            }
             core.setOutput("skip_no_pr", "false");
             core.setOutput("pr_number", String(pr.number));
             core.setOutput("pr_base_sha", String(pr.base.sha));
@@ -118,7 +200,8 @@ jobs:
             core.setOutput("pr_head_ref", String(pr.head.ref || "unknown"));
             core.setOutput("pr_author", String(pr.user?.login || "unknown"));
             core.setOutput("pr_title", String(pr.title || "(untitled)").replace(/[\r\n]+/g, " "));
-            core.setOutput("check_run_id", String(checkRun.id));
+            core.setOutput("check_run_id", checkRunId);
+            core.setOutput("expected_state_sha256", expectedStateSha256);
 
       - name: Checkout trusted default branch
         if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
@@ -180,11 +263,12 @@ jobs:
         if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true' && github.event_name == 'issue_comment'
         env:
           PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
+          EXPECTED_STATE_SHA256: ${{ steps.start-check.outputs.expected_state_sha256 }}
           COMMENTS_PATH: ${{ runner.temp }}/wxtz-pr-comments.json
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
         run: |
           rc=0
-          node scripts/ci-ai-review.mjs --arbitrate-only --head "$PR_HEAD_SHA" --comments-in "$COMMENTS_PATH" --comment-out "$COMMENT_PATH" || rc=$?
+          node scripts/ci-ai-review.mjs --arbitrate-only --head "$PR_HEAD_SHA" --expected-state-sha256 "$EXPECTED_STATE_SHA256" --comments-in "$COMMENTS_PATH" --comment-out "$COMMENT_PATH" || rc=$?
           if [ -f "$COMMENT_PATH" ]; then
             cat "$COMMENT_PATH" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -228,11 +312,14 @@ jobs:
         uses: actions/github-script@v7
         env:
           CHECK_RUN_ID: ${{ steps.start-check.outputs.check_run_id }}
+          COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
           GATE_OUTCOME: ${{ steps.gate-zero.outcome }}
           REVIEW_OUTCOME: ${{ steps.run-review.outcome }}
           ARBITRATE_OUTCOME: ${{ steps.run-arbitrate.outcome }}
         with:
           script: |
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
             const gateOutcome = process.env.GATE_OUTCOME || "skipped";
             const stepOutcome =
               context.eventName === "issue_comment"
@@ -245,9 +332,20 @@ jobs:
             } else if (gateOk && stepOutcome === "success") {
               conclusion = "success";
             }
+            let external_id = "wxtz-ai-review-state:none";
+            const commentPath = process.env.COMMENT_PATH;
+            if (commentPath && fs.existsSync(commentPath)) {
+              const body = fs.readFileSync(commentPath, "utf8");
+              const m = /<!-- wxtz-ci-ai-review-state-v2:\s*([A-Za-z0-9_-]+)\s*-->/.exec(body);
+              if (m) {
+                const sha = crypto.createHash("sha256").update(m[1], "utf8").digest("hex");
+                external_id = `wxtz-ai-review-state:${sha}`;
+              }
+            }
             await github.rest.checks.update({
               ...context.repo,
               check_run_id: Number(process.env.CHECK_RUN_ID),
+              external_id,
               status: "completed",
               completed_at: new Date().toISOString(),
               conclusion,

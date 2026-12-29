@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -17,10 +18,16 @@ import {
 import { isMainModule, resolveGitToplevel } from "./verify-receipt.mjs";
 
 export const PR_COMMENT_MARKER = "<!-- wxtz-ci-ai-review -->";
-export const PR_COMMENT_STATE_PREFIX = "<!-- wxtz-ci-ai-review-state:";
+export const PR_COMMENT_STATE_V2_PREFIX = "<!-- wxtz-ci-ai-review-state-v2:";
+export const CHECK_RUN_STATE_EXTERNAL_ID_PREFIX = "wxtz-ai-review-state:";
+export const GITHUB_ACTIONS_BOT_LOGIN = "github-actions[bot]";
+export const GITHUB_ACTIONS_BOT_USER_ID = 41898282;
+export const GITHUB_ACTIONS_APP_SLUG = "github-actions";
+export const GITHUB_ACTIONS_APP_ID = 15368;
 export const VALID_ARBITRATE_EVIDENCE_TYPES = new Set(["test", "code_ref", "invariant"]);
 export const MIN_ARBITRATE_REASON_CHARS = 20;
 const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const ARBITRATE_KNOWN_KEYS = new Set([
   "head_sha",
   "finding_id",
@@ -166,6 +173,7 @@ export function parseCiReviewArgs(argv, env = process.env) {
     timeoutMs: envTimeoutMs ? parsePositiveInt(envTimeoutMs, "AI_REVIEW_API_TIMEOUT_MS") : DEFAULT_TIMEOUT_MS,
     commentOut: null,
     commentsIn: null,
+    expectedStateSha256: null,
     arbitrateOnly: false,
     advisory: false,
     json: false,
@@ -248,6 +256,19 @@ export function parseCiReviewArgs(argv, env = process.env) {
     } else if (arg.startsWith("--comments-in=")) {
       opts.commentsIn = arg.slice("--comments-in=".length).trim();
       if (!opts.commentsIn) throw new Error("Invalid value for --comments-in");
+    } else if (arg === "--expected-state-sha256") {
+      const raw = readFlagValue(argv, i, "--expected-state-sha256").trim().toLowerCase();
+      if (!SHA256_HEX_RE.test(raw)) {
+        throw new Error(`Invalid 64-char hex digest for --expected-state-sha256: ${raw}`);
+      }
+      opts.expectedStateSha256 = raw;
+      i += 1;
+    } else if (arg.startsWith("--expected-state-sha256=")) {
+      const raw = arg.slice("--expected-state-sha256=".length).trim().toLowerCase();
+      if (!SHA256_HEX_RE.test(raw)) {
+        throw new Error(`Invalid 64-char hex digest for --expected-state-sha256: ${raw}`);
+      }
+      opts.expectedStateSha256 = raw;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -727,11 +748,18 @@ export function parseAndValidateEvidenceRef(rawRef) {
   const pathPart = colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
   const rangePart = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : "";
 
-  if (!pathPart || pathPart.startsWith("/") || pathPart.startsWith("-") || pathPart.includes("\\") || pathPart.includes("\0")) {
+  if (
+    !pathPart ||
+    pathPart.startsWith("/") ||
+    pathPart.startsWith("-") ||
+    pathPart.includes(":") ||
+    pathPart.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(pathPart)
+  ) {
     return { ok: false, error: `unsafe evidence_ref path "${trimmed}"` };
   }
   const segments = pathPart.split("/");
-  if (segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg === ".git")) {
+  if (segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg === ".git" || seg.startsWith("-"))) {
     return { ok: false, error: `invalid relative path in evidence_ref "${trimmed}"` };
   }
 
@@ -755,7 +783,11 @@ export function parseAndValidateEvidenceRef(rawRef) {
 }
 
 export function verifyGitBlobAtCommit(rootDir, commitSha, relPath) {
-  const proc = spawnSync("git", ["-c", "core.quotepath=false", "cat-file", "-t", `${commitSha}:${relPath}`], {
+  const cleanSha = String(commitSha ?? "").trim().toLowerCase();
+  if (!FULL_HEX_SHA_RE.test(cleanSha)) return false;
+  const refCheck = parseAndValidateEvidenceRef(relPath);
+  if (!refCheck.ok || refCheck.startLine !== null) return false;
+  const proc = spawnSync("git", ["-c", "core.quotepath=false", "cat-file", "-t", `${cleanSha}:${refCheck.relPath}`], {
     cwd: rootDir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -1037,38 +1069,133 @@ export function applyOwnerArbitrationsToVerdict(verdict, arbitrationEval) {
   };
 }
 
-export function serializeReviewStateComment(stateObj) {
-  const safeJson = JSON.stringify(stateObj)
-    .replace(/>/g, "\\u003e")
-    .replace(/-(?=-)/g, "\\u002d");
-  return `${PR_COMMENT_STATE_PREFIX} ${safeJson} -->`;
+export function computeReviewStateTokenSha256(token) {
+  return crypto.createHash("sha256").update(String(token), "utf8").digest("hex");
 }
 
-export function extractReviewStateFromCommentBody(body) {
-  if (typeof body !== "string" || !body.includes(PR_COMMENT_STATE_PREFIX)) return null;
-  const match = /<!-- wxtz-ci-ai-review-state:\s*(\{[\s\S]*?\})\s*-->/.exec(body);
+export function timingSafeEqualHex(a, b) {
+  const left = String(a ?? "").trim().toLowerCase();
+  const right = String(b ?? "").trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(left) || !SHA256_HEX_RE.test(right)) return false;
+  return crypto.timingSafeEqual(Buffer.from(left, "hex"), Buffer.from(right, "hex"));
+}
+
+export function serializeReviewStateComment(stateObj) {
+  const payload = { ...stateObj, schemaVersion: 2 };
+  const token = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${PR_COMMENT_STATE_V2_PREFIX} ${token} -->`;
+}
+
+export function verifyEmbeddedStateMatchesVisibleBody(body, state) {
+  if (typeof body !== "string" || !state || typeof state !== "object" || !Array.isArray(state.baseFindings)) {
+    return false;
+  }
+  const metaMatch =
+    /^- model=`([^`]+)` \| chunks=(\d+)\/(\d+) \| truncatedBytes=(\d+) \| blockers=(\d+) \| warnings=(\d+) \| downgraded=(\d+)(?: \| arbitratedBlockers=(\d+))?(?: \| commit=`([0-9a-f]{7,40})`)?$/m.exec(
+      body,
+    );
+  if (!metaMatch) return false;
+
+  const expectedModel = String(state.model ?? state.meta?.model ?? "");
+  if (expectedModel && metaMatch[1] !== expectedModel) return false;
+  if (Number(metaMatch[2]) !== Number(state.meta?.reviewedChunkCount ?? state.meta?.chunkCount ?? 1)) return false;
+  if (Number(metaMatch[3]) !== Number(state.meta?.chunkCount ?? 1)) return false;
+  if (Number(metaMatch[4]) !== Number(state.meta?.truncatedBytes ?? 0)) return false;
+  if (Number(metaMatch[7]) !== Number(state.meta?.downgradedCount ?? 0)) return false;
+
+  const stateHead = String(state.headSha ?? "").trim().toLowerCase();
+  const visibleCommit = String(metaMatch[9] ?? "").trim().toLowerCase();
+  if (stateHead && (!visibleCommit || !stateHead.startsWith(visibleCommit))) {
+    return false;
+  }
+
+  const ensured = ensureFindingsHaveIds(state.baseFindings);
+  const stateBlockerIds = ensured
+    .filter((f) => (f.preArbitrationSeverity ?? f.severity) === "blocker")
+    .map((f) => f.findingId.toLowerCase())
+    .sort();
+  const stateWarningCount = ensured.filter((f) => (f.preArbitrationSeverity ?? f.severity) === "warning").length;
+
+  const visibleBlockers = Number(metaMatch[5]);
+  const visibleWarnings = Number(metaMatch[6]);
+  const visibleArbitrated = metaMatch[8] !== undefined ? Number(metaMatch[8]) : 0;
+  if (visibleBlockers + visibleArbitrated !== stateBlockerIds.length) return false;
+  if (visibleWarnings !== stateWarningCount) return false;
+
+  const visibleBlockerIds = [
+    ...body.matchAll(/^- \*\*\[(F-[0-9a-f]{8})\]\[(?:BLOCKER|ARBITRATED \(false_positive from BLOCKER\))\]\[/gim),
+  ]
+    .map((m) => m[1].toLowerCase())
+    .sort();
+  if (visibleBlockerIds.length !== stateBlockerIds.length) return false;
+  return visibleBlockerIds.every((id, idx) => id === stateBlockerIds[idx]);
+}
+
+export function extractReviewStateEnvelopeFromCommentBody(body) {
+  if (typeof body !== "string" || !body.includes(PR_COMMENT_STATE_V2_PREFIX)) return null;
+  const match = /<!-- wxtz-ci-ai-review-state-v2:\s*([A-Za-z0-9_-]+)\s*-->/.exec(body);
   if (!match) return null;
+  const token = match[1];
   try {
-    const parsed = JSON.parse(match[1]);
-    if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1 || !Array.isArray(parsed.baseFindings)) {
+    const jsonText = Buffer.from(token, "base64url").toString("utf8");
+    const parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 2 || !Array.isArray(parsed.baseFindings)) {
       return null;
     }
-    return parsed;
+    if (!verifyEmbeddedStateMatchesVisibleBody(body, parsed)) {
+      return null;
+    }
+    return {
+      token,
+      sha256: computeReviewStateTokenSha256(token),
+      state: parsed,
+    };
   } catch {
     return null;
   }
 }
 
+export function extractReviewStateDigestFromCommentBody(body) {
+  const envelope = extractReviewStateEnvelopeFromCommentBody(body);
+  return envelope ? envelope.sha256 : null;
+}
+
+export function extractReviewStateFromCommentBody(body, opts = {}) {
+  const envelope = extractReviewStateEnvelopeFromCommentBody(body);
+  if (!envelope) return null;
+  if (opts.expectedStateSha256 !== undefined && opts.expectedStateSha256 !== null && opts.expectedStateSha256 !== "") {
+    if (!timingSafeEqualHex(envelope.sha256, opts.expectedStateSha256)) {
+      return null;
+    }
+  }
+  return envelope.state;
+}
+
+export function isTrustedGithubActionsBotComment(c) {
+  if (
+    !c ||
+    typeof c.body !== "string" ||
+    !c.body.includes(PR_COMMENT_MARKER) ||
+    c.user?.login !== GITHUB_ACTIONS_BOT_LOGIN ||
+    c.user?.type !== "Bot"
+  ) {
+    return false;
+  }
+  if (c.user?.id !== undefined && c.user?.id !== null && Number(c.user.id) !== GITHUB_ACTIONS_BOT_USER_ID) {
+    return false;
+  }
+  if (c.performed_via_github_app !== undefined) {
+    const app = c.performed_via_github_app;
+    if (!app || app.slug !== GITHUB_ACTIONS_APP_SLUG) return false;
+    if (app.id !== undefined && app.id !== null && Number(app.id) !== GITHUB_ACTIONS_APP_ID) return false;
+  }
+  return true;
+}
+
 function pickLatestBotReviewComment(comments) {
   let chosen = null;
   for (const c of Array.isArray(comments) ? comments : []) {
-    if (
-      !c ||
-      typeof c.body !== "string" ||
-      !c.body.includes(PR_COMMENT_MARKER) ||
-      c.user?.login !== "github-actions[bot]" ||
-      c.user?.type !== "Bot"
-    ) {
+    if (!isTrustedGithubActionsBotComment(c)) {
       continue;
     }
     if (!chosen || Number(c.id ?? 0) >= Number(chosen.id ?? -1)) {
@@ -1078,7 +1205,13 @@ function pickLatestBotReviewComment(comments) {
   return chosen;
 }
 
-export function arbitrateExistingPrReview({ comments, headSha, rootDir = null, verifyBlobInCommit = null }) {
+export function arbitrateExistingPrReview({
+  comments,
+  headSha,
+  expectedStateSha256 = null,
+  rootDir = null,
+  verifyBlobInCommit = null,
+}) {
   const normalizedHead = String(headSha ?? "").trim().toLowerCase();
   if (!FULL_HEX_SHA_RE.test(normalizedHead)) {
     return { ok: false, exitCode: 2, reason: `Invalid 40-char headSha: ${String(headSha)}`, commentBody: null };
@@ -1088,28 +1221,36 @@ export function arbitrateExistingPrReview({ comments, headSha, rootDir = null, v
     return {
       ok: false,
       exitCode: 1,
-      reason: "No existing github-actions[bot] AI PR review comment found on this PR",
+      reason: "No existing trusted github-actions[bot] AI PR review comment found on this PR",
       commentBody: null,
     };
   }
-  const state = extractReviewStateFromCommentBody(latestBot.body);
-  if (!state) {
+  const envelope = extractReviewStateEnvelopeFromCommentBody(latestBot.body);
+  if (!envelope) {
     return {
       ok: false,
       exitCode: 1,
-      reason: "Existing AI PR review comment has no embedded review state (cannot arbitrate ERROR/SKIPPED or legacy comment)",
+      reason: "Existing AI PR review comment has no valid embedded v2 review state matching visible findings",
       commentBody: null,
     };
   }
+  if (expectedStateSha256 !== null && expectedStateSha256 !== undefined && expectedStateSha256 !== "") {
+    if (!timingSafeEqualHex(envelope.sha256, expectedStateSha256)) {
+      return {
+        ok: false,
+        exitCode: 1,
+        reason: "Embedded review state digest does not match authenticated Check Run state digest",
+        commentBody: null,
+      };
+    }
+  }
+  const state = envelope.state;
   const stateHead = String(state.headSha ?? "").trim().toLowerCase();
-  const headMatches = FULL_HEX_SHA_RE.test(stateHead)
-    ? stateHead === normalizedHead
-    : Boolean(stateHead && normalizedHead.startsWith(stateHead));
-  if (!headMatches) {
+  if (!FULL_HEX_SHA_RE.test(stateHead) || stateHead !== normalizedHead) {
     return {
       ok: false,
       exitCode: 1,
-      reason: `Existing AI PR review comment commit (${stateHead.slice(0, 7) || "unknown"}) does not match PR HEAD ${normalizedHead.slice(0, 7)}`,
+      reason: `Existing AI PR review comment commit (${stateHead.slice(0, 7) || "unknown"}) is not an exact 40-char match for PR HEAD ${normalizedHead.slice(0, 7)}`,
       commentBody: null,
     };
   }
@@ -1266,7 +1407,7 @@ export function formatPrReviewComment(verdict, extraMeta = {}) {
   }
 
   const statePayload = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha: rawHeadSha,
     model,
     summary: verdict.summary ?? "",
@@ -1318,6 +1459,7 @@ Options:
   --max-tokens <n>         Max completion tokens (default: ${DEFAULT_REASONER_MAX_TOKENS} for reasoning models, ${DEFAULT_MAX_TOKENS} otherwise)
   --timeout-ms <n>         Per-request timeout ms (default: ${DEFAULT_TIMEOUT_MS})
   --comments-in <path>     Read existing PR issue comments JSON for Owner /wxtz-arbitrate evaluation
+  --expected-state-sha256 <hex> Verify 64-char SHA-256 digest of embedded Bot review state against Check Run
   --arbitrate-only         Deterministically re-evaluate existing Bot comment without calling DeepSeek API
   --comment-out <path>     Write Markdown PR comment to file
   --advisory               Exit 0 on reviewed verdicts (even if blockers exist)
@@ -1366,6 +1508,7 @@ async function main() {
     const arbRes = arbitrateExistingPrReview({
       comments,
       headSha: opts.head,
+      expectedStateSha256: opts.expectedStateSha256,
       rootDir,
     });
     if (arbRes.commentBody) {
