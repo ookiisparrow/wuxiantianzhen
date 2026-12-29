@@ -189,9 +189,11 @@
       "id": "BP14-C2",
       "title": "修复 workstation persistNow 隐藏 ext.json 写失败与 withDeferredPersist 缺陷（Closes #233）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
+      "netProdLines": 17,
+      "cloudBundleBytes": 1001608,
       "dependsOn": [
         "BP14-C1"
       ],
