@@ -271,6 +271,26 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     ) {
       return errJson(res, 409, "PROD_ENDPOINT_LOCKED", "生产防劫持锁已开启，禁止测试页静默改写工作站网关；如需本地演练请使用环境切换功能显式切换");
     }
+    const endpointProvided = typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim() !== "";
+    const shopChanged =
+      typeof body.doudianShopId === "string" &&
+      body.doudianShopId.trim() !== "" &&
+      normalizeDoudianShopId(body.doudianShopId) !== normalizeDoudianShopId(liveBefore.doudianShopId);
+    const effectiveEndpoint = endpointProvided
+      ? String(body.cloudEndpointUrl).trim()
+      : liveBefore.cloudEndpointUrl.trim();
+    const targetSlot = normalizeDoudianShopSlot(
+      typeof body.doudianShopId === "string" && body.doudianShopId.trim()
+        ? body.doudianShopId
+        : liveBefore.doudianShopId,
+    );
+    const currentProfiles = engine.getShopProfiles();
+    const targetProfile = findDoudianShopProfile(targetSlot, currentProfiles);
+    const targetRole = resolveDoudianShopRole(targetSlot, currentProfiles);
+    const isTestShopSlot = targetRole === "test_shop" || (targetSlot === DEFAULT_TEST_SHOP_SLOT && !targetProfile);
+    if ((shopChanged || endpointProvided) && inferStage(effectiveEndpoint) === "prod" && isTestShopSlot) {
+      return errJson(res, 409, "SHOP_MISMATCH", `当前连接线上正式库（prod），严禁配置测试备店 ${targetSlot}（role=test_shop）`);
+    }
     if (
       typeof body.cloudEndpointUrl === "string" &&
       body.cloudEndpointUrl.trim() !== "" &&
@@ -294,22 +314,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     })) {
       return errJson(res, 409, "PROD_ENDPOINT_LOCKED", "生产防劫持锁已开启，禁止直接清空运行中工作站的正式云端凭证");
     }
-    const shopChanged =
-      typeof body.doudianShopId === "string" &&
-      body.doudianShopId.trim() !== "" &&
-      normalizeDoudianShopId(body.doudianShopId) !== normalizeDoudianShopId(liveBefore.doudianShopId);
     if (shopChanged) {
-      const effectiveEndpoint = typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim()
-        ? body.cloudEndpointUrl.trim()
-        : liveBefore.cloudEndpointUrl.trim();
-      const targetSlot = normalizeDoudianShopSlot(String(body.doudianShopId));
-      const currentProfiles = engine.getShopProfiles();
-      const targetProfile = findDoudianShopProfile(targetSlot, currentProfiles);
-      const targetRole = resolveDoudianShopRole(targetSlot, currentProfiles);
-      const isTestShopSlot = targetRole === "test_shop" || (targetSlot === DEFAULT_TEST_SHOP_SLOT && !targetProfile);
-      if (inferStage(effectiveEndpoint) === "prod" && isTestShopSlot) {
-        return errJson(res, 409, "SHOP_MISMATCH", `当前连接线上正式库（prod），严禁切换至测试备店 ${String(body.doudianShopId).trim()}（role=test_shop）`);
-      }
       if (isTestShopSlot) {
         const boundPid = normalizeDoudianPlatformShopId(targetProfile?.platformShopId);
         if (!boundPid || !NUMERIC_DOUDIAN_ID_RE.test(boundPid)) {
