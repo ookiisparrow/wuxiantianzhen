@@ -264,7 +264,7 @@
       "id": "BP12-A3",
       "title": "抽取公共形式化校验引擎 formal-runner-common.mjs 与 #58 Barrel 审计",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
       "dependsOn": [
@@ -292,7 +292,10 @@
       "branch": "refactor/bp12-a3-formal-runner-dedup-and-barrel-audit",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A3",
-      "acceptanceSummary": "Closes #58：新建 scripts/formal/formal-runner-common.mjs 统一工具链下载/SHA-256、SANY/TLC/突变体执行、模块解析与裸 @wxtz/shared barrel 经 packages/shared/src/index.ts 重导出表的词法审计（未登记/不可解析 Fail-Closed），迁移上述 4 个 check-*.mjs 实现 netProdLines <= -750 且每个 <= 750 行；保留每个脚本顶层 SYNC_COMMIT/SYNC_COVERED_SHA256/COVERED_FILES/TIER1_ALLOWED_SUPPORT_IMPORTS/tier2Shell/scanJsTsModuleSpecifiers 与全部具名导出（formal-runner-common.mjs 禁手写 ad-hoc import 正则）；不碰 check-cron-lease-watchdog.mjs 与 check-blind-qc-sla.mjs；补正负向篡改测试并实跑 4 套 formal:*。"
+      "acceptanceSummary": "Closes #58：新建 scripts/formal/formal-runner-common.mjs 统一工具链下载/SHA-256、SANY/TLC/突变体执行、模块解析与裸 @wxtz/shared barrel 经 packages/shared/src/index.ts 重导出表的词法审计（未登记/不可解析 Fail-Closed），迁移上述 4 个 check-*.mjs 实现 netProdLines <= -750 且每个 <= 750 行；保留每个脚本顶层 SYNC_COMMIT/SYNC_COVERED_SHA256/COVERED_FILES/TIER1_ALLOWED_SUPPORT_IMPORTS/tier2Shell/scanJsTsModuleSpecifiers 与全部具名导出（formal-runner-common.mjs 禁手写 ad-hoc import 正则）；不碰 check-cron-lease-watchdog.mjs 与 check-blind-qc-sla.mjs；补正负向篡改测试并实跑 4 套 formal:*。",
+      "netProdLines": -1414,
+      "cloudBundleBytes": 1007753,
+      "note": "formal-runner-common.mjs (+926), check-order-split-stock.mjs 1126->415 (-711), check-dispatch-reship.mjs 1112->496 (-616), check-payout-settlement.mjs 939->430 (-509), check-webhook-out-of-order.mjs 986->482 (-504). #58 barrel audit resolves all 689 exported symbols from packages/shared/src/index.ts with 0 duplicates/ambiguities (tracking localImports so forwarders resolve to true origin). Cloud source untouched (1,007,753 B / 984.13 KiB, smoke:cloud coldStartMs=0.62ms). All 4 formal:* TLC runs green; check-cron-lease-watchdog.mjs and check-blind-qc-sla.mjs untouched; SYNC_COMMIT/SYNC_COVERED_SHA256 unchanged."
     },
     {
       "id": "BP12-B3",
@@ -326,9 +329,11 @@
       "id": "BP12-C3",
       "title": "cronJob_* 租约 running 不变量与 5 项稀疏唯一字段并发重拒测试",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 15,
+      "cloudBundleBytes": 1007832,
       "dependsOn": [
         "BP12-C2"
       ],
@@ -348,7 +353,8 @@
       "branch": "fix/bp12-c3-cron-lease-invariant-and-sparse-uniqueness",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C3",
-      "acceptanceSummary": "Closes #63, Closes #207：在 packages/cloud/src/kit/db.ts acquireConfigLease buildChecked 对 cronJob_* 键强校验 readLeaseField(next, 'status') === 'running' 并补 p0_cron_and_alert_chain.test.ts 回归；在 transaction_races.test.ts 补齐 5 项降级可空稀疏唯一字段（payments.wxTransactionId、users.buyerOpenid、users.weaverOpenid、users.weaverNo、weaverAccounts.userId）并发应用层重拒测试并在 ensure-indexes.mjs 厘清 includeSparseUnique/UpdateTable 语义（保持 wave9_cron_ledger_and_clients.test.ts 绿）；实跑 formal:blind-qc-sla 与 formal:cron-lease-watchdog 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+      "acceptanceSummary": "Closes #63, Closes #207：在 packages/cloud/src/kit/db.ts acquireConfigLease buildChecked 对 cronJob_* 键强校验 readLeaseField(next, 'status') === 'running' 并补 p0_cron_and_alert_chain.test.ts 回归；在 transaction_races.test.ts 补齐 5 项降级可空稀疏唯一字段（payments.wxTransactionId、users.buyerOpenid、users.weaverOpenid、users.weaverNo、weaverAccounts.userId）并发应用层重拒测试并在 ensure-indexes.mjs 厘清 includeSparseUnique/UpdateTable 语义（保持 wave9_cron_ledger_and_clients.test.ts 绿）；实跑 formal:blind-qc-sla 与 formal:cron-lease-watchdog 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。",
+      "note": "Commit 7ac60bf: kit/db.ts +9 (+11/-2), scripts/ensure-indexes.mjs +6 (+7/-1), total netProdLines=+15. dist/cloud/wxtz-api: 1,007,832 B (984.21 KiB, 15.79 KiB headroom vs 1,024,000 B), smoke:cloud OK (coldStartMs 0.39ms). check:fix-feedback 1/2 red-on-7397eaa green-on-HEAD. Formal TLC: blind-qc-sla (6,975 generated / 1,877 distinct, 5/5 + 4/4 mutants, SYNC_COMMIT=7ac60bf, sha256=d91cdceca848), cron-lease-watchdog (10,655 generated / 3,744 distinct, 7/7 + 5/5 mutants + view OK, SYNC_COMMIT=7ac60bf, sha256=a10b2e3f098e). #207 audit confirmed 2/5 enforced (users.weaverNo, weaverAccounts.userId); cross-entity app-layer gaps for payments.wxTransactionId & users.{buyer,weaver}Openid filed as follow-up Issue #228 (outside touchPaths)."
     },
     {
       "id": "BP12-E1",
