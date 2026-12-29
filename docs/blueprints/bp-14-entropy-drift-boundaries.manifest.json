@@ -160,9 +160,11 @@
       "id": "BP14-B3",
       "title": "消除 dev-server.ts / doctor.mjs / doudianDigitalTwin.ts 定时器与风控码双写",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": -4,
+      "cloudBundleBytes": 1001608,
       "dependsOn": [
         "BP14-C1"
       ],
@@ -183,7 +185,8 @@
       "branch": "refactor/bp14-b3-timer-and-bizcode-ssot",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-B3",
-      "acceptanceSummary": "对应 D2-12：在 doctor.mjs 与 dev-server.ts 直接 ESM 导入 packages/cloud/src/main.ts 的 REQUIRED_SCF_TIMER_TRIGGERS / TIMER_TRIGGER_TO_ACTION（已实测无副作用 391.2ms），在 doudianDigitalTwin.ts 导入 @wxtz/shared 的 DOUDIAN_CAPTCHA_BIZ_CODE / DOUDIAN_WEB_AUTH_BIZ_CODES；净减生产/脚本行，云包零变化。"
+      "acceptanceSummary": "对应 D2-12：在 doctor.mjs 与 dev-server.ts 直接 ESM 导入 packages/cloud/src/main.ts 的 REQUIRED_SCF_TIMER_TRIGGERS / TIMER_TRIGGER_TO_ACTION（已实测无副作用 391.2ms），在 doudianDigitalTwin.ts 导入 @wxtz/shared 的 DOUDIAN_CAPTCHA_BIZ_CODE / DOUDIAN_WEB_AUTH_BIZ_CODES；净减生产/脚本行，云包零变化。",
+      "note": "dev-server.ts imports REQUIRED_SCF_TIMER_TRIGGERS/TIMER_TRIGGER_TO_ACTION from @wxtz/cloud and removes duplicate CRON_ACTIONS (+2/-7); doctor.mjs dynamically imports REQUIRED_SCF_TIMER_TRIGGERS from ../packages/cloud/src/main.ts inside --prod (+1/-1) to preserve missing-link diagnostics in non-prod mode; doudianDigitalTwin.ts imports DOUDIAN_CAPTCHA_BIZ_CODE/DOUDIAN_WEB_AUTH_BIZ_CODES from @wxtz/shared with satisfies literal guards (+4/-3). Net -4 lines; cloud bundle unchanged at 1,001,608 B."
     },
     {
       "id": "BP14-C2",

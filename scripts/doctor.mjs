@@ -262,7 +262,7 @@ record(true, "Git", dirty ? `${dirty} 个文件未提交` : "工作区干净");
 
 if (PROD_MODE) {
   const prodRcPath = path.join(ROOT, "cloudbaserc.prod.json");
-  const requiredTriggers = ["dispatchHourly", "fiveMinWatchdog", "dailySettle0200", "dueAndStockAlertDaily9am", "weeklyGovernanceMonday9am"];
+  const { REQUIRED_SCF_TIMER_TRIGGERS: requiredTriggers } = await import("../packages/cloud/src/main.ts");
   if (!fs.existsSync(prodRcPath)) {
     record(false, "[prod] 云部署清单", "缺少 cloudbaserc.prod.json", "补齐生产环境 cloudbaserc.prod.json 配置");
   } else {
