@@ -181,11 +181,18 @@ function linkSandboxNodeModules(rootDir, sandboxDir) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const srcFormal = candidateFormalToolsDirs(rootDir).find((d) => fs.existsSync(d));
-  const dstFormal = path.join(sandboxDir, ".tools/formal");
-  if (srcFormal && !fs.existsSync(dstFormal)) {
-    fs.mkdirSync(path.dirname(dstFormal), { recursive: true });
-    fs.symlinkSync(fs.realpathSync(srcFormal), dstFormal, "dir");
+  const candidateDirs = candidateFormalToolsDirs(rootDir);
+  const srcJar = candidateDirs.map((d) => path.join(d, "tla2tools.jar")).find((f) => fs.existsSync(f));
+  const srcJdk = candidateDirs.map((d) => path.join(d, "jdk")).find((d) => fs.existsSync(d));
+  if (srcJar || srcJdk) {
+    const dstFormal = path.join(sandboxDir, ".tools/formal");
+    fs.mkdirSync(dstFormal, { recursive: true });
+    if (srcJar && !fs.existsSync(path.join(dstFormal, "tla2tools.jar"))) {
+      fs.symlinkSync(fs.realpathSync(srcJar), path.join(dstFormal, "tla2tools.jar"), "file");
+    }
+    if (srcJdk && !fs.existsSync(path.join(dstFormal, "jdk"))) {
+      fs.symlinkSync(fs.realpathSync(srcJdk), path.join(dstFormal, "jdk"), "dir");
+    }
   }
 }
 

@@ -26,7 +26,7 @@ import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-rec
 export const DEEPSEEK_CHECK_RUN_NAME = "AI PR 自动审查（Advisory）";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const FORMAL_SYNC_COMMIT_DIFF_RE = /^\+\s*export\s+const\s+SYNC_COMMIT\s*=/m;
+const FORMAL_SYNC_COMMIT_DIFF_RE = /^\+(?!\+\+)[ \t]*export[ \t]+const[ \t]+SYNC_COMMIT[ \t]*=/m;
 const DEEPSEEK_HEADING_RE = /^### AI PR Review — (PASS|WARN)\s*$/m;
 const DEEPSEEK_META_RE =
   /^- model=`([^`]+)` \| chunks=(\d+)\/(\d+) \| truncatedBytes=(\d+) \| blockers=(\d+) \| warnings=(\d+) \| downgraded=(\d+) \| commit=`([0-9a-f]{7,40})`\s*$/m;

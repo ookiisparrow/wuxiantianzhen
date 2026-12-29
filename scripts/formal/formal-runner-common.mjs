@@ -23,13 +23,47 @@ const CFG_SECTION_RE =
 const QUERY_OR_HASH_RE = /[?#][\s\S]*$/;
 const MODULE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/;
 const SANY_ERROR_RE =
-  /(?:Semantic errors:|Fatal errors|Lexical error|Was expecting|Parsing or semantic analysis failed|\*\*\*\s*Errors:|Exception in thread|Aborted)/i;
+  /(?:Semantic errors:|Fatal errors|Lexical error|Was expecting|Parsing or semantic analysis failed|\*\*\*\s*Errors:|Exception in thread)/i;
 const TLC_ERROR_RE =
   /(?:Semantic errors:|Fatal errors|Lexical error|Was expecting|Parsing or semantic analysis failed|\*\*\*\s*Errors:|Exception in thread|TLC threw an unexpected exception|Error:\s+TLC threw|Evaluating assumption .* failed)/i;
 const RETIRED_SKILL_SYNC_RE = /\b(?:SYNC_COMMIT|SYNC_COVERED_SHA256)\b/;
 
+export function lexTlaComments(src) {
+  let out = "";
+  let i = 0;
+  let depth = 0;
+  let inString = false;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (depth === 0) {
+      if (inString) {
+        if (ch === "\\" && i + 1 < src.length) { out += `${ch}${next}`; i += 2; continue; }
+        if (ch === '"' || ch === "\n" || ch === "\r") inString = false;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') { inString = true; out += ch; i += 1; continue; }
+      if (ch === "\\" && next === "*") {
+        i += 2;
+        while (i < src.length && src[i] !== "\n" && src[i] !== "\r") i += 1;
+        continue;
+      }
+      if (ch === "(" && next === "*") { depth = 1; out += "  "; i += 2; continue; }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "(" && next === "*") { depth += 1; out += "  "; i += 2; }
+    else if (ch === "*" && next === ")") { depth -= 1; out += "  "; i += 2; }
+    else { out += ch === "\n" || ch === "\r" ? ch : " "; i += 1; }
+  }
+  return { stripped: out, unclosedBlockComment: depth > 0 };
+}
+
 export function stripTlaComments(src) {
-  return src.replace(/\(\*[\s\S]*?\*\)/g, " ").replace(/\\\*[^\n]*/g, "");
+  return lexTlaComments(src).stripped;
 }
 
 function sha256File(filePath) {
@@ -58,16 +92,28 @@ function formatTlcStats(run) {
 }
 
 export function checkTlaClosingDelimiter(filePath, displayName) {
-  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  const rawSrc = fs.readFileSync(filePath, "utf8");
+  const { stripped, unclosedBlockComment } = lexTlaComments(rawSrc);
+  if (unclosedBlockComment) {
+    return [`${displayName} contains unclosed (* ... *) block comment`];
+  }
+  const rawLines = rawSrc.split(/\r?\n/);
+  const strippedLines = stripped.split(/\r?\n/);
   let closingIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (/^={4,}[ \t]*$/.test(lines[i] ?? "")) {
+  let sameLineTrailing = "";
+  for (let i = 0; i < strippedLines.length; i += 1) {
+    const m = (strippedLines[i] ?? "").match(/^\s*={4,}(.*)$/);
+    if (m) {
       closingIdx = i;
+      sameLineTrailing = (m[1] ?? "").trim();
       break;
     }
   }
   if (closingIdx < 0) return [`${displayName} missing closing ==== module delimiter`];
-  const trailing = lines.slice(closingIdx + 1).join("\n").trim();
+  if (sameLineTrailing.length > 0) {
+    return [`${displayName} contains trailing content after closing ====: ${sameLineTrailing.slice(0, 80)}`];
+  }
+  const trailing = rawLines.slice(closingIdx + 1).join("\n").trim();
   if (trailing.length > 0) {
     return [`${displayName} contains trailing content after closing ====: ${trailing.slice(0, 80)}`];
   }
@@ -146,13 +192,14 @@ export async function bootstrapFormalToolchain(rootDir, opts = {}) {
 
 export function readInvariantsFromCfg(cfgPath) {
   if (!fs.existsSync(cfgPath)) return [];
-  const raw = stripTlaComments(fs.readFileSync(cfgPath, "utf8"));
+  const { stripped, unclosedBlockComment } = lexTlaComments(fs.readFileSync(cfgPath, "utf8"));
+  if (unclosedBlockComment) return [];
   const invs = [];
   let inBlock = false;
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of stripped.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const singleM = trimmed.match(/^INVARIANT\s+(\w+)/);
+    const singleM = trimmed.match(/^INVARIANT\s+(\w+)$/);
     if (singleM) { invs.push(singleM[1]); inBlock = false; continue; }
     const blockM = trimmed.match(/^INVARIANTS(?:\s+(.*))?$/);
     if (blockM) {
@@ -164,6 +211,27 @@ export function readInvariantsFromCfg(cfgPath) {
     if (inBlock) for (const tok of trimmed.split(/\s+/)) if (/^\w+$/.test(tok)) invs.push(tok);
   }
   return [...new Set(invs)];
+}
+
+function readSpecFromCfg(cfgPath) {
+  if (!fs.existsSync(cfgPath)) return null;
+  const { stripped, unclosedBlockComment } = lexTlaComments(fs.readFileSync(cfgPath, "utf8"));
+  if (unclosedBlockComment) return null;
+  for (const line of stripped.split(/\r?\n/)) {
+    const m = line.trim().match(/^SPECIFICATION\s+(\w+)$/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function collectDefinedTlaOperators(specPath) {
+  if (!specPath || !isFile(specPath)) return null;
+  const stripped = stripTlaComments(fs.readFileSync(specPath, "utf8"));
+  const defs = new Set();
+  for (const m of stripped.matchAll(/^\s*([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*==/gm)) {
+    defs.add(m[1]);
+  }
+  return defs;
 }
 
 export function validateMainInvariants(mainCfgFilename, requiredMainInvariants, mainInvs) {
@@ -179,6 +247,7 @@ export function validateMainInvariants(mainCfgFilename, requiredMainInvariants, 
 
 export function validateMutantConfigs(mutantsDir, mutantExpectations, targetMutant = null, opts = {}) {
   const displayDir = opts.displayDir ?? mutantsDir;
+  const mainDefs = opts.mainSpecDefs ?? collectDefinedTlaOperators(opts.mainSpecPath ?? null);
   const errors = [];
   if (!fs.existsSync(mutantsDir) || !fs.statSync(mutantsDir).isDirectory()) {
     return { ok: false, files: [], errors: [`Missing mutants directory: ${displayDir}`] };
@@ -186,17 +255,34 @@ export function validateMutantConfigs(mutantsDir, mutantExpectations, targetMuta
   const entries = fs.readdirSync(mutantsDir).sort();
   const allCfgFiles = entries.filter((f) => f.endsWith(".cfg"));
   const allTlaFiles = entries.filter((f) => f.endsWith(".tla"));
-  if (targetMutant) {
-    const matched = allCfgFiles.filter((f) => f === `${targetMutant}.cfg` || f === targetMutant);
-    if (matched.length === 0) errors.push(`--mutant '${targetMutant}' matched 0 mutant configs in ${displayDir}`);
-    for (const cfgFile of matched) {
-      const tlaName = `${cfgFile.replace(/\.cfg$/, "")}.tla`;
-      const mutantTla = path.join(mutantsDir, tlaName);
-      if (isFile(mutantTla)) errors.push(...checkTlaClosingDelimiter(mutantTla, `Mutant spec '${tlaName}'`));
+  if (targetMutant !== null && targetMutant !== undefined) {
+    const cleanTarget = String(targetMutant).trim();
+    if (!cleanTarget) {
+      errors.push("--mutant requires a non-empty mutant config name");
+      return { ok: false, files: [], errors };
     }
-    return { ok: errors.length === 0, files: matched, errors };
+    const matched = allCfgFiles.filter((f) => f === `${cleanTarget}.cfg` || f === cleanTarget);
+    if (matched.length === 0) errors.push(`--mutant '${cleanTarget}' matched 0 mutant configs in ${displayDir}`);
+    for (const cfgFile of matched) {
+      const name = cfgFile.replace(/\.cfg$/, "");
+      const mutantTla = path.join(mutantsDir, `${name}.tla`);
+      if (isFile(mutantTla)) errors.push(...checkTlaClosingDelimiter(mutantTla, `Mutant spec '${name}.tla'`));
+    }
+    if (!opts.validateAll) {
+      return { ok: errors.length === 0, files: matched, errors };
+    }
+  }
+  for (const cfgFile of allCfgFiles) {
+    const name = cfgFile.replace(/\.cfg$/, "");
+    if (!Object.hasOwn(mutantExpectations, name)) {
+      errors.push(`Unregistered mutant config '${cfgFile}' in ${displayDir}`);
+    }
   }
   for (const tlaFile of allTlaFiles) {
+    const name = tlaFile.replace(/\.tla$/, "");
+    if (!Object.hasOwn(mutantExpectations, name)) {
+      errors.push(`Orphan mutant spec '${tlaFile}' without registered mutant expectation in ${displayDir}`);
+    }
     errors.push(...checkTlaClosingDelimiter(path.join(mutantsDir, tlaFile), `Mutant spec '${tlaFile}'`));
   }
   const presentNames = new Set(allCfgFiles.map((f) => f.replace(/\.cfg$/, "")));
@@ -209,9 +295,17 @@ export function validateMutantConfigs(mutantsDir, mutantExpectations, targetMuta
       errors.push(`Mutant expectation '${expectedName}' must declare >= 1 target invariant`);
       continue;
     }
-    const mutantInvs = readInvariantsFromCfg(path.join(mutantsDir, `${expectedName}.cfg`));
+    const cfgAbs = path.join(mutantsDir, `${expectedName}.cfg`);
+    if (lexTlaComments(fs.readFileSync(cfgAbs, "utf8")).unclosedBlockComment) {
+      errors.push(`Mutant config '${expectedName}.cfg' contains unclosed (* ... *) block comment`);
+    }
+    const mutantInvs = readInvariantsFromCfg(cfgAbs);
     for (const inv of expectedInvs) {
       if (!mutantInvs.includes(inv)) errors.push(`Mutant config '${expectedName}.cfg' missing expected invariant '${inv}'`);
+    }
+    const specIdent = readSpecFromCfg(cfgAbs);
+    if (specIdent && mainDefs && !mainDefs.has(specIdent) && !isFile(path.join(mutantsDir, `${expectedName}.tla`))) {
+      errors.push(`Mutant config '${expectedName}.cfg' declares SPECIFICATION ${specIdent} absent from main spec, but '${expectedName}.tla' is missing`);
     }
   }
   if (allCfgFiles.length === 0) errors.push(`No mutant .cfg files found in ${displayDir}`);
@@ -234,6 +328,9 @@ export function validateFormalConfigs(rootDir, config, opts = {}) {
   if (!isFile(mainCfgPath)) {
     errors.push(`Missing main config: ${toPosixRel(rootDir, mainCfgPath)}`);
   } else {
+    if (lexTlaComments(fs.readFileSync(mainCfgPath, "utf8")).unclosedBlockComment) {
+      errors.push(`${config.mainCfgFilename} contains unclosed (* ... *) block comment`);
+    }
     mainInvariants = readInvariantsFromCfg(mainCfgPath);
     errors.push(...validateMainInvariants(config.mainCfgFilename, config.requiredMainInvariants, mainInvariants));
   }
@@ -242,8 +339,10 @@ export function validateFormalConfigs(rootDir, config, opts = {}) {
       errors.push(`Missing covered file: ${rel} (fail-closed)`);
     }
   }
-  const mutantValidation = validateMutantConfigs(mutantsDir, config.mutantExpectations, null, {
+  const mutantValidation = validateMutantConfigs(mutantsDir, config.mutantExpectations, opts.targetMutant ?? null, {
     displayDir: toPosixRel(rootDir, mutantsDir),
+    mainSpecPath: specPath,
+    validateAll: true,
   });
   errors.push(...mutantValidation.errors);
   return {
@@ -258,7 +357,9 @@ export function validateFormalConfigs(rootDir, config, opts = {}) {
 }
 
 export function parseTlcOutput(output) {
-  const violatedInvs = [...output.matchAll(/Error:\s+Invariant\s+(\w+)\s+is\s+violated\./g)].map((m) => m[1]);
+  const violatedInvs = [
+    ...output.matchAll(/Error:\s+Invariant\s+(\w+)\s+is\s+violated(?:\.|\s+by\s+the\s+initial\s+state:)/g),
+  ].map((m) => m[1]);
   const deadlock = /Error:\s+Deadlock reached\./.test(output);
   const syntaxOrSemanticErr = TLC_ERROR_RE.test(output);
   const modelCompletedOk = /Model checking completed\. No error has been found\./.test(output);
@@ -296,15 +397,8 @@ export function evaluateMutantTlcRun(run, expected = []) {
 }
 
 export function runTlcIsolated({
-  javaBin,
-  tlaJar,
-  specPath,
-  specFilename,
-  cfgPath,
-  label,
-  mutantTlaPath = null,
-  timeoutMs = 120_000,
-  maxBuffer = 16 * 1024 * 1024,
+  javaBin, tlaJar, specPath, specFilename, cfgPath, label,
+  mutantTlaPath = null, timeoutMs = 120_000, maxBuffer = 16 * 1024 * 1024,
 }) {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-tlc-${label}-`));
   try {
@@ -318,18 +412,8 @@ export function runTlcIsolated({
     fs.copyFileSync(cfgPath, path.join(workDir, "run.cfg"));
     fs.mkdirSync(metaDir, { recursive: true });
     const args = [
-      "-XX:+UseParallelGC",
-      "-cp",
-      tlaJar,
-      "tlc2.TLC",
-      "-workers",
-      "auto",
-      "-cleanup",
-      "-metadir",
-      metaDir,
-      "-config",
-      "run.cfg",
-      runSpecName,
+      "-XX:+UseParallelGC", "-cp", tlaJar, "tlc2.TLC",
+      "-workers", "auto", "-cleanup", "-metadir", metaDir, "-config", "run.cfg", runSpecName,
     ];
     const res = spawnSync(javaBin, args, { cwd: workDir, encoding: "utf8", maxBuffer, timeout: timeoutMs });
     const output = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
@@ -345,18 +429,15 @@ export function resolveLocalModule(rootDir, fromAbs, spec) {
     : spec.startsWith("@wxtz/shared/")
       ? path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length))
       : path.resolve(path.dirname(fromAbs), spec);
+  if (spec !== "@wxtz/shared" && spec.endsWith("/")) {
+    return [path.join(base, "index.ts"), path.join(base, "index.mts"), path.join(base, "index.js")].find(isFile) ?? null;
+  }
   const candidates = [base];
   if (/\.[cm]?js$/.test(base)) {
-    candidates.push(
-      base.replace(/\.js$/, ".ts"),
-      base.replace(/\.js$/, ".tsx"),
-      base.replace(/\.mjs$/, ".mts"),
-      base.replace(/\.cjs$/, ".cts"),
-    );
+    candidates.push(base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"), base.replace(/\.mjs$/, ".mts"), base.replace(/\.cjs$/, ".cts"));
   }
   candidates.push(
-    `${base}.ts`, `${base}.mts`, `${base}.cts`,
-    `${base}.js`, `${base}.mjs`, `${base}.cjs`,
+    `${base}.ts`, `${base}.mts`, `${base}.cts`, `${base}.js`, `${base}.mjs`, `${base}.cjs`,
     path.join(base, "index.ts"), path.join(base, "index.mts"), path.join(base, "index.js"),
   );
   return candidates.find(isFile) ?? null;
@@ -378,18 +459,30 @@ function collectPatternBindings(pattern, addBinding) {
 }
 
 function isBareDirectoryRelative(spec) {
-  return spec === "." || spec === "..";
+  if (spec === "." || spec === "..") return true;
+  if (!spec.startsWith("./") && !spec.startsWith("../")) return false;
+  const parts = spec.split("/").filter((p) => p.length > 0);
+  return parts.length === 0 || parts.every((p) => p === "." || p === "..");
 }
 
 function isCrossWorkspaceNonShared(spec) {
   return spec === "@wxtz" || (spec.startsWith("@wxtz/") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/"));
 }
 
+function hasForbiddenQueryOrHash(rawSpec) {
+  return rawSpec.startsWith("#") || rawSpec.includes("?") || rawSpec.includes("#");
+}
+
 function collectLocalImportBindings(rootDir, absPath, rel, body, errors) {
   const localImports = new Map();
   for (const stmt of body) {
     if (stmt.type !== "ImportDeclaration" || !stmt.source) continue;
-    const spec = stripQueryHash(String(stmt.source.value ?? ""));
+    const rawSpec = String(stmt.source.value ?? "");
+    if (hasForbiddenQueryOrHash(rawSpec)) {
+      errors.push(`Shared barrel module ${rel} uses forbidden module specifier "${rawSpec}" (fail-closed)`);
+      continue;
+    }
+    const spec = stripQueryHash(rawSpec);
     if (spec === "@wxtz/shared") {
       errors.push(`Shared barrel module ${rel} circularly imports bare "@wxtz/shared" (fail-closed)`);
       continue;
@@ -404,7 +497,10 @@ function collectLocalImportBindings(rootDir, absPath, rel, body, errors) {
     }
     if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("@wxtz/shared/")) continue;
     const tgt = resolveLocalModule(rootDir, absPath, spec);
-    if (!tgt) continue;
+    if (!tgt) {
+      errors.push(`Shared barrel module ${rel} has unresolved import from "${spec}" (fail-closed)`);
+      continue;
+    }
     for (const sp of stmt.specifiers ?? []) {
       if (sp.type === "ImportSpecifier") localImports.set(sp.local.name, { tgt, name: getModuleExportName(sp.imported) });
       else if (sp.type === "ImportDefaultSpecifier") localImports.set(sp.local.name, { tgt, name: "default" });
@@ -461,9 +557,10 @@ export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_RE
       if (stmt.type === "ExportDefaultDeclaration") {
         addOrigin(exportsMap, "default", rel);
       } else if (stmt.type === "ExportAllDeclaration" && stmt.source) {
-        const spec = stripQueryHash(String(stmt.source.value ?? ""));
-        if (spec === "@wxtz/shared" || isBareDirectoryRelative(spec) || isCrossWorkspaceNonShared(spec)) {
-          errors.push(`Shared barrel module ${rel} has forbidden export * from "${spec}" (fail-closed)`);
+        const rawSpec = String(stmt.source.value ?? "");
+        const spec = stripQueryHash(rawSpec);
+        if (hasForbiddenQueryOrHash(rawSpec) || spec === "@wxtz/shared" || isBareDirectoryRelative(spec) || isCrossWorkspaceNonShared(spec)) {
+          errors.push(`Shared barrel module ${rel} has forbidden export * from "${rawSpec}" (fail-closed)`);
           continue;
         }
         const tgt = resolveLocalModule(rootDir, absPath, spec);
@@ -480,7 +577,12 @@ export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_RE
         }
       } else if (stmt.type === "ExportNamedDeclaration") {
         if (stmt.source) {
-          const spec = stripQueryHash(String(stmt.source.value ?? ""));
+          const rawSpec = String(stmt.source.value ?? "");
+          const spec = stripQueryHash(rawSpec);
+          if (hasForbiddenQueryOrHash(rawSpec)) {
+            errors.push(`Shared barrel module ${rel} has forbidden re-export from "${rawSpec}" (fail-closed)`);
+            continue;
+          }
           const tgt =
             spec === "@wxtz/shared" || isBareDirectoryRelative(spec) || isCrossWorkspaceNonShared(spec)
               ? null
@@ -590,7 +692,8 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
   const barrelState = { rootDir, barrelRel: opts.sharedBarrelRel ?? SHARED_BARREL_REL, loaded: false, map: new Map(), errors: [] };
   const errors = [];
   const tier1Set = new Set(rootFiles);
-  for (const rel of [...rootFiles].sort()) {
+  const filesToScan = opts.filesToScan ?? rootFiles;
+  for (const rel of [...new Set(filesToScan)].sort()) {
     if (!MODULE_FILE_RE.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!isFile(abs)) {
@@ -602,8 +705,13 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
     if (scan.unresolvableDynamicCount > 0) errors.push(`Tier-1 file ${rel} has unresolvable dynamic import(...) (fail-closed)`);
     if (scan.hasLexAnomaly) errors.push(`Tier-1 file ${rel} has syntax/parse error preventing module specifier audit (fail-closed)`);
     for (const s of scan.specifiers) {
+      const rawSpec = String(s.cookedSpec ?? s.cleanSpec ?? "");
       const spec = s.cleanSpec;
       if (spec === "@wxtz/shared") continue;
+      if (rawSpec !== spec || hasForbiddenQueryOrHash(rawSpec)) {
+        errors.push(`Tier-1 file ${rel} uses forbidden module specifier "${rawSpec}" (fail-closed)`);
+        continue;
+      }
       if (isBareDirectoryRelative(spec)) {
         errors.push(`Tier-1 file ${rel} uses bare directory relative import "${spec}" (fail-closed)`);
         continue;
@@ -612,13 +720,7 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
         errors.push(`Tier-1 file ${rel} imports cross-workspace package "${spec}" outside "@wxtz/shared" (fail-closed)`);
         continue;
       }
-      if (
-        spec.startsWith("/") ||
-        spec.startsWith("file:") ||
-        spec.startsWith("#") ||
-        spec.startsWith(".\\") ||
-        spec.startsWith("..\\")
-      ) {
+      if (spec.startsWith("/") || spec.startsWith("file:") || spec.startsWith(".\\") || spec.startsWith("..\\")) {
         errors.push(`Tier-1 file ${rel} uses forbidden module specifier "${spec}" (fail-closed)`);
         continue;
       }
@@ -660,20 +762,10 @@ export function collectEffectiveCoveredFiles(rootDir, modelRelDir, rootFiles, op
       if (!MODULE_FILE_RE.test(rel)) continue;
       const abs = path.join(rootDir, rel);
       if (!isFile(abs)) continue;
-      const { specifiers } = scanModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
-        includeRequire: true,
-        includeTypeOnly: true,
-      });
+      const { specifiers } = scanModuleSpecifiers(fs.readFileSync(abs, "utf8"), { includeRequire: true, includeTypeOnly: true });
       for (const s of specifiers) {
         const spec = s.cleanSpec;
-        if (
-          !spec.startsWith("./") &&
-          !spec.startsWith("../") &&
-          spec !== "@wxtz/shared" &&
-          !spec.startsWith("@wxtz/shared/")
-        ) {
-          continue;
-        }
+        if (!spec.startsWith("./") && !spec.startsWith("../") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/")) continue;
         const resolved = resolveLocalModule(rootDir, abs, spec);
         if (!resolved) continue;
         const targetRel = toPosixRel(rootDir, resolved);
@@ -706,19 +798,13 @@ export function runSanySyntaxCheck(rootDir, config, opts = {}) {
       mutantTlaPaths.push(absMutant);
     }
   }
-  if (delimErrors.length > 0) {
-    return { ok: false, skipped: false, errors: delimErrors, output: "" };
-  }
+  if (delimErrors.length > 0) return { ok: false, skipped: false, errors: delimErrors, output: "" };
   const toolchain = findFormalToolchain(opts.toolchainRootDir ?? rootDir, {
     expectedSha256: config.tlaSha256 ?? DEFAULT_TLA_SHA256,
   });
   if (!toolchain.available || !toolchain.javaBin || !toolchain.tlaJar) {
-    return {
-      ok: false,
-      skipped: false,
-      errors: ["Formal TLA+ toolchain (.tools/formal/tla2tools.jar + Java >= 11) unavailable for SANY syntax check"],
-      output: "",
-    };
+    const msg = "Formal TLA+ toolchain (.tools/formal/tla2tools.jar + Java >= 11) unavailable for SANY syntax check";
+    return { ok: false, skipped: false, errors: [msg], output: "" };
   }
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-sany-${config.slug}-`));
   try {
@@ -726,19 +812,13 @@ export function runSanySyntaxCheck(rootDir, config, opts = {}) {
     for (const mp of mutantTlaPaths) fs.copyFileSync(mp, path.join(workDir, path.basename(mp)));
     const targets = [
       { filename: config.specFilename, moduleName: config.moduleName },
-      ...mutantTlaPaths.map((mp) => {
-        const filename = path.basename(mp);
-        return { filename, moduleName: filename.replace(/\.tla$/, "") };
-      }),
+      ...mutantTlaPaths.map((mp) => ({ filename: path.basename(mp), moduleName: path.basename(mp).replace(/\.tla$/, "") })),
     ];
     const errors = [];
     const outputs = [];
     for (const target of targets) {
       const res = spawnSync(toolchain.javaBin, ["-cp", toolchain.tlaJar, "tla2sany.SANY", target.filename], {
-        cwd: workDir,
-        encoding: "utf8",
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: 30_000,
+        cwd: workDir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 30_000,
       });
       const output = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
       outputs.push(output);
@@ -776,44 +856,37 @@ export function evaluateFormalDrift(config, opts = {}) {
     unrelatedHubImports: config.unrelatedHubImports,
     scanModuleSpecifiers: config.scanModuleSpecifiers,
   });
-  const allowedImports = config.tier1AllowedSupportImports
-    ?? new Set([...effectiveCoveredFiles, ...(config.unrelatedHubImports ?? [])]);
+  const allowedImports = config.tier1AllowedSupportImports ?? new Set();
+  const filesToScan =
+    config.transitiveCoveredPrefixes && config.transitiveCoveredPrefixes.length > 0
+      ? [...rootFiles, ...effectiveCoveredFiles.filter((rel) => rel !== SHARED_BARREL_REL)]
+      : rootFiles;
   const sidecarMismatches = checkTier1Sidecars(rootDir, rootFiles, allowedImports, {
     scanModuleSpecifiers: config.scanModuleSpecifiers,
+    filesToScan,
   });
-  const cfgValidation = validateFormalConfigs(rootDir, config, { coveredFiles: rootFiles });
+  const cfgValidation = validateFormalConfigs(rootDir, config, {
+    coveredFiles: rootFiles,
+    targetMutant: opts.targetMutant ?? null,
+  });
   const constantMismatches = config.checkConstants ? config.checkConstants(rootDir) : [];
   const skillMismatches = checkSkillSyncParity(rootDir, config, { coveredFiles: rootFiles });
   const sany = opts.skipSany
     ? { ok: true, skipped: true, errors: [], output: "" }
     : runSanySyntaxCheck(rootDir, config, { specPath: cfgValidation.specPath, toolchainRootDir: opts.toolchainRootDir });
   const ok = Boolean(
-    sidecarMismatches.length === 0 &&
-      constantMismatches.length === 0 &&
-      cfgValidation.ok &&
-      skillMismatches.length === 0 &&
-      sany.ok,
+    sidecarMismatches.length === 0 && constantMismatches.length === 0 && cfgValidation.ok && skillMismatches.length === 0 && sany.ok,
   );
   return {
-    ok,
-    hasDrift: !ok,
-    effectiveCoveredFiles,
-    sidecarMismatches,
-    constantMismatches,
-    cfgMismatches: cfgValidation.errors,
-    cfgValidation,
-    skillMismatches,
-    sany,
+    ok, hasDrift: !ok, effectiveCoveredFiles, sidecarMismatches, constantMismatches,
+    cfgMismatches: cfgValidation.errors, cfgValidation, skillMismatches, sany,
   };
 }
 
 export function collectDriftErrors(drift) {
   return [
-    ...(drift.sidecarMismatches ?? []),
-    ...(drift.constantMismatches ?? []),
-    ...(drift.skillMismatches ?? []),
-    ...(drift.cfgValidation?.errors ?? drift.cfgMismatches ?? []),
-    ...(drift.sany?.errors ?? []),
+    ...(drift.sidecarMismatches ?? []), ...(drift.constantMismatches ?? []), ...(drift.skillMismatches ?? []),
+    ...(drift.cfgValidation?.errors ?? drift.cfgMismatches ?? []), ...(drift.sany?.errors ?? []),
   ];
 }
 
@@ -836,46 +909,25 @@ export function printDriftReport(config, opts = {}) {
 
 function makeCheckResult(overrides) {
   return {
-    ok: false,
-    cfgOnly: false,
-    driftOnly: false,
-    drift: null,
-    validation: null,
-    mainPassed: false,
-    main: null,
-    mutants: [],
-    errors: [],
-    ...overrides,
+    ok: false, cfgOnly: false, driftOnly: false, drift: null, validation: null,
+    mainPassed: false, main: null, mutants: [], errors: [], ...overrides,
+  };
+}
+
+function commonTlcRunOpts(config, toolchain, validation) {
+  return {
+    javaBin: toolchain.javaBin, tlaJar: toolchain.tlaJar, specPath: validation.specPath, specFilename: config.specFilename,
+    timeoutMs: config.tlcTimeoutMs ?? 120_000, maxBuffer: config.tlcMaxBuffer ?? 16 * 1024 * 1024,
   };
 }
 
 function evaluateMainModel(config, toolchain, validation, opts, log, logErr, errors) {
-  const commonRun = {
-    javaBin: toolchain.javaBin,
-    tlaJar: toolchain.tlaJar,
-    specPath: validation.specPath,
-    specFilename: config.specFilename,
-    timeoutMs: config.tlcTimeoutMs ?? 120_000,
-    maxBuffer: config.tlcMaxBuffer ?? 16 * 1024 * 1024,
-  };
   log(`\n=== Main Model (${config.mainCfgFilename}) ===`);
-  const run = runTlcIsolated({ ...commonRun, cfgPath: validation.mainCfgPath, label: `${config.slug}-main` });
+  const run = runTlcIsolated({ ...commonTlcRunOpts(config, toolchain, validation), cfgPath: validation.mainCfgPath, label: `${config.slug}-main` });
   const { violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed } = run.parsed;
   const statsStr = formatTlcStats(run);
-  const mainPassed = Boolean(
-    run.status === 0 && modelCompletedOk && !deadlock && !syntaxOrSemanticErr && violatedInvs.length === 0,
-  );
-  const mainResult = {
-    passed: mainPassed,
-    status: run.status,
-    violatedInvs,
-    deadlock,
-    syntaxOrSemanticErr,
-    modelCompletedOk,
-    states,
-    elapsed,
-    output: run.output,
-  };
+  const mainPassed = Boolean(run.status === 0 && modelCompletedOk && !deadlock && !syntaxOrSemanticErr && violatedInvs.length === 0);
+  const mainResult = { passed: mainPassed, status: run.status, violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed, output: run.output };
   if (mainPassed) {
     log(`  [PASS] All ${validation.mainInvariants.length} invariants hold, 0 deadlocks [${statsStr}]`);
   } else {
@@ -883,9 +935,7 @@ function evaluateMainModel(config, toolchain, validation, opts, log, logErr, err
       ? `TLA+ syntax/semantic/config error (exit=${run.status})`
       : deadlock || run.status === 11
         ? "Deadlock reached"
-        : violatedInvs.length > 0
-          ? `violated ${violatedInvs.join(", ")}`
-          : `unexpected TLC termination (exit=${run.status})`;
+        : violatedInvs.length > 0 ? `violated ${violatedInvs.join(", ")}` : `unexpected TLC termination (exit=${run.status})`;
     logErr(`  [FAIL] ${config.mainCfgFilename}: ${reason} [${statsStr}]`);
     if (opts.showTrace || syntaxOrSemanticErr) logErr(run.output);
     errors.push(`Main model failed: ${reason}`);
@@ -894,14 +944,7 @@ function evaluateMainModel(config, toolchain, validation, opts, log, logErr, err
 }
 
 function evaluateMutants(config, toolchain, validation, opts, log, logErr, errors) {
-  const commonRun = {
-    javaBin: toolchain.javaBin,
-    tlaJar: toolchain.tlaJar,
-    specPath: validation.specPath,
-    specFilename: config.specFilename,
-    timeoutMs: config.tlcTimeoutMs ?? 120_000,
-    maxBuffer: config.tlcMaxBuffer ?? 16 * 1024 * 1024,
-  };
+  const commonRun = commonTlcRunOpts(config, toolchain, validation);
   const mutantResults = [];
   const targetFiles = opts.onlyMutant
     ? validation.mutantFiles.filter((f) => f === `${opts.onlyMutant}.cfg` || f === opts.onlyMutant)
@@ -917,26 +960,15 @@ function evaluateMutants(config, toolchain, validation, opts, log, logErr, error
     const mutantTlaPath = path.join(validation.mutantsDir, `${name}.tla`);
     const expected = config.mutantExpectations[name] ?? [];
     const run = runTlcIsolated({
-      ...commonRun,
-      cfgPath: path.join(validation.mutantsDir, file),
-      label: `${config.slug}-mutant-${name}`,
-      mutantTlaPath: fs.existsSync(mutantTlaPath) ? mutantTlaPath : null,
+      ...commonRun, cfgPath: path.join(validation.mutantsDir, file),
+      label: `${config.slug}-mutant-${name}`, mutantTlaPath: fs.existsSync(mutantTlaPath) ? mutantTlaPath : null,
     });
     const { violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed } = run.parsed;
     const statsStr = states ? `${states.distinct} distinct${elapsed ? `, ${elapsed}` : ""}` : `exit=${run.status}`;
     const { caught, reason } = evaluateMutantTlcRun(run, expected);
     mutantResults.push({
-      name,
-      passed: caught,
-      status: run.status,
-      violatedInvs,
-      expected,
-      deadlock,
-      syntaxOrSemanticErr,
-      modelCompletedOk,
-      states,
-      elapsed,
-      output: run.output,
+      name, passed: caught, status: run.status, violatedInvs, expected,
+      deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed, output: run.output,
     });
     if (caught) log(`  [PASS] ${name}: caught (${violatedInvs.join(", ")}) [${statsStr}]`);
     else {
@@ -951,12 +983,26 @@ function evaluateMutants(config, toolchain, validation, opts, log, logErr, error
 export function runFormalCheck(config, opts = {}) {
   const rootDir = opts.rootDir ?? config.rootDir;
   const silent = Boolean(opts.silent);
-  const onlyMutant = opts.onlyMutant ?? null;
+  const hasMutantOpt = opts.onlyMutant !== undefined && opts.onlyMutant !== null;
+  const onlyMutant = hasMutantOpt ? String(opts.onlyMutant).trim() : null;
   const log = (...m) => { if (!silent) console.log(...m); };
   const logErr = (...m) => { if (!silent) console.error(...m); };
 
+  if (hasMutantOpt && !onlyMutant) {
+    const msg = "--mutant requires a non-empty mutant config name";
+    logErr(`[CLI] ${msg}`);
+    return makeCheckResult({ cfgOnly: Boolean(opts.cfgOnly), driftOnly: Boolean(opts.driftOnly), errors: [msg] });
+  }
+  if (opts.mainOnly && onlyMutant) {
+    const msg = "--main-only cannot be combined with --mutant";
+    logErr(`[CLI] ${msg}`);
+    return makeCheckResult({ cfgOnly: Boolean(opts.cfgOnly), driftOnly: Boolean(opts.driftOnly), errors: [msg] });
+  }
+
   if (opts.driftOnly) {
-    const drift = silent ? evaluateFormalDrift(config, { rootDir }) : printDriftReport(config, { rootDir });
+    const drift = silent
+      ? evaluateFormalDrift(config, { rootDir, targetMutant: onlyMutant })
+      : printDriftReport(config, { rootDir, targetMutant: onlyMutant });
     if (!drift.ok) {
       logErr(
         `\n[FAIL] Formal ${config.slug} structural drift/syntax check failed. Reconcile COVERED_FILES, sidecar imports, ${config.modelRelDir}/${config.specFilename}, and ${config.skillRel}.`,
@@ -964,7 +1010,7 @@ export function runFormalCheck(config, opts = {}) {
     }
     return makeCheckResult({ ok: drift.ok, driftOnly: true, drift, validation: drift.cfgValidation, errors: collectDriftErrors(drift) });
   }
-  const validation = validateFormalConfigs(rootDir, config);
+  const validation = validateFormalConfigs(rootDir, config, { targetMutant: onlyMutant });
   if (!validation.ok) {
     for (const e of validation.errors) logErr(`[CONFIG] ${e}`);
     return makeCheckResult({ cfgOnly: Boolean(opts.cfgOnly), validation, errors: [...validation.errors] });

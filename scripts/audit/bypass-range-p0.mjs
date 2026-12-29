@@ -207,7 +207,7 @@ export function buildP0Probes() {
         subId: "blind_qc_sla_tla_sany_syntax_error_drift",
         which: "blind-qc-sla",
         expectExitZero: false,
-        expectedToken: "SANY",
+        expectedToken: "SANY reported TLA+ syntax/semantic error in BlindQcSla.tla",
         mutations: [
           {
             kind: "replace",

@@ -120,7 +120,46 @@ export const UNRELATED_HUB_IMPORTS = new Set([
   "packages/shared/src/contracts/weaverContracts.ts",
 ]);
 
-const RUNNER_CONFIG = Object.freeze({
+export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
+  new Set([
+    "packages/cloud/src/kit/address.ts",
+    "packages/cloud/src/kit/alerts.ts",
+    "packages/cloud/src/kit/concurrency.ts",
+    "packages/cloud/src/kit/config.ts",
+    "packages/cloud/src/kit/crypto.ts",
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/funnelTransition.ts",
+    "packages/cloud/src/kit/ids.ts",
+    "packages/cloud/src/kit/ledger.ts",
+    "packages/cloud/src/kit/queue.ts",
+    "packages/cloud/src/kit/resilience.ts",
+    "packages/cloud/src/kit/speed.ts",
+    "packages/cloud/src/kit/stockLock.ts",
+    "packages/cloud/src/kit/transition.ts",
+    "packages/cloud/src/ports/index.ts",
+    "packages/cloud/src/services/fulfillment/keptStock.ts",
+    "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+    "packages/cloud/src/services/fulfillment/pickupOps.ts",
+    "packages/cloud/src/services/fulfillment/sharedHelpers.ts",
+    "packages/shared/src/clientPrimitives.ts",
+    "packages/shared/src/collections.ts",
+    "packages/shared/src/cst.ts",
+    "packages/shared/src/doudian/packageAftersale.ts",
+    "packages/shared/src/doudian/rulesCore.ts",
+    "packages/shared/src/errors.ts",
+    "packages/shared/src/ids.ts",
+    "packages/shared/src/indexes.ts",
+    "packages/shared/src/money.ts",
+    "packages/shared/src/outcome.ts",
+    "packages/shared/src/packageInvariants.ts",
+    "packages/shared/src/schemas.ts",
+    "packages/shared/src/shippingSchedule.ts",
+    "packages/shared/src/stateWatch.ts",
+    "packages/shared/src/status.ts",
+  ]),
+);
+
+export const RUNNER_CONFIG = Object.freeze({
   rootDir: ROOT,
   slug: "blind-qc-sla",
   moduleName: "BlindQcSla",
@@ -131,6 +170,7 @@ const RUNNER_CONFIG = Object.freeze({
   skillRel: SKILL_REL,
   tlaSha256: TLA_SHA256,
   coveredFiles: COVERED_FILES,
+  tier1AllowedSupportImports: TIER1_ALLOWED_SUPPORT_IMPORTS,
   transitiveCoveredPrefixes: TRANSITIVE_COVERED_PREFIXES,
   unrelatedHubImports: UNRELATED_HUB_IMPORTS,
   requiredMainInvariants: REQUIRED_MAIN_INVARIANTS,
@@ -159,7 +199,7 @@ export function collectEffectiveBlindQcSlaCoveredFiles(rootDir = ROOT, rootFiles
 export function checkTier1RelativeSidecars(
   rootDir = ROOT,
   rootFiles = COVERED_FILES,
-  allowedImports = new Set([...collectEffectiveBlindQcSlaCoveredFiles(rootDir, rootFiles), ...UNRELATED_HUB_IMPORTS]),
+  allowedImports = TIER1_ALLOWED_SUPPORT_IMPORTS,
 ) {
   return checkTier1Sidecars(rootDir, rootFiles, allowedImports, { scanModuleSpecifiers: scanJsTsModuleSpecifiers });
 }

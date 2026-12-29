@@ -68,6 +68,7 @@ type PayoutSettlementModule = {
 };
 
 type BlindQcSlaModule = {
+  RUNNER_CONFIG: Record<string, unknown>;
   TRANSITIVE_COVERED_PREFIXES: readonly string[];
   UNRELATED_HUB_IMPORTS: Set<string>;
   collectEffectiveBlindQcSlaCoveredFiles: (rootDir?: string) => string[];
@@ -75,9 +76,24 @@ type BlindQcSlaModule = {
     rootDir?: string;
     skipSany?: boolean;
   }) => StructuralDriftReport;
+  runBlindQcSlaCheck: (opts?: {
+    rootDir?: string;
+    cfgOnly?: boolean;
+    driftOnly?: boolean;
+    mainOnly?: boolean;
+    onlyMutant?: string | null;
+    silent?: boolean;
+  }) => { ok: boolean; errors: string[] };
 };
 
 type FormalCommonModule = {
+  checkTlaClosingDelimiter: (filePath: string, displayName: string) => string[];
+  readInvariantsFromCfg: (cfgPath: string) => string[];
+  runSanySyntaxCheck: (
+    rootDir: string,
+    config: Record<string, unknown>,
+    opts?: { specPath?: string; toolchainRootDir?: string },
+  ) => { ok: boolean; errors: string[]; output: string };
   parseTlcOutput: (output: string) => {
     violatedInvs: string[];
     deadlock: boolean;
@@ -439,4 +455,154 @@ test("Unified formal engine covers all 6 runners, rejects SANY/deadlock/wrong-in
   } finally {
     fs.rmSync(symDir, { recursive: true, force: true });
   }
+});
+
+test("Formal engine closes BlindQcSla sidecar/barrel boundaries, nested TLA+ comments, duplicate ====, Init violations, SANY filenames, and mutant CLI/cfg invariants", async () => {
+  const commonMod = (await import(pathToFileURL(FORMAL_COMMON_PATH).href)) as FormalCommonModule;
+  const blindQcMod = (await import(pathToFileURL(BLIND_QC_SLA_SCRIPT_PATH).href)) as BlindQcSlaModule;
+  const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
+
+  const tmpBlindRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-blindqc-boundary-"));
+  try {
+    for (const relDir of [
+      "packages/cloud/src",
+      "packages/shared/src",
+      "formal/blind-qc-sla",
+      ".agents/skills/verify-blind-qc-sla-formal",
+    ]) {
+      fs.cpSync(path.join(ROOT, relDir), path.join(tmpBlindRoot, relDir), {
+        recursive: true,
+        filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
+      });
+    }
+    assert.equal(blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlindRoot, skipSany: true }).ok, true);
+
+    const opsAbs = path.join(tmpBlindRoot, "packages/cloud/src/services/fulfillment/photoReviewOps.ts");
+    const origOps = fs.readFileSync(opsAbs, "utf8");
+    const unlistedAbs = path.join(tmpBlindRoot, "packages/cloud/src/services/fulfillment/rogueSidecar.ts");
+    try {
+      fs.writeFileSync(unlistedAbs, "export const rogueVal = 1;\n", "utf8");
+      fs.writeFileSync(
+        opsAbs,
+        `import { rogueVal } from "./rogueSidecar.ts";\nimport "#rogue-subpath";\nimport "./";\nimport type { PatternValidationWarning } from "@wxtz/shared";\nvoid rogueVal;\n${origOps}`,
+        "utf8",
+      );
+      const drift = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlindRoot, skipSany: true });
+      assert.equal(drift.ok, false);
+      assert.ok(drift.sidecarMismatches.some((m) => m.includes("rogueSidecar.ts")));
+      assert.ok(drift.sidecarMismatches.some((m) => m.includes('"#rogue-subpath"')));
+      assert.ok(drift.sidecarMismatches.some((m) => m.includes('bare directory relative import "./"')));
+      assert.ok(drift.sidecarMismatches.some((m) => m.includes("crochetValidator.ts")));
+    } finally {
+      fs.writeFileSync(opsAbs, origOps, "utf8");
+      fs.rmSync(unlistedAbs, { force: true });
+    }
+
+    const keptAbs = path.join(tmpBlindRoot, "packages/cloud/src/services/fulfillment/keptStock.ts");
+    const origKept = fs.readFileSync(keptAbs, "utf8");
+    try {
+      fs.writeFileSync(keptAbs, `import ".";\n${origKept}`, "utf8");
+      const keptDrift = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlindRoot, skipSany: true });
+      assert.equal(keptDrift.ok, false);
+      assert.ok(keptDrift.sidecarMismatches.some((m) => m.includes("keptStock.ts") && m.includes('"."')));
+    } finally {
+      fs.writeFileSync(keptAbs, origKept, "utf8");
+    }
+
+    const extraCfg = path.join(tmpBlindRoot, "formal/blind-qc-sla/mutants/unregistered_extra.cfg");
+    try {
+      fs.writeFileSync(extraCfg, "SPECIFICATION Spec\nINVARIANT TypeOK\n", "utf8");
+      const regRes = blindQcMod.runBlindQcSlaCheck({ rootDir: tmpBlindRoot, cfgOnly: true, silent: true });
+      assert.equal(regRes.ok, false);
+      assert.ok(regRes.errors.some((e) => e.includes("Unregistered mutant config 'unregistered_extra.cfg'")));
+    } finally {
+      fs.rmSync(extraCfg, { force: true });
+    }
+
+    const mutantCfg = path.join(tmpBlindRoot, "formal/blind-qc-sla/mutants/allow_self_review.cfg");
+    const origMutantCfg = fs.readFileSync(mutantCfg, "utf8");
+    try {
+      fs.writeFileSync(mutantCfg, "SPECIFICATION SpecNonexistentMutant\nINVARIANT NoSelfReviewEverDecides\n", "utf8");
+      const specRes = blindQcMod.runBlindQcSlaCheck({ rootDir: tmpBlindRoot, cfgOnly: true, silent: true });
+      assert.equal(specRes.ok, false);
+      assert.ok(specRes.errors.some((e) => e.includes("SPECIFICATION SpecNonexistentMutant")));
+    } finally {
+      fs.writeFileSync(mutantCfg, origMutantCfg, "utf8");
+    }
+
+    const conflictCli = blindQcMod.runBlindQcSlaCheck({
+      rootDir: tmpBlindRoot,
+      cfgOnly: true,
+      mainOnly: true,
+      onlyMutant: "allow_self_review",
+      silent: true,
+    });
+    assert.equal(conflictCli.ok, false);
+    assert.ok(conflictCli.errors.some((e) => e.includes("--main-only cannot be combined with --mutant")));
+
+    const emptyMutantCli = blindQcMod.runBlindQcSlaCheck({
+      rootDir: tmpBlindRoot,
+      cfgOnly: true,
+      onlyMutant: "   ",
+      silent: true,
+    });
+    assert.equal(emptyMutantCli.ok, false);
+    assert.ok(emptyMutantCli.errors.some((e) => e.includes("--mutant requires a non-empty mutant config name")));
+
+    const abortedTla = path.join(tmpBlindRoot, "formal/blind-qc-sla/mutants/no_aborted_tx_guard.tla");
+    try {
+      fs.writeFileSync(
+        abortedTla,
+        "---- MODULE no_aborted_tx_guard ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\n====\n",
+        "utf8",
+      );
+      const sanyRes = commonMod.runSanySyntaxCheck(tmpBlindRoot, blindQcMod.RUNNER_CONFIG, { toolchainRootDir: ROOT });
+      assert.equal(sanyRes.ok, true, JSON.stringify(sanyRes));
+    } finally {
+      fs.rmSync(abortedTla, { force: true });
+    }
+  } finally {
+    fs.rmSync(tmpBlindRoot, { recursive: true, force: true });
+  }
+
+  const tmpOrderRoot = createTempOrderSplitRepoCopy();
+  try {
+    const opsAbs = path.join(tmpOrderRoot, "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts");
+    const origOps = fs.readFileSync(opsAbs, "utf8");
+    try {
+      fs.writeFileSync(opsAbs, `import "../douyinCsv/";\n${origOps}`, "utf8");
+      const slashDrift = orderSplitMod.evaluateOrderSplitStockDrift({ rootDir: tmpOrderRoot, skipSany: true });
+      assert.equal(slashDrift.ok, false);
+      assert.ok(slashDrift.sidecarMismatches.some((m) => m.includes('unresolved relative import "../douyinCsv/"')));
+    } finally {
+      fs.writeFileSync(opsAbs, origOps, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpOrderRoot, { recursive: true, force: true });
+  }
+
+  const tmpTlaDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-tla-lex-"));
+  try {
+    const cfgPath = path.join(tmpTlaDir, "nested.cfg");
+    fs.writeFileSync(
+      cfgPath,
+      "SPECIFICATION Spec\n(* outer (* inner *) INVARIANT HiddenNestedInv *)\nINVARIANT VisibleInv\n",
+      "utf8",
+    );
+    assert.deepEqual(commonMod.readInvariantsFromCfg(cfgPath), ["VisibleInv"]);
+
+    const dupTla = path.join(tmpTlaDir, "DupDelim.tla");
+    fs.writeFileSync(dupTla, "---- MODULE DupDelim ----\nX == 1\n====\nRogue == 2\n====\n", "utf8");
+    const delimErrs = commonMod.checkTlaClosingDelimiter(dupTla, "DupDelim.tla");
+    assert.equal(delimErrs.length, 1);
+    assert.match(delimErrs[0] ?? "", /trailing content after closing ====/);
+  } finally {
+    fs.rmSync(tmpTlaDir, { recursive: true, force: true });
+  }
+
+  const initOut = "Error: Invariant InitialSafety is violated by the initial state:\n/\\ s = 1\n1 states generated, 1 distinct states found.";
+  const parsedInit = commonMod.parseTlcOutput(initOut);
+  assert.deepEqual(parsedInit.violatedInvs, ["InitialSafety"]);
+  const caughtInit = commonMod.evaluateMutantTlcRun({ status: 12, output: initOut, parsed: parsedInit }, ["InitialSafety"]);
+  assert.equal(caughtInit.caught, true);
 });

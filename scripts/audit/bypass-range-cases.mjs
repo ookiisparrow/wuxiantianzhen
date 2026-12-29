@@ -250,52 +250,80 @@ function pruneEmptyDirsUpTo(startDir, stopRoot) {
   }
 }
 
+function snapshotSandboxPath(abs) {
+  const lst = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!lst) return { kind: "missing" };
+  if (lst.isSymbolicLink()) return { kind: "symlink", target: fs.readlinkSync(abs) };
+  if (lst.isFile()) return { kind: "file", content: fs.readFileSync(abs, "utf8") };
+  if (lst.isDirectory()) {
+    const entries = fs.readdirSync(abs).map((name) => [name, snapshotSandboxPath(path.join(abs, name))]);
+    return { kind: "dir", entries };
+  }
+  return { kind: "missing" };
+}
+
+function restoreSandboxSnapshot(abs, prev, sandboxDir) {
+  fs.rmSync(abs, { recursive: true, force: true });
+  if (prev.kind === "file") {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, prev.content, "utf8");
+  } else if (prev.kind === "symlink") {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const targetExistsDir = (() => {
+      try { return fs.statSync(path.resolve(path.dirname(abs), prev.target)).isDirectory(); } catch { return false; }
+    })();
+    fs.symlinkSync(prev.target, abs, targetExistsDir ? "dir" : "file");
+  } else if (prev.kind === "dir") {
+    fs.mkdirSync(abs, { recursive: true });
+    for (const [name, childPrev] of prev.entries) {
+      restoreSandboxSnapshot(path.join(abs, name), childPrev, sandboxDir);
+    }
+  } else if (prev.kind === "missing") {
+    pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
+  }
+}
+
+function readOriginalFileText(abs, prev) {
+  if (prev.kind === "file") return prev.content;
+  if (prev.kind === "symlink") {
+    try { return fs.readFileSync(abs, "utf8"); } catch { return ""; }
+  }
+  return "";
+}
+
+function applySingleSandboxMutation(abs, prev, mut) {
+  if (mut.kind === "remove") {
+    fs.rmSync(abs, { recursive: true, force: true });
+    return;
+  }
+  const orig = readOriginalFileText(abs, prev);
+  if (prev.kind === "symlink") fs.rmSync(abs, { force: true });
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  if (mut.kind === "write") {
+    fs.writeFileSync(abs, mut.content, "utf8");
+  } else if (mut.kind === "append") {
+    fs.writeFileSync(abs, `${orig}${mut.content}`, "utf8");
+  } else if (mut.kind === "replace") {
+    if (!orig.includes(mut.search)) {
+      throw new Error(`Probe mutation search target not found in ${mut.relPath}: ${mut.search}`);
+    }
+    fs.writeFileSync(abs, orig.replace(mut.search, mut.replace), "utf8");
+  }
+}
+
 export function withSandboxMutations(sandboxDir, mutations, fn) {
   const backups = [];
   try {
     for (const mut of mutations) {
       const abs = path.join(sandboxDir, mut.relPath);
-      let prev = { kind: "missing" };
-      if (fs.existsSync(abs) || fs.lstatSync(abs, { throwIfNoEntry: false })) {
-        const lst = fs.lstatSync(abs);
-        if (lst.isSymbolicLink()) {
-          prev = { kind: "symlink", target: fs.readlinkSync(abs) };
-        } else if (lst.isFile()) {
-          prev = { kind: "file", content: fs.readFileSync(abs, "utf8") };
-        }
-      }
+      const prev = snapshotSandboxPath(abs);
       backups.push({ abs, prev });
-
-      if (mut.kind === "remove") {
-        fs.rmSync(abs, { recursive: true, force: true });
-      } else if (mut.kind === "write") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, mut.content, "utf8");
-      } else if (mut.kind === "append") {
-        const orig = prev.kind === "file" ? prev.content : "";
-        fs.writeFileSync(abs, `${orig}${mut.content}`, "utf8");
-      } else if (mut.kind === "replace") {
-        const orig = prev.kind === "file" ? prev.content : "";
-        if (!orig.includes(mut.search)) {
-          throw new Error(`Probe mutation search target not found in ${mut.relPath}: ${mut.search}`);
-        }
-        fs.writeFileSync(abs, orig.replace(mut.search, mut.replace), "utf8");
-      }
+      applySingleSandboxMutation(abs, prev, mut);
     }
     return fn();
   } finally {
     for (let i = backups.length - 1; i >= 0; i -= 1) {
-      const { abs, prev } = backups[i];
-      fs.rmSync(abs, { recursive: true, force: true });
-      if (prev.kind === "file") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, prev.content, "utf8");
-      } else if (prev.kind === "symlink") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.symlinkSync(prev.target, abs, "dir");
-      } else if (prev.kind === "missing") {
-        pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
-      }
+      restoreSandboxSnapshot(backups[i].abs, backups[i].prev, sandboxDir);
     }
   }
 }
@@ -305,47 +333,14 @@ export async function withSandboxMutationsAsync(sandboxDir, mutations, fn) {
   try {
     for (const mut of mutations) {
       const abs = path.join(sandboxDir, mut.relPath);
-      let prev = { kind: "missing" };
-      if (fs.existsSync(abs) || fs.lstatSync(abs, { throwIfNoEntry: false })) {
-        const lst = fs.lstatSync(abs);
-        if (lst.isSymbolicLink()) {
-          prev = { kind: "symlink", target: fs.readlinkSync(abs) };
-        } else if (lst.isFile()) {
-          prev = { kind: "file", content: fs.readFileSync(abs, "utf8") };
-        }
-      }
+      const prev = snapshotSandboxPath(abs);
       backups.push({ abs, prev });
-
-      if (mut.kind === "remove") {
-        fs.rmSync(abs, { recursive: true, force: true });
-      } else if (mut.kind === "write") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, mut.content, "utf8");
-      } else if (mut.kind === "append") {
-        const orig = prev.kind === "file" ? prev.content : "";
-        fs.writeFileSync(abs, `${orig}${mut.content}`, "utf8");
-      } else if (mut.kind === "replace") {
-        const orig = prev.kind === "file" ? prev.content : "";
-        if (!orig.includes(mut.search)) {
-          throw new Error(`Probe mutation search target not found in ${mut.relPath}: ${mut.search}`);
-        }
-        fs.writeFileSync(abs, orig.replace(mut.search, mut.replace), "utf8");
-      }
+      applySingleSandboxMutation(abs, prev, mut);
     }
     return await fn();
   } finally {
     for (let i = backups.length - 1; i >= 0; i -= 1) {
-      const { abs, prev } = backups[i];
-      fs.rmSync(abs, { recursive: true, force: true });
-      if (prev.kind === "file") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, prev.content, "utf8");
-      } else if (prev.kind === "symlink") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.symlinkSync(prev.target, abs, "dir");
-      } else if (prev.kind === "missing") {
-        pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
-      }
+      restoreSandboxSnapshot(backups[i].abs, backups[i].prev, sandboxDir);
     }
   }
 }
