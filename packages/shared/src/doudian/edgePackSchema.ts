@@ -615,29 +615,29 @@ export function parseDriftBreakerState(raw: unknown): DoudianDriftBreakerState |
     : null;
   if (!source) return null;
   const shopSlot = typeof raw.shopSlot === "string" && raw.shopSlot.trim() ? raw.shopSlot.trim().toUpperCase() : "FLEVER";
+  if (!isRecord(raw.modules)) return null;
   const modules: Partial<Record<DriftModuleKey, DoudianDriftBreakerModuleEntry>> = {};
-  if (isRecord(raw.modules)) {
-    const allowedSet = new Set<string>(DRIFT_MODULE_KEYS);
-    for (const [k, v] of Object.entries(raw.modules)) {
-      if (!allowedSet.has(k) || !isRecord(v)) continue;
-      const modKey = k as DriftModuleKey;
-      const action: DriftDegradeAction = v.action === "xlsx_fallback" || v.action === "confirm_once"
-        ? v.action
-        : DEFAULT_DRIFT_DEGRADE_ACTION[modKey];
-      const reason = typeof v.reason === "string" ? v.reason.trim().slice(0, 500) : "";
-      const detectedAt = typeof v.detectedAt === "string" ? v.detectedAt.trim() : updatedAt;
-      const failedChecks = Array.isArray(v.failedChecks)
-        ? v.failedChecks.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim().slice(0, 160))
-        : undefined;
-      modules[modKey] = {
-        module: modKey,
-        action,
-        reason: reason || `检测到 ${modKey} 结构漂移`,
-        detectedAt,
-        ...(failedChecks && failedChecks.length > 0 ? { failedChecks } : {}),
-      };
-    }
+  const allowedSet = new Set<string>(DRIFT_MODULE_KEYS);
+  for (const [k, v] of Object.entries(raw.modules)) {
+    if (!allowedSet.has(k) || !isRecord(v)) continue;
+    const modKey = k as DriftModuleKey;
+    const action: DriftDegradeAction = v.action === "xlsx_fallback" || v.action === "confirm_once"
+      ? v.action
+      : DEFAULT_DRIFT_DEGRADE_ACTION[modKey];
+    const reason = typeof v.reason === "string" ? v.reason.trim().slice(0, 500) : "";
+    const detectedAt = typeof v.detectedAt === "string" ? v.detectedAt.trim() : updatedAt;
+    const failedChecks = Array.isArray(v.failedChecks)
+      ? v.failedChecks.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim().slice(0, 160))
+      : undefined;
+    modules[modKey] = {
+      module: modKey,
+      action,
+      reason: reason || `检测到 ${modKey} 结构漂移`,
+      detectedAt,
+      ...(failedChecks && failedChecks.length > 0 ? { failedChecks } : {}),
+    };
   }
+  if (raw.active !== (Object.keys(modules).length > 0)) return null;
   const lastAriaSnapshotPath = typeof raw.lastAriaSnapshotPath === "string" && raw.lastAriaSnapshotPath.trim()
     ? raw.lastAriaSnapshotPath.trim().slice(0, 400)
     : undefined;

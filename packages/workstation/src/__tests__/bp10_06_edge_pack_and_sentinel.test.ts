@@ -7,6 +7,7 @@ import {
   DEFAULT_PROD_API_URL,
   collectEdgePackRegexEntries,
   createDriftBreakerState,
+  parseDriftBreakerState,
   validateDoudianEdgePack,
 } from "@wxtz/shared";
 import safeRegex from "safe-regex2";
@@ -51,6 +52,15 @@ const loadDevFlever = async () =>
 const loadSentinel = async () =>
   (await import(new URL("../../../../scripts/flever-drift-sentinel.mjs", import.meta.url).href)) as {
     runFleverDriftSentinel: (opts: Record<string, unknown>) => Promise<CanaryPackResult>;
+  };
+
+const loadManageDaemons = async () =>
+  (await import(new URL("../../../../scripts/manage-daemons.mjs", import.meta.url).href)) as {
+    selectTargets: (
+      raw: string | undefined,
+      action?: string,
+      opts?: { warn?: (msg: string) => void },
+    ) => Array<{ key: string }>;
   };
 
 const TEST_ENV = {
@@ -718,4 +728,159 @@ test("[BP11-04 #161] cruise auto address sync respects addressModal drift breake
       else process.env.WXTZ_DRIFT_BREAKER_PATH = prevEnv;
     }
   });
+});
+
+test("[BP12-B1 #163] drift-breaker active/modules invariant, async XLSX fallback error alerts, multi-slot merge, and sentinel target warning", async () => {
+  // 1) parseDriftBreakerState enforces boolean active, record modules, and active === (Object.keys(modules).length > 0)
+  const baseValid = {
+    schemaVersion: 1,
+    updatedAt: "2026-12-28T00:00:00.000Z",
+    source: "flever_sentinel" as const,
+    shopSlot: "FLEVER",
+  };
+  assert.equal(parseDriftBreakerState({ ...baseValid, active: true, modules: {} }), null);
+  assert.equal(parseDriftBreakerState({ ...baseValid, active: true, modules: { unknownMod: { reason: "x" } } }), null);
+  assert.equal(
+    parseDriftBreakerState({
+      ...baseValid,
+      active: false,
+      modules: { onlinePost: { module: "onlinePost", action: "confirm_once", reason: "stale", detectedAt: baseValid.updatedAt } },
+    }),
+    null,
+  );
+  assert.equal(parseDriftBreakerState({ ...baseValid, active: false, modules: undefined }), null);
+  assert.equal(parseDriftBreakerState({ ...baseValid, active: "true", modules: {} }), null);
+  assert.deepEqual(parseDriftBreakerState({ ...baseValid, active: false, modules: {} })?.modules, {});
+
+  await withTempDir("wxtz-bp12-b1-163-", async (dir) => {
+    const breakerPath = path.join(dir, "doudian-drift-breaker.json");
+    const snapshotDir = path.join(dir, "snapshots");
+    const prevEnv = process.env.WXTZ_DRIFT_BREAKER_PATH;
+    process.env.WXTZ_DRIFT_BREAKER_PATH = breakerPath;
+    try {
+      // Corrupt persisted active/modules mismatch must fail closed via readDriftBreakerState
+      fs.writeFileSync(
+        breakerPath,
+        JSON.stringify({
+          ...baseValid,
+          active: false,
+          modules: { onlinePost: { module: "onlinePost", action: "confirm_once", reason: "mismatch", detectedAt: baseValid.updatedAt } },
+        }),
+        "utf8",
+      );
+      const mismatchState = readDriftBreakerState(breakerPath);
+      assert.equal(mismatchState?.active, true, "mismatched persisted breaker must fail closed");
+      assert.equal(mismatchState?.modules.onlinePost?.action, "confirm_once");
+
+      // 2) createProductFromTemplate wraps synchronous XLSX fallback failure in async try/catch with operator-visible alerts
+      writeDriftBreakerState(
+        createDriftBreakerState({
+          source: "flever_sentinel",
+          shopSlot: "FLEVER",
+          driftedModules: [{ module: "productClone", reason: "productClone drifted" }],
+        }),
+        breakerPath,
+      );
+      const desktopAlerts: Array<{ kind: string; title: string; message: string }> = [];
+      const egoDriver = new DoudianEgoCdpDriver({ transport: makeTransport() });
+      const adapter = new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver });
+      const engine = new WorkstationAutopilotEngine({
+        adapter,
+        egoDriver,
+        doudianOrigin: "https://fxg.jinritemai.com",
+        deferAutostart: true,
+        notifyDesktop: (alert) => { desktopAlerts.push(alert); },
+        initialConfig: { doudianShopId: "D1", autopilotMode: "full_auto", cloudEndpointUrl: DEFAULT_PROD_API_URL, desktopNotifyEnabled: true },
+      });
+      try {
+        const pending = engine.createProductFromTemplate({
+          skuCode: "TZ-XLSX-ERR-01",
+          templateProductId: "3858030749064233873",
+          leafCategoryId: "1000005698",
+          title: "兜底写入失败测试款",
+          mainImagePaths: null as unknown as string[],
+          detailImagePaths: [],
+          shipMode: { kind: "presale", days: 14 },
+          skus: [{ skuCode: "TZ-XLSX-ERR-01", priceFen: 5800, initialSafeStock: 4 }],
+          publishAction: "submit_publish",
+        });
+        assert.equal(typeof pending?.then, "function", "createProductFromTemplate must return a Promise instead of throwing synchronously");
+        await assert.rejects(pending);
+        const snap = engine.getSnapshot();
+        assert.ok(snap.recentLogs.some((l) => l.level === "error" && l.text.includes("兜底 .xlsx 生成/写入失败")));
+        assert.ok(snap.exceptions.some((e) => e.severity === "critical" && e.title.includes("兜底 .xlsx 写入失败")));
+        assert.ok(desktopAlerts.some((a) => a.kind === "doudian_drift_breaker" && a.title.includes("兜底建品写入失败")));
+      } finally {
+        engine.dispose();
+      }
+
+      // 3) dev-flever --write-breaker preserves modules from other shop slots on non-manual active breaker
+      const { runCanaryPackCheck } = await loadDevFlever();
+      writeDriftBreakerState(
+        createDriftBreakerState({
+          source: "canary_pack",
+          shopSlot: "BACKUP2",
+          driftedModules: [{ module: "stockDrawer", reason: "backup2 stock drift" }],
+        }),
+        breakerPath,
+      );
+      await runCanaryPackCheck({
+        env: TEST_ENV,
+        breakerPath,
+        snapshotDir,
+        writeBreaker: true,
+        probeRunner: async () => ({
+          status: "drift_detected",
+          observedShopId: "999888777",
+          driftedModules: [{ module: "onlinePost", reason: "flever onlinePost drift" }],
+        }),
+      });
+      const mergedOtherSlot = readDriftBreakerState(breakerPath);
+      assert.equal(mergedOtherSlot?.active, true);
+      assert.equal(mergedOtherSlot?.shopSlot, "FLEVER");
+      assert.equal(mergedOtherSlot?.modules.stockDrawer?.reason, "backup2 stock drift");
+      assert.equal(mergedOtherSlot?.modules.onlinePost?.reason, "flever onlinePost drift");
+
+      // Same-slot non-manual update replaces recovered module instead of sticking forever
+      await runCanaryPackCheck({
+        env: TEST_ENV,
+        breakerPath,
+        snapshotDir,
+        writeBreaker: true,
+        probeRunner: async () => ({
+          status: "drift_detected",
+          observedShopId: "999888777",
+          driftedModules: [{ module: "addressModal", reason: "flever address drift" }],
+        }),
+      });
+      const replacedSameSlot = readDriftBreakerState(breakerPath);
+      assert.equal(replacedSameSlot?.modules.stockDrawer, undefined);
+      assert.equal(replacedSameSlot?.modules.onlinePost, undefined);
+      assert.equal(replacedSameSlot?.modules.addressModal?.reason, "flever address drift");
+    } finally {
+      if (prevEnv === undefined) delete process.env.WXTZ_DRIFT_BREAKER_PATH;
+      else process.env.WXTZ_DRIFT_BREAKER_PATH = prevEnv;
+    }
+  });
+
+  // 4) manage-daemons selectTargets warns explicitly when install/restart all skips optional sentinel
+  const { selectTargets } = await loadManageDaemons();
+  const installWarnings: string[] = [];
+  const installTargets = selectTargets("all", "install", { warn: (m) => installWarnings.push(m) });
+  assert.deepEqual(installTargets.map((t) => t.key), ["workstation", "admin"]);
+  assert.equal(installWarnings.length, 1);
+  assert.match(installWarnings[0]!, /sentinel/);
+
+  const restartWarnings: string[] = [];
+  const restartTargets = selectTargets("all", "restart", { warn: (m) => restartWarnings.push(m) });
+  assert.deepEqual(restartTargets.map((t) => t.key), ["workstation", "admin"]);
+  assert.equal(restartWarnings.length, 1);
+  assert.match(restartWarnings[0]!, /sentinel/);
+
+  const statusWarnings: string[] = [];
+  assert.deepEqual(
+    selectTargets("all", "status", { warn: (m) => statusWarnings.push(m) }).map((t) => t.key),
+    ["workstation", "admin", "sentinel"],
+  );
+  assert.equal(statusWarnings.length, 0);
 });

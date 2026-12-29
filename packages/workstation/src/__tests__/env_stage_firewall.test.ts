@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
+  DEFAULT_PROD_API_URL,
   toOutboundDoudianOrderId,
   type DoudianShopProfile,
   type StockSyncTarget,
@@ -757,6 +758,17 @@ test("ENV-02: engine & HTTP status expose runtimeMode, activeShopProfile, per-sh
       assert.equal(badCfg.status, 409);
       const badCfgJson = (await badCfg.json()) as { code?: string };
       assert.equal(badCfgJson.code, "SHOP_MISMATCH");
+
+      // #136: endpoint-only PATCH changing cloudEndpointUrl -> prod while on test_shop must also return 409 SHOP_MISMATCH
+      ws.engine.updateConfig({ doudianShopId: "FLEVER", cloudEndpointUrl: LOCAL_DB, prodEndpointLocked: false });
+      const epOnlyFromLocal = await req("/api/workstation/config", { method: "POST", body: { cloudEndpointUrl: DEFAULT_PROD_API_URL } });
+      assert.equal(epOnlyFromLocal.status, 409);
+      assert.equal(((await epOnlyFromLocal.json()) as { code?: string }).code, "SHOP_MISMATCH");
+
+      ws.engine.updateConfig({ doudianShopId: "FLEVER", cloudEndpointUrl: "", prodEndpointLocked: false });
+      const epOnlyFromEmpty = await req("/api/workstation/config", { method: "POST", body: { cloudEndpointUrl: DEFAULT_PROD_API_URL } });
+      assert.equal(epOnlyFromEmpty.status, 409);
+      assert.equal(((await epOnlyFromEmpty.json()) as { code?: string }).code, "SHOP_MISMATCH");
     },
   );
 
@@ -833,6 +845,26 @@ test("ENV-02: dev-flever.mjs validates WXTZ_DOUDIAN_TEST_SHOP_ID, blocks D1/port
   assert.equal(parsed.workstationPort, 3991);
   assert.equal(parsed.runtimeMode, "test_shop");
   assert.equal(parsed.testShopId, "900012345");
+
+  // #136: symlinked entry path must still trigger CLI execution via realpathSync main-module guard
+  await withTempDir("wxtz-flever-sym-", async (dir) => {
+    const linkedScript = path.join(dir, "dev-flever-link.mjs");
+    fs.symlinkSync(scriptPath, linkedScript);
+    const symOut = execFileSync(process.execPath, [linkedScript, "--dry-run", "--dev-port", "3992", "--ws-port", "3993"], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1: "1110001",
+        WXTZ_DOUDIAN_TEST_SHOP_ID: "900012345",
+      },
+      encoding: "utf8",
+    });
+    const symParsed = JSON.parse(symOut) as { ok: boolean; dryRun: boolean; devPort: number; workstationPort: number };
+    assert.equal(symParsed.ok, true);
+    assert.equal(symParsed.dryRun, true);
+    assert.equal(symParsed.devPort, 3992);
+    assert.equal(symParsed.workstationPort, 3993);
+  });
 });
 
 test("READ_PAGE_SHOP_ID_EVAL extracts real Doudian fxg shop_id sources with priority and safe fallbacks", () => {
