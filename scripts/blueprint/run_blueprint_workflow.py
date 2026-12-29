@@ -279,6 +279,10 @@ async def _verify_wave_receipts(
     return verified_receipts
 
 
+MIN_WAVE_WALL_SECONDS = 120
+MIN_WAVE_TOKENS = 1_000_000
+
+
 def _check_run_budget(
     run_started_at: float,
     max_wall: int,
@@ -288,20 +292,23 @@ def _check_run_budget(
     spent_tokens = int((tokens_used() or {}).get("total_tokens", 0))
     remaining_wall = int(max_wall - elapsed_seconds)
     remaining_tokens = max_tok - spent_tokens
-    if remaining_wall <= 0 or remaining_tokens <= 0:
+    if remaining_wall < MIN_WAVE_WALL_SECONDS or remaining_tokens < MIN_WAVE_TOKENS:
         return (
             {
                 "stop": True,
                 "code": "RUN_BUDGET_REACHED",
                 "reason": (
-                    f"已达整轮预算上限（已用 {spent_tokens} / {max_tok} tokens，"
-                    f"{int(elapsed_seconds)}s / {max_wall}s），安全收尾不中断已完成记账。"
+                    f"已达整轮预算下限/上限（剩余 {remaining_tokens} tokens / {remaining_wall}s，"
+                    f"已用 {spent_tokens} / {max_tok} tokens，{int(elapsed_seconds)}s / {max_wall}s），"
+                    "安全收尾不中断已完成记账。"
                 ),
                 "details": {
                     "spentTokens": spent_tokens,
                     "maxTotalTokens": max_tok,
                     "elapsedSeconds": int(elapsed_seconds),
                     "maxWallSeconds": max_wall,
+                    "remainingTokens": remaining_tokens,
+                    "remainingWallSeconds": remaining_wall,
                 },
             },
             max(0, remaining_wall),

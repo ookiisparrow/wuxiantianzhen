@@ -13,7 +13,7 @@
     `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "maxCards": 5}`
 - **云端 Devbox（无 `run_workflow`，通过 `cli.py` + 隔离 `git worktree` + `invoke_subagent` 驱动，多卡托管推荐配合 `/goal`）**：
   - 干跑预检：`./scripts/with-node.sh npm run blueprint:cloud -- plan --manifest docs/blueprints/bp-10-runtime-cage.manifest.json --dry-run`
-  - 正式取卡并准备隔离工作树：`./scripts/with-node.sh npm run blueprint:cloud -- plan --manifest <rel-path> --new-run --prepare-worktree`
+  - 正式取卡/取波并准备隔离工作树（默认 `--max-parallel 1`；传 `--max-parallel N` 返回 `execute_wave` 与多条 `waveItems`，`verify` 与 `pr:merge` 自动经 `<git-common-dir>` 跨工作树互斥锁串行，且云端命令带 `--auto-update-behind`）：`./scripts/with-node.sh npm run blueprint:cloud -- plan --manifest <rel-path> --new-run --prepare-worktree [--max-parallel N]`
   - 独立 GitHub 核验落盘并清理工作树：`./scripts/with-node.sh npm run blueprint:cloud -- record --manifest <rel-path> --prev-sha <sha> --cleanup-worktree --receipt-file -`
 
 运行日志（`.tsv`、`.sqlite`、`.session.json`）与临时 worktree 仅写入已忽略的 `.local-dev/`，不污染工作区；合入后的独立 GitHub 复核与状态落盘均在单卡执行之外完成。

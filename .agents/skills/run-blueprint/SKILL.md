@@ -27,20 +27,21 @@ description: Run a machine-readable blueprint manifest via Antigravity run_workf
 1. **干跑预检（零写入，默认先跑）**：
    - 执行 `python3 scripts/blueprint/cli.py plan --manifest <rel-path> --dry-run`（或 `./scripts/with-node.sh npm run blueprint:cloud -- plan --manifest <rel-path> --dry-run`）。
    - 检查返回 JSON 中的 `brake`、`ownedPrs`、`foreignPrs`、`nextWave` 与 `summary`；确认无刹车后再进入正式推进。
-2. **正式循环推进（每卡严格串行 + 隔离 `git worktree`）**：
+2. **正式循环推进（支持串行 `--max-parallel 1` 或多赛道并行 `--max-parallel N` + 隔离 `git worktree`）**：
    - **首轮启动**加 `--new-run`（重置本轮计数并锁定 `initialGrowthStreak`），后续每轮不加 `--new-run`：
      ```bash
-     python3 scripts/blueprint/cli.py plan --manifest <rel-path> --new-run --prepare-worktree [--max-cards N] [--only ID1,ID2]
+     python3 scripts/blueprint/cli.py plan --manifest <rel-path> --new-run --prepare-worktree [--max-parallel N] [--max-cards M] [--only ID1,ID2]
      ```
    - 按返回 JSON 的 `action` 分派：
      - `stop` / `done`：立刻结束循环，向用户汇报 `summary`。
-     - `execute_card`（`mode: "fresh"` 或 `"resume_repair"`）：用 `invoke_subagent` 派生 1 个 `TypeName="self"` 子代理（`Model="inherit"`），将 `payload["prompt"]` 原样作为 `Prompt` 传入（已内含隔离 `worktreePath` 与输出 ```` ```json ```` 回执要求）；等待子代理返回通知，严禁轮询。
-     - `merge_owned_pr`：用 `invoke_subagent` 派生 1 个 `TypeName="self"` 子代理执行幂等 `pr:merge` 收尾（`payload["prompt"]`）。
-   - **独立核验与落盘（绝不跳过）**：收到子代理回复后，立刻将其回执传入 `record`（自动以真实 `gh pr view` + `git merge-base --is-ancestor` 校验合并与真实 `changedFiles`，写 SQLite/TSV、判 7 条硬刹车线并清理临时 worktree）：
+     - `execute_card`（`mode: "fresh"` 或 `"resume_repair"`，单卡模式）：用 `invoke_subagent` 派生 1 个 `TypeName="self"` 子代理（`Model="inherit"`），将 `payload["prompt"]` 原样作为 `Prompt` 传入（已内含隔离 `worktreePath` 与输出 ```` ```json ```` 回执要求）；等待子代理返回通知，严禁轮询。
+     - `merge_owned_pr`（单卡模式）：用 `invoke_subagent` 派生 1 个 `TypeName="self"` 子代理执行幂等 `pr:merge` 收尾（`payload["prompt"]`）。
+     - `execute_wave`（并行模式 `--max-parallel > 1`）：在**同一次** `invoke_subagent` 调用中为 `payload["waveItems"]` 的每一项并发派生 `TypeName="self"` 子代理（`Model="inherit"`），所有子代理各自在隔离 worktree 中运行；本机 `npm run verify` 与 `npm run pr:merge` 自动经 `<git-common-dir>/wxtz-full-verify.lock` 与 `wxtz-pr-merge.lock` 跨 worktree 串行排队，且云端 prompt 默认携带 `--auto-update-behind`（落后 `main` 时自动 `update-branch` 并等远端 CI + DeepSeek 复评后合入）。等待本波所有子代理全部结束后再拉取最新 `origin/main` 并启动下一波。
+   - **独立核验与落盘（绝不跳过）**：每收到一个子代理回复，立刻将其回执传入 `record`（自动以真实 `gh pr view` + `git merge-base --is-ancestor` 校验合并与真实 `changedFiles`，写 SQLite/TSV、判 7 条硬刹车线并清理临时 worktree）：
      ```bash
      python3 scripts/blueprint/cli.py record --manifest <rel-path> --prev-sha <originMainSha> --action-kind <execute|merge> --cleanup-worktree --receipt-file <tmp-or-stdin>
      ```
-   - 若 `record` 返回 `brake.stop == true`：立刻停机并向用户汇报 `summary`；否则回到 `plan`（不带 `--new-run`）推进下一张卡。
+   - 若 `record` 返回 `brake.stop == true`：立刻停机（等当前波次在途子代理落盘完）并向用户汇报 `summary`；否则回到 `plan`（不带 `--new-run`）推进下一波。
    - 若整轮结束后仍有残留 worktree，可运行 `python3 scripts/blueprint/cli.py cleanup --manifest <rel-path>` 兜底清理。
 
 ## 如实汇报与停机续跑分流（双模式共用）

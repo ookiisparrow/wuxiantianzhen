@@ -38,6 +38,11 @@ COVERED_FILES_BLOCK_RE = re.compile(r"COVERED_FILES\s*=\s*Object\.freeze\(\[(.*?
 QUOTED_STR_RE = re.compile(r"""["']([^"']+)["']""")
 TIER2_SHELL_RE = re.compile(r"""tier2Shell\(\s*["']([^"']+)["']""")
 TRANSITIVE_SHARED_RE = re.compile(r"""TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[[^\]]*["']packages/shared/src/["']""", re.S)
+TRANSITIVE_PREFIXES_BLOCK_RE = re.compile(r"TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[(.*?)\]\)", re.S)
+UNRELATED_HUB_BLOCK_RE = re.compile(r"UNRELATED_HUB_IMPORTS\s*=\s*new\s+Set\(\[(.*?)\]\)", re.S)
+JS_IMPORT_SPEC_RE = re.compile(
+    r"""(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)["']([^"']+)["']"""
+)
 
 TSV_COLUMNS = (
     "timestampUtc",
@@ -718,6 +723,47 @@ def _find_cycle(deps_by_id: dict[str, list[str]]) -> list[str] | None:
     return None
 
 
+def _resolve_local_js_ts_module(repo_root: Path, from_abs: Path, spec: str) -> Path | None:
+    if spec == "@wxtz/shared":
+        base = repo_root / "packages" / "shared" / "src" / "index.ts"
+    elif spec.startswith("@wxtz/shared/"):
+        base = repo_root / "packages" / "shared" / "src" / spec[len("@wxtz/shared/") :]
+    else:
+        base = (from_abs.parent / spec).resolve()
+    candidates: list[Path] = [base]
+    base_str = str(base)
+    if re.search(r"\.[cm]?js$", base_str):
+        candidates.extend(
+            [
+                Path(re.sub(r"\.js$", ".ts", base_str)),
+                Path(re.sub(r"\.js$", ".tsx", base_str)),
+                Path(re.sub(r"\.mjs$", ".mts", base_str)),
+                Path(re.sub(r"\.cjs$", ".cts", base_str)),
+            ]
+        )
+    candidates.extend(
+        [
+            Path(f"{base_str}.ts"),
+            Path(f"{base_str}.mts"),
+            Path(f"{base_str}.cts"),
+            Path(f"{base_str}.js"),
+            Path(f"{base_str}.mjs"),
+            Path(f"{base_str}.cjs"),
+            base / "index.ts",
+            base / "index.mts",
+            base / "index.js",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _strip_js_comments_rough(src: str) -> str:
+    return re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", " ", src)
+
+
 def discover_formal_model_coverage(repo_root: Path) -> dict[str, set[str]]:
     formal_dir = repo_root / "scripts" / "formal"
     if not formal_dir.is_dir():
@@ -727,14 +773,69 @@ def discover_formal_model_coverage(repo_root: Path) -> dict[str, set[str]]:
         slug = script_path.name[len("check-") : -len(".mjs")]
         src = script_path.read_text(encoding="utf-8")
         files: set[str] = set()
+        root_code_files: list[str] = []
         block_match = COVERED_FILES_BLOCK_RE.search(src)
         if block_match:
             for item in QUOTED_STR_RE.findall(block_match.group(1)):
-                files.add(item.strip().replace("\\", "/"))
+                norm = item.strip().replace("\\", "/")
+                files.add(norm)
+                root_code_files.append(norm)
         for item in TIER2_SHELL_RE.findall(src):
             files.add(item.strip().replace("\\", "/"))
-        if TRANSITIVE_SHARED_RE.search(src):
+        trans_match = TRANSITIVE_PREFIXES_BLOCK_RE.search(src)
+        if not trans_match and TRANSITIVE_SHARED_RE.search(src):
             files.add("packages/shared/src/index.ts")
+        if trans_match:
+            prefixes = tuple(
+                p.strip().replace("\\", "/")
+                for p in QUOTED_STR_RE.findall(trans_match.group(1))
+                if p.strip()
+            )
+            hub_match = UNRELATED_HUB_BLOCK_RE.search(src)
+            unrelated = (
+                {u.strip().replace("\\", "/") for u in QUOTED_STR_RE.findall(hub_match.group(1))}
+                if hub_match
+                else set()
+            )
+            mutants_dir = repo_root / "formal" / slug / "mutants"
+            if mutants_dir.is_dir():
+                for mf in sorted(mutants_dir.iterdir()):
+                    if mf.is_file() and mf.suffix in (".cfg", ".tla"):
+                        files.add(f"formal/{slug}/mutants/{mf.name}")
+            queue = list(root_code_files)
+            while queue and prefixes:
+                rel = queue.pop(0)
+                if not re.search(r"\.(?:[cm]?[tj]s|[tj]sx)$", rel):
+                    continue
+                abs_file = repo_root / rel
+                if not abs_file.is_file():
+                    continue
+                cleaned = _strip_js_comments_rough(abs_file.read_text(encoding="utf-8"))
+                for spec in JS_IMPORT_SPEC_RE.findall(cleaned):
+                    if (
+                        not spec.startswith("./")
+                        and not spec.startswith("../")
+                        and spec != "@wxtz/shared"
+                        and not spec.startswith("@wxtz/shared/")
+                    ):
+                        continue
+                    resolved = _resolve_local_js_ts_module(repo_root, abs_file, spec)
+                    if resolved is None:
+                        continue
+                    try:
+                        target_rel = resolved.resolve().relative_to(repo_root.resolve()).as_posix()
+                    except ValueError:
+                        continue
+                    if (
+                        target_rel in files
+                        or "/__tests__/" in target_rel
+                        or "/__repro__/" in target_rel
+                        or target_rel in unrelated
+                    ):
+                        continue
+                    if any(target_rel.startswith(prefix) for prefix in prefixes):
+                        files.add(target_rel)
+                        queue.append(target_rel)
         if files:
             coverage[slug] = files
     return coverage
@@ -1444,12 +1545,16 @@ def render_card_prompt(
         )
 
     if is_cloud_cli:
+        merge_cmd = f"{merge_cmd} --auto-update-behind"
         opening_line = (
             f"先调用 `lookup_skill(\"poteto-mode\")` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。"
         )
         wt_hint = f"独立 git worktree 目录 `{worktree_path}`" if worktree_path else "当前独立 git worktree"
         isolation_header = (
             f"重要前置与隔离约束（你运行在 {wt_hint} 中，严禁修改主仓根目录文件或切主仓分支；所有文件编辑与命令 `Cwd` 必须在该 worktree 目录内执行）："
+        )
+        conflict_note = (
+            "\n- 并行波次冲突处理：若兄弟卡先合入导致本 PR 落后（`behind`），`pr:merge --auto-update-behind` 会自动触发 update-branch、等远端 CI 与 DeepSeek 复评后合入；若遇合并冲突（`dirty`），请执行 `git fetch origin main && git merge origin/main`（**推进 `SYNC_COMMIT` 后严禁 `git rebase`**），解决冲突后重跑 `./scripts/with-node.sh npm run verify`（长任务设 `NotificationTimeoutSeconds: 900`）并 `git push` 再重试合入。"
         )
         false_positive_return = (
             "先在 PR 评论贴出 `decisions.tsv` 反证，再在最终回执 JSON 中返回 `status: \"needs_human_merge\"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。"
@@ -1461,6 +1566,7 @@ def render_card_prompt(
             "供主会话直接传入 `scripts/blueprint/cli.py record` 核验落盘。"
         )
     else:
+        conflict_note = ""
         opening_line = (
             f"先读取 `~/.gemini/config/plugins/pstack/skills/poteto-mode/SKILL.md` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。"
         )
@@ -1500,7 +1606,7 @@ def render_card_prompt(
 - 迭代期快检：改码与修测期间优先使用 `./scripts/with-node.sh npm run verify:fast -- {tests_cli}` 快速闭环；最终提交前只跑 1 次全量 `./scripts/with-node.sh npm run verify`（13 道门禁），并跑通 `./scripts/with-node.sh npm run build:cloud` 与 `./scripts/with-node.sh npm run smoke:cloud`。
 - 创建或查询 PR 时统一运行 `./scripts/with-node.sh gh ...`（自动优先 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`，避免本机插件 shim 触发 TLS 证书报错）。
 - {review_line}
-- 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。
+- 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。{conflict_note}
 - 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，{false_positive_return}
 
 {receipt_footer}"""
@@ -1517,8 +1623,10 @@ def render_merge_owned_pr_prompt(
     pr_num = pr.get("number")
     merge_cmd = resolve_merge_command(manifest["mergeMode"], is_cloud_devbox).replace("<pr>", str(pr_num))
     if runtime_mode == "cloud_cli":
+        merge_cmd = f"{merge_cmd} --auto-update-behind"
         step2 = (
             f"2. 如合入成功，运行 `./scripts/with-node.sh gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，"
+            f"并用 `git fetch origin main && git diff --numstat <base>..<head>`（排除测试与文档）或 `gh pr diff {pr_num}` 估算并填入真实整数 `netProdLines`（若无法获取可省略），"
             f"在回复末尾输出唯一一个 ```json ... ``` 回执块（`cardId: \"{card['id']}\"`、`status: \"merged\"`、`prNumber: {pr_num}` 及上述实测字段与中文 `summary`）。"
         )
         step3 = (

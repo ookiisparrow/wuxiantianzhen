@@ -301,11 +301,18 @@ export function checkFixFeedback({
   };
 }
 
-function resolveEventPrTitle(env = process.env) {
+export function resolveEventPrTitle(env = process.env) {
   if (typeof env.PR_TITLE === "string" && env.PR_TITLE.trim()) return env.PR_TITLE.trim();
   const eventPath = env.GITHUB_EVENT_PATH;
   if (eventPath && fs.existsSync(eventPath)) {
-    const ev = JSON.parse(fs.readFileSync(eventPath, "utf8"));
+    let ev;
+    try {
+      ev = JSON.parse(fs.readFileSync(eventPath, "utf8"));
+    } catch (err) {
+      throw new Error(
+        `Unable to parse GITHUB_EVENT_PATH (${eventPath}) JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     if (ev?.pull_request?.title) return String(ev.pull_request.title).trim();
   }
   return "";
@@ -329,8 +336,25 @@ function main() {
     process.exit(1);
   }
 
-  const title = parsed.values.title ?? resolveEventPrTitle(process.env);
+  let title = parsed.values.title;
+  if (title === undefined) {
+    try {
+      title = resolveEventPrTitle(process.env);
+    } catch (err) {
+      console.error(`[check:fix-feedback] FAILED — ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
   if (!title) {
+    const isCiPr =
+      Boolean(process.env.CI || process.env.GITHUB_ACTIONS) &&
+      process.env.GITHUB_EVENT_NAME === "pull_request";
+    if (isCiPr) {
+      console.error(
+        "[check:fix-feedback] FAILED — unable to resolve PR title in CI pull_request event (set PR_TITLE or provide valid GITHUB_EVENT_PATH).",
+      );
+      process.exit(1);
+    }
     console.log("[check:fix-feedback] SKIP — no PR title provided (pass --title or set PR_TITLE / GITHUB_EVENT_PATH).");
     return;
   }
