@@ -34,7 +34,7 @@ import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openA
 import { RiskForensicsStore, findDoudianShopProfile, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { attachCliLifecycleGuards, recordBootAndCheckRestartStorm } from "./engine/processGuards.ts";
-import { errMsg, isRecord } from "./fsUtils.ts";
+import { errMsg, isRecord, writeFileAtomic0600 } from "./fsUtils.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import {
   createHttpCloudClient,
@@ -64,7 +64,6 @@ import {
   loadWorkstationExtState,
   migrateLegacyWorkstationStateIfNeeded,
   resolveWorkstationStatePath,
-  saveWorkstationExtState,
   toEnvSlotKey,
   type EnvSlotFieldKey,
   type ExtendedEnvRuntimeSlot,
@@ -329,9 +328,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   let lastSavedExtJson: string | undefined;
   let deferPersistDepth = 0;
   let persistDeferred = false;
+  let deferredCfgOverride: WorkstationConfig | undefined;
   const persistNow = (cfgOverride?: WorkstationConfig) => {
     if (deferPersistDepth > 0) {
       persistDeferred = true;
+      if (cfgOverride !== undefined) deferredCfgOverride = cfgOverride;
       return true;
     }
     const ok = saveWorkstationState(resolvedStatePath, {
@@ -354,6 +355,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         else pendingStateSaveErrors.push(info);
       },
     });
+    let extOk = true;
     if (ok && resolvedStatePath) {
       const extPayload = {
         ...(Object.keys(state.platformShopIdByShop).length ? { platformShopIdByShop: state.platformShopIdByShop } : {}),
@@ -362,26 +364,40 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       const extJson = JSON.stringify(extPayload);
       if (extJson !== lastSavedExtJson) {
         try {
-          saveWorkstationExtState(resolvedStatePath, extPayload);
+          writeFileAtomic0600(`${resolvedStatePath}.ext.json`, `${JSON.stringify(extPayload, null, 2)}\n`, { throwOnError: true });
           lastSavedExtJson = extJson;
         } catch (err) {
+          extOk = false;
           const info = { statePath: `${resolvedStatePath}.ext.json`, reason: errMsg(err) };
           if (engineRef) engineRef.recordPersistenceFailure("state_save", info.statePath, info.reason);
           else pendingStateSaveErrors.push(info);
         }
       }
     }
-    return ok;
+    return ok && extOk;
   };
   const withDeferredPersist = <T>(fn: () => T): T => {
+    const prevDeferred = persistDeferred;
+    const prevCfgOverride = deferredCfgOverride;
     deferPersistDepth++;
+    let threw = false;
     try {
       return fn();
+    } catch (err) {
+      threw = true;
+      throw err;
     } finally {
       deferPersistDepth--;
-      if (deferPersistDepth === 0 && persistDeferred) {
+      if (threw) {
+        persistDeferred = prevDeferred;
+        deferredCfgOverride = prevCfgOverride;
+      }
+      if (deferPersistDepth === 0) {
+        const shouldFlush = persistDeferred && !threw;
+        const cfgToPersist = deferredCfgOverride;
         persistDeferred = false;
-        persistNow();
+        deferredCfgOverride = undefined;
+        if (shouldFlush) persistNow(cfgToPersist);
       }
     }
   };
@@ -905,6 +921,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   return {
     server, engine, wsHub, adapter, egoDriver, taskQueue, forensics, workstationToken, start,
+    persistNow, withDeferredPersist,
     waitForCloudIdle: (timeoutMs?: number) => httpCloudClient?.waitForIdle(timeoutMs) ?? Promise.resolve(),
     closeTransport: () => { engine.dispose(); taskQueue.dispose(); return transport.close?.(); },
   };

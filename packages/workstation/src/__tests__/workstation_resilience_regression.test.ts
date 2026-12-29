@@ -508,3 +508,136 @@ test("PR-22b: dirty-checked .ext.json, single-generation switch-env writes, WS s
     }
   });
 });
+
+test("BP14-C2 (#233): persistNow returns false on .ext.json failure, withDeferredPersist preserves cfgOverride and skips flush on throw", async () => {
+  await withTempDir("wxtz-bp14-c2-", async (tmpDir) => {
+    const statePath = path.join(tmpDir, "workstation-state.json");
+    const extPath = `${statePath}.ext.json`;
+    let failExtWrite = false;
+    const writes: Array<{ target: "state" | "ext"; syncIntervalMin?: number }> = [];
+    const origOpenSync = fs.openSync;
+    const origRenameSync = fs.renameSync;
+    fs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+      if (failExtWrite && String(filePath).includes(".ext.json")) {
+        throw Object.assign(new Error("EACCES: permission denied on ext.json"), { code: "EACCES" });
+      }
+      return origOpenSync(filePath, flags, mode);
+    }) as typeof fs.openSync;
+    fs.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+      const targetStr = String(newPath);
+      origRenameSync(oldPath, newPath);
+      if (targetStr === statePath) {
+        const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as { config?: { syncIntervalMin?: number } };
+        writes.push({ target: "state", syncIntervalMin: parsed.config?.syncIntervalMin });
+      } else if (targetStr === extPath) {
+        writes.push({ target: "ext" });
+      }
+    }) as typeof fs.renameSync;
+
+    try {
+      await withWorkstationServer(
+        {
+          statePath,
+          queuePath: null,
+          dispatchCheckpointPath: null,
+          cloudClient: makeMockCloud({}),
+          transport: makeTransport(),
+          initialConfig: {
+            cloudEndpointUrl: DEFAULT_PROD_CLOUD_ENDPOINT_URL,
+            cloudAdminToken: "tok_prod",
+            syncIntervalMin: 15,
+            autopilotEnabled: false,
+            enableFrontierPush: false,
+            enableAutoStockCruise: false,
+          },
+        },
+        async ({ ws, req }) => {
+          // 1) .ext.json write failure must return false (not ok=true) and remain dirty for retry
+          writes.splice(0);
+          failExtWrite = true;
+          ws.egoDriver.setLearnedProductIds({ "TZ-EXT-FAIL": "40001111" });
+          const swRes = await req("/api/workstation/switch-env", {
+            method: "POST",
+            body: { target: "local", cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", cloudAdminToken: "tok_local", runSelfCheck: false },
+          });
+          assert.equal(swRes.status, 200);
+          assert.equal(writes.filter((w) => w.target === "ext").length, 0);
+          const extFailOk = ws.persistNow();
+          assert.equal(extFailOk, false, "persistNow must return false when .ext.json write fails");
+          assert.doesNotMatch(fs.readFileSync(extPath, "utf8"), /TZ-EXT-FAIL/);
+          assert.ok(
+            ws.engine.getSnapshot().exceptions.some((e) => e.detail.includes(".ext.json") && e.detail.includes("EACCES")),
+            "ext.json failure must record persistence failure exception",
+          );
+
+          // Recovery retries dirty .ext.json and returns true; next call skips unchanged .ext.json
+          writes.splice(0);
+          failExtWrite = false;
+          assert.equal(ws.persistNow(), true, "persistNow must return true once .ext.json write recovers");
+          assert.equal(writes.filter((w) => w.target === "ext").length, 1);
+          assert.match(fs.readFileSync(extPath, "utf8"), /TZ-EXT-FAIL/);
+          writes.splice(0);
+          assert.equal(ws.persistNow(), true);
+          assert.equal(writes.filter((w) => w.target === "ext").length, 0, "clean .ext.json must not be rewritten");
+
+          // 2) withDeferredPersist preserves cfgOverride even if a later bare persistNow() runs inside the block
+          writes.splice(0);
+          const baseCfg = ws.engine.getConfig();
+          const overrideCfg = { ...baseCfg, syncIntervalMin: 42 };
+          ws.withDeferredPersist(() => {
+            assert.equal(ws.persistNow(overrideCfg), true);
+            assert.equal(ws.persistNow(), true);
+            assert.equal(writes.length, 0, "writes must remain deferred inside callback");
+          });
+          assert.equal(writes.filter((w) => w.target === "state").length, 1);
+          assert.equal(loadWorkstationState(statePath).config?.syncIntervalMin, 42, "deferred cfgOverride must be flushed on exit");
+
+          // Later cfgOverride within same deferred scope wins over earlier one
+          writes.splice(0);
+          ws.withDeferredPersist(() => {
+            ws.persistNow({ ...baseCfg, syncIntervalMin: 43 });
+            ws.persistNow({ ...baseCfg, syncIntervalMin: 44 });
+          });
+          assert.equal(writes.filter((w) => w.target === "state").length, 1);
+          assert.equal(loadWorkstationState(statePath).config?.syncIntervalMin, 44);
+
+          // 3) Throwing inside withDeferredPersist clears deferred flag/override and skips flush
+          writes.splice(0);
+          assert.throws(() => {
+            ws.withDeferredPersist(() => {
+              ws.persistNow({ ...baseCfg, syncIntervalMin: 77 });
+              throw new Error("partial mutation failed");
+            });
+          }, /partial mutation failed/);
+          assert.equal(writes.length, 0, "withDeferredPersist must not flush when fn() throws");
+          assert.equal(loadWorkstationState(statePath).config?.syncIntervalMin, 44);
+
+          // Subsequent clean deferred scope must not flush stale state from the thrown call
+          ws.withDeferredPersist(() => undefined);
+          assert.equal(writes.length, 0, "thrown deferred state must be cleared without leaking into next call");
+
+          // 4) Nested withDeferredPersist: caught inner throw rolls back only inner deferred override
+          writes.splice(0);
+          ws.withDeferredPersist(() => {
+            ws.persistNow({ ...baseCfg, syncIntervalMin: 55 });
+            assert.throws(() => {
+              ws.withDeferredPersist(() => {
+                ws.persistNow({ ...baseCfg, syncIntervalMin: 88 });
+                throw new Error("inner failed");
+              });
+            }, /inner failed/);
+          });
+          assert.equal(writes.filter((w) => w.target === "state").length, 1);
+          assert.equal(
+            loadWorkstationState(statePath).config?.syncIntervalMin,
+            55,
+            "outer deferred cfgOverride must survive a caught inner throw",
+          );
+        },
+      );
+    } finally {
+      fs.openSync = origOpenSync;
+      fs.renameSync = origRenameSync;
+    }
+  });
+});
