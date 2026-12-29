@@ -125,11 +125,13 @@ void test("Workstation architecture guard: server.ts task executor enforces exha
   assert.match(serverSrc, /const\s+_exhaustive:\s*never\s*=\s*task\.kind/);
 });
 
+type WorkstationRatchetResult = {
+  ok: boolean;
+  violations: string[];
+};
+
 type WorkstationRatchetModule = {
-  checkRatchet: (opts?: { packages?: readonly string[]; checkR6?: boolean }) => {
-    ok: boolean;
-    violations: string[];
-  };
+  checkRatchet: (opts?: { packages?: readonly string[]; checkR6?: boolean }) => WorkstationRatchetResult;
 };
 
 async function loadWorkstationRatchet(): Promise<WorkstationRatchetModule> {
@@ -138,16 +140,24 @@ async function loadWorkstationRatchet(): Promise<WorkstationRatchetModule> {
   return (await import(url)) as WorkstationRatchetModule;
 }
 
+let cachedWorkstationRatchet: Promise<WorkstationRatchetResult> | null = null;
+function getWorkstationRatchetResult(): Promise<WorkstationRatchetResult> {
+  if (!cachedWorkstationRatchet) {
+    cachedWorkstationRatchet = loadWorkstationRatchet().then(({ checkRatchet }) =>
+      checkRatchet({ packages: ["workstation"], checkR6: true }),
+    );
+  }
+  return cachedWorkstationRatchet;
+}
+
 void test("Workstation ratchet guard: swallowed-error count stays <= scripts/audit/ratchet-baseline.json", async () => {
-  const { checkRatchet } = await loadWorkstationRatchet();
-  const res = checkRatchet({ packages: ["workstation"], checkR6: false });
+  const res = await getWorkstationRatchetResult();
   const swallowedViolations = res.violations.filter((v) => v.startsWith("swallowedErrors."));
   assert.deepEqual(swallowedViolations, [], swallowedViolations.join("\n"));
 });
 
 void test("Workstation ratchet guard: watched file line counts and 1200-line ceiling stay <= scripts/audit/ratchet-baseline.json", async () => {
-  const { checkRatchet } = await loadWorkstationRatchet();
-  const res = checkRatchet({ packages: ["workstation"], checkR6: false });
+  const res = await getWorkstationRatchetResult();
   const lineViolations = res.violations.filter(
     (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
   );
@@ -404,8 +414,7 @@ void test("Workstation behavior guard: unified doudianRiskRules catches biz_code
 });
 
 void test("Workstation ratchet guard: R6 class bans stay <= scripts/audit/ratchet-baseline.json", async () => {
-  const { checkRatchet } = await loadWorkstationRatchet();
-  const res = checkRatchet({ packages: ["workstation"], checkR6: true });
+  const res = await getWorkstationRatchetResult();
   const r6Violations = res.violations.filter((v) => v.startsWith("r6ClassBans."));
   assert.deepEqual(r6Violations, [], r6Violations.join("\n"));
 });
