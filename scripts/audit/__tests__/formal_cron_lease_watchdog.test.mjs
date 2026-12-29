@@ -406,6 +406,10 @@ test("CronLeaseWatchdog dual-tier guards: zero false drift on benign/peripheral 
       fs.writeFileSync(wxAbs, `import { validatePatternJson } from "@wxtz/shared/crochetValidator.ts";\nvoid validatePatternJson;\n${origWx}`, "utf8");
       const subpathErrs = checkTier1RelativeSidecars(tmpRoot);
       assert.ok(subpathErrs.some((e) => e.includes("crochetValidator.ts") && e.includes("unlisted local sidecar")));
+
+      fs.writeFileSync(wxAbs, `import { validateCrochetPattern } from "@wxtz/shared";\nvoid validateCrochetPattern;\n${origWx}`, "utf8");
+      const bareErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(bareErrs.some((e) => e.includes("crochetValidator.ts") && e.includes('via bare "@wxtz/shared"')));
     } finally {
       fs.writeFileSync(wxAbs, origWx, "utf8");
     }
