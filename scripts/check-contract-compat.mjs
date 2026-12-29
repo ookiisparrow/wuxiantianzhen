@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,12 +11,30 @@ import { SyntaxKind } from "typescript/unstable/ast";
 import { API, SymbolFlags, TypeFlags } from "typescript/unstable/sync";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SELF_FILE_PATH = fileURLToPath(import.meta.url);
 const CONTRACTS_REL_DIR = "packages/shared/src/contracts";
 const SHARED_SRC_REL_DIR = "packages/shared/src";
 const RUNTIME_REL_DIR = "packages/cloud/src/runtime";
 const SEMVER_TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
+const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+const IGNORED_SHARED_SEGMENTS = new Set(["__tests__", "__repro__", "node_modules", "dist"]);
+const CACHE_SCHEMA_VERSION = 1;
+const DEFAULT_DISK_CACHE_DIR = path.join(os.tmpdir(), "wxtz-contract-compat-cache");
+const SHARED_MINIMAL_COMPILER_OPTIONS = Object.freeze({
+  target: "ES2023",
+  lib: ["ES2023"],
+  module: "ESNext",
+  moduleResolution: "Bundler",
+  allowImportingTsExtensions: true,
+  strict: true,
+  skipLibCheck: true,
+  noEmit: true,
+  types: [],
+});
 
-const gitRefTs7ResponseCache = new Map();
+const gitRefEvaluatedCache = new Map();
+const scriptSaltByHostDir = new Map();
+let cacheTmpSeq = 0;
 
 function isMainModule(metaUrl) {
   if (!process.argv[1]) return false;
@@ -48,41 +67,148 @@ export function resolveLatestSemverTag(rootDir = ROOT) {
   return tags[0]?.tag ?? null;
 }
 
-function readFilesFromGitRef(rootDir, ref) {
-  const files = new Map();
-  const listDir = (relDir, matcher) => {
-    let raw = "";
-    try {
-      raw = execFileSync("git", ["ls-tree", "--name-only", ref, `${relDir}/`], {
+function isContractSnapshotPath(relPath) {
+  const slashIdx = relPath.lastIndexOf("/");
+  if (slashIdx === -1) return false;
+  const dir = relPath.slice(0, slashIdx);
+  const base = relPath.slice(slashIdx + 1);
+  if (!base.endsWith(".ts") || base.endsWith(".test.ts")) return false;
+  if (dir === CONTRACTS_REL_DIR) return true;
+  if (dir === RUNTIME_REL_DIR) return /^payloadValidatorSpecs.*\.ts$/.test(base);
+  return false;
+}
+
+function isSharedTsSourcePath(relPath) {
+  if (!relPath.startsWith(`${SHARED_SRC_REL_DIR}/`)) return false;
+  if (!relPath.endsWith(".ts") || relPath.endsWith(".test.ts")) return false;
+  const segments = relPath.slice(SHARED_SRC_REL_DIR.length + 1).split("/");
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (IGNORED_SHARED_SEGMENTS.has(segments[i])) return false;
+  }
+  return true;
+}
+
+export function parseGitCatFileBatch(buf, requestedKeys) {
+  const out = new Map();
+  let offset = 0;
+  for (const key of requestedKeys) {
+    const nl = buf.indexOf(0x0a, offset);
+    if (nl === -1) {
+      throw new Error(`Truncated git cat-file --batch header at byte ${offset} for "${key}"`);
+    }
+    const header = buf.subarray(offset, nl).toString("utf8");
+    offset = nl + 1;
+    if (header.endsWith(" missing")) {
+      continue;
+    }
+    const parts = header.split(" ");
+    const size = Number(parts[2]);
+    if (parts.length < 3 || !Number.isInteger(size) || size < 0) {
+      throw new Error(`Malformed git cat-file --batch header "${header}" for "${key}"`);
+    }
+    const bodyEnd = offset + size;
+    if (bodyEnd > buf.length || buf[bodyEnd] !== 0x0a) {
+      throw new Error(`Truncated git cat-file --batch payload for "${key}" (expected ${size} bytes)`);
+    }
+    out.set(key, buf.subarray(offset, bodyEnd));
+    offset = bodyEnd + 1;
+  }
+  return out;
+}
+
+function resolveGitCommitSha(rootDir, ref) {
+  try {
+    const sha = execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    return GIT_COMMIT_SHA_RE.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readGitRefBundle(rootDir, treeIsh) {
+  const contractFiles = new Map();
+  const sharedBlobs = new Map();
+  let rawLs;
+  try {
+    rawLs = execFileSync(
+      "git",
+      ["ls-tree", "-r", "-z", treeIsh, "--", SHARED_SRC_REL_DIR, RUNTIME_REL_DIR],
+      {
         cwd: rootDir,
-        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch {
-      return;
+      },
+    );
+  } catch {
+    return { contractFiles, sharedBlobs };
+  }
+
+  const contractEntries = [];
+  const sharedEntries = [];
+  const uniqueShas = [];
+  const seenShas = new Set();
+
+  for (const rec of rawLs.toString("utf8").split("\0")) {
+    if (!rec) continue;
+    const tabIdx = rec.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const headerParts = rec.slice(0, tabIdx).trim().split(/\s+/);
+    const objType = headerParts[1];
+    const blobSha = headerParts[2];
+    const relPath = rec.slice(tabIdx + 1);
+    if (objType !== "blob" || !blobSha || !relPath) continue;
+
+    const wantContract = isContractSnapshotPath(relPath);
+    const wantShared = isSharedTsSourcePath(relPath);
+    if (!wantContract && !wantShared) continue;
+
+    if (wantContract) contractEntries.push({ relPath, blobSha });
+    if (wantShared) sharedEntries.push({ relPath, blobSha });
+    if (!seenShas.has(blobSha)) {
+      seenShas.add(blobSha);
+      uniqueShas.push(blobSha);
     }
-    for (const line of raw.split(/\r?\n/)) {
-      const entry = line.trim();
-      if (!entry) continue;
-      const base = path.posix.basename(entry);
-      if (!matcher(base)) continue;
-      const relPath = entry.includes("/") ? entry : `${relDir}/${entry}`;
-      try {
-        const content = execFileSync("git", ["show", `${ref}:${relPath}`], {
-          cwd: rootDir,
-          encoding: "utf8",
-          maxBuffer: 16 * 1024 * 1024,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        files.set(relPath, content);
-      } catch {
-        continue;
-      }
-    }
-  };
-  listDir(CONTRACTS_REL_DIR, (f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
-  listDir(RUNTIME_REL_DIR, (f) => /^payloadValidatorSpecs.*\.ts$/.test(f) && !f.endsWith(".test.ts"));
-  return files;
+  }
+
+  if (uniqueShas.length === 0) {
+    return { contractFiles, sharedBlobs };
+  }
+
+  let batchBuf;
+  try {
+    batchBuf = execFileSync("git", ["cat-file", "--batch"], {
+      cwd: rootDir,
+      input: `${uniqueShas.join("\n")}\n`,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch {
+    return { contractFiles, sharedBlobs };
+  }
+
+  const blobsBySha = parseGitCatFileBatch(batchBuf, uniqueShas);
+
+  contractEntries.sort((a, b) => {
+    const aGroup = a.relPath.startsWith(`${CONTRACTS_REL_DIR}/`) ? 0 : 1;
+    const bGroup = b.relPath.startsWith(`${CONTRACTS_REL_DIR}/`) ? 0 : 1;
+    return aGroup - bGroup || a.relPath.localeCompare(b.relPath);
+  });
+  for (const { relPath, blobSha } of contractEntries) {
+    const buf = blobsBySha.get(blobSha);
+    if (buf) contractFiles.set(relPath, buf.toString("utf8"));
+  }
+
+  sharedEntries.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  for (const { relPath, blobSha } of sharedEntries) {
+    const buf = blobsBySha.get(blobSha);
+    if (buf) sharedBlobs.set(relPath, buf);
+  }
+
+  return { contractFiles, sharedBlobs };
 }
 
 function readFilesFromDir(baseDir) {
@@ -726,111 +852,108 @@ function inspectSingleActionResponseType(resType, checker) {
   };
 }
 
-function inspectTs7ProjectDir(projectDir, apiCwd) {
-  const cfgPath = path.join(projectDir, "tsconfig.json");
-  const api = new API({ cwd: apiCwd });
-  try {
-    const snap = api.updateSnapshot({ openProject: cfgPath });
-    const project = snap.getProject(cfgPath);
-    if (!project) {
-      throw new Error(`TS7 failed to open contract project "${cfgPath}"`);
-    }
-    const { program, checker } = project;
-    const actions = new Map();
+function makeEmptyTs7Result() {
+  return { hasCloudContractMap: false, actions: new Map() };
+}
 
-    const cloudContractsAbs = path.join(projectDir, `${CONTRACTS_REL_DIR}/cloudContracts.ts`);
-    const cloudSf = program.getSourceFile(cloudContractsAbs);
-    let cloudMapSym = null;
-    if (cloudSf) {
-      cloudSf.forEachChild((node) => {
+function inspectLoadedTs7Project(project, projectRootDir) {
+  const { program, checker } = project;
+  const actions = new Map();
+
+  const cloudContractsAbs = path.join(projectRootDir, `${CONTRACTS_REL_DIR}/cloudContracts.ts`);
+  const cloudSf = program.getSourceFile(cloudContractsAbs);
+  let cloudMapSym = null;
+  if (cloudSf) {
+    cloudSf.forEachChild((node) => {
+      if (
+        (node.kind === SyntaxKind.InterfaceDeclaration || node.kind === SyntaxKind.TypeAliasDeclaration) &&
+        node.name?.text === "CloudContractMap"
+      ) {
+        cloudMapSym = checker.getSymbolAtLocation(node.name);
+      }
+    });
+  }
+
+  const mapSymbols = [];
+  if (cloudMapSym) {
+    mapSymbols.push(cloudMapSym);
+  } else {
+    for (const fileName of program.getSourceFileNames()) {
+      const norm = fileName.replace(/\\/g, "/");
+      if (!norm.includes(`/${CONTRACTS_REL_DIR}/`)) continue;
+      const sf = program.getSourceFile(fileName);
+      if (!sf) continue;
+      sf.forEachChild((node) => {
         if (
           (node.kind === SyntaxKind.InterfaceDeclaration || node.kind === SyntaxKind.TypeAliasDeclaration) &&
-          node.name?.text === "CloudContractMap"
+          node.name?.text?.endsWith("ContractMap")
         ) {
-          cloudMapSym = checker.getSymbolAtLocation(node.name);
+          const sym = checker.getSymbolAtLocation(node.name);
+          if (sym) mapSymbols.push(sym);
         }
       });
     }
-
-    const mapSymbols = [];
-    if (cloudMapSym) {
-      mapSymbols.push(cloudMapSym);
-    } else {
-      for (const fileName of program.getSourceFileNames()) {
-        const norm = fileName.replace(/\\/g, "/");
-        if (!norm.includes(`/${CONTRACTS_REL_DIR}/`)) continue;
-        const sf = program.getSourceFile(fileName);
-        if (!sf) continue;
-        sf.forEachChild((node) => {
-          if (
-            (node.kind === SyntaxKind.InterfaceDeclaration || node.kind === SyntaxKind.TypeAliasDeclaration) &&
-            node.name?.text?.endsWith("ContractMap")
-          ) {
-            const sym = checker.getSymbolAtLocation(node.name);
-            if (sym) mapSymbols.push(sym);
-          }
-        });
-      }
-    }
-
-    for (const sym of mapSymbols) {
-      const mapType =
-        sym.flags & SymbolFlags.TypeAlias
-          ? checker.getDeclaredTypeOfSymbol(sym)
-          : checker.getDeclaredTypeOfSymbol(sym);
-      for (const actSym of checker.getPropertiesOfType(mapType)) {
-        const entryType = checker.getTypeOfSymbol(actSym);
-        const resSym = entryType ? checker.getPropertyOfType(entryType, "res") : undefined;
-        const resType = resSym ? checker.getTypeOfSymbol(resSym) : undefined;
-        actions.set(actSym.name, inspectSingleActionResponseType(resType, checker));
-      }
-    }
-
-    return {
-      hasCloudContractMap: Boolean(cloudMapSym),
-      actions,
-    };
-  } finally {
-    api.close();
   }
-}
 
-function copySharedSourcesRecursive(srcDir, dstDir) {
-  if (!fs.existsSync(srcDir)) return 0;
-  let count = 0;
-  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (ent.name === "__tests__" || ent.name === "__repro__" || ent.name === "node_modules" || ent.name === "dist") {
-      continue;
-    }
-    const srcAbs = path.join(srcDir, ent.name);
-    const dstAbs = path.join(dstDir, ent.name);
-    if (ent.isDirectory()) {
-      count += copySharedSourcesRecursive(srcAbs, dstAbs);
-    } else if (ent.isFile() && ent.name.endsWith(".ts") && !ent.name.endsWith(".test.ts")) {
-      fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-      fs.copyFileSync(srcAbs, dstAbs);
-      count += 1;
+  for (const sym of mapSymbols) {
+    const mapType = checker.getDeclaredTypeOfSymbol(sym);
+    for (const actSym of checker.getPropertiesOfType(mapType)) {
+      const entryType = checker.getTypeOfSymbol(actSym);
+      const resSym = entryType ? checker.getPropertyOfType(entryType, "res") : undefined;
+      const resType = resSym ? checker.getTypeOfSymbol(resSym) : undefined;
+      actions.set(actSym.name, inspectSingleActionResponseType(resType, checker));
     }
   }
-  return count;
+
+  return {
+    hasCloudContractMap: Boolean(cloudMapSym),
+    actions,
+  };
 }
 
-function writeMinimalSharedTsconfig(tmpProjectDir) {
+function collectSharedFilesOnDisk(baseDir) {
+  const sharedCandidate = path.join(baseDir, SHARED_SRC_REL_DIR);
+  if (!fs.existsSync(sharedCandidate)) return null;
+  const projectRootDir = fs.realpathSync(baseDir);
+  const realSharedDir = path.join(projectRootDir, SHARED_SRC_REL_DIR);
+  const files = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORED_SHARED_SEGMENTS.has(ent.name)) continue;
+      const abs = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(abs);
+      } else if (ent.isFile() && ent.name.endsWith(".ts") && !ent.name.endsWith(".test.ts")) {
+        files.push(abs);
+      }
+    }
+  };
+  walk(realSharedDir);
+  if (files.length === 0) return null;
+  files.sort();
+  return { projectRootDir, files };
+}
+
+function materializeSharedBlobsToDir(sharedBlobs, dstRootDir) {
+  if (!sharedBlobs || sharedBlobs.size === 0) return null;
+  const files = [];
+  for (const [relPath, buf] of sharedBlobs) {
+    const dst = path.join(dstRootDir, relPath);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, buf);
+    files.push(dst);
+  }
+  if (files.length === 0) return null;
+  files.sort();
+  return { projectRootDir: dstRootDir, files };
+}
+
+function writeExplicitFilesTsconfig(cfgPath, files) {
   fs.writeFileSync(
-    path.join(tmpProjectDir, "tsconfig.json"),
+    cfgPath,
     JSON.stringify({
-      compilerOptions: {
-        target: "ES2023",
-        lib: ["ES2023"],
-        module: "ESNext",
-        moduleResolution: "Bundler",
-        allowImportingTsExtensions: true,
-        strict: true,
-        skipLibCheck: true,
-        noEmit: true,
-        types: [],
-      },
-      include: ["packages/shared/src/**/*.ts"],
+      compilerOptions: SHARED_MINIMAL_COMPILER_OPTIONS,
+      files,
     }),
     "utf8",
   );
@@ -846,83 +969,271 @@ function resolveTs7ApiHostDir(preferredDir) {
   return ROOT;
 }
 
-function inspectTs7FromDir(baseDir, apiHostDir) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-compat-dir-"));
+function inspectTs7ProjectsSingleServer({ baseSource, headDir, apiHostDir }) {
+  let baseTs7 = baseSource.kind === "cached" ? baseSource.value : makeEmptyTs7Result();
+  let headTs7 = makeEmptyTs7Result();
+
+  const headDisk = collectSharedFilesOnDisk(headDir);
+  const preResolvedBaseDisk = baseSource.kind === "dir" ? collectSharedFilesOnDisk(baseSource.dir) : null;
+  const needBaseBlobs = baseSource.kind === "blobs" && baseSource.blobs.size > 0;
+  const needBase = Boolean(preResolvedBaseDisk) || needBaseBlobs;
+  const needHead = Boolean(headDisk);
+
+  if (!needBase && !needHead) {
+    return { baseTs7, headTs7 };
+  }
+
+  const tmpWorkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-compat-")));
   try {
-    const copied = copySharedSourcesRecursive(
-      path.join(baseDir, SHARED_SRC_REL_DIR),
-      path.join(tmpDir, SHARED_SRC_REL_DIR),
-    );
-    if (copied === 0) {
-      return { hasCloudContractMap: false, actions: new Map() };
+    let baseSpec = null;
+    if (preResolvedBaseDisk) {
+      const cfgPath = path.join(tmpWorkDir, "tsconfig.base.json");
+      writeExplicitFilesTsconfig(cfgPath, preResolvedBaseDisk.files);
+      baseSpec = { cfgPath, projectRootDir: preResolvedBaseDisk.projectRootDir };
+    } else if (needBaseBlobs) {
+      const baseRootDir = path.join(tmpWorkDir, "base");
+      fs.mkdirSync(baseRootDir, { recursive: true });
+      const materialized = materializeSharedBlobsToDir(baseSource.blobs, baseRootDir);
+      if (materialized) {
+        const cfgPath = path.join(baseRootDir, "tsconfig.json");
+        writeExplicitFilesTsconfig(cfgPath, materialized.files);
+        baseSpec = { cfgPath, projectRootDir: materialized.projectRootDir };
+      }
     }
-    writeMinimalSharedTsconfig(tmpDir);
-    return inspectTs7ProjectDir(tmpDir, apiHostDir);
+
+    let headSpec = null;
+    if (headDisk) {
+      const cfgPath = path.join(tmpWorkDir, "tsconfig.head.json");
+      writeExplicitFilesTsconfig(cfgPath, headDisk.files);
+      headSpec = { cfgPath, projectRootDir: headDisk.projectRootDir };
+    }
+
+    const openProjects = [baseSpec?.cfgPath, headSpec?.cfgPath].filter(Boolean);
+    if (openProjects.length === 0) {
+      return { baseTs7, headTs7 };
+    }
+
+    const api = new API({ cwd: apiHostDir });
+    try {
+      const snap = api.updateSnapshot({ openProjects });
+      if (baseSpec) {
+        const baseProject = snap.getProject(baseSpec.cfgPath);
+        if (!baseProject) {
+          throw new Error(`TS7 failed to open baseline contract project "${baseSpec.cfgPath}"`);
+        }
+        baseTs7 = inspectLoadedTs7Project(baseProject, baseSpec.projectRootDir);
+      }
+      if (headSpec) {
+        const headProject = snap.getProject(headSpec.cfgPath);
+        if (!headProject) {
+          throw new Error(`TS7 failed to open head contract project "${headSpec.cfgPath}"`);
+        }
+        headTs7 = inspectLoadedTs7Project(headProject, headSpec.projectRootDir);
+      }
+    } finally {
+      api.close();
+    }
+
+    return { baseTs7, headTs7 };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpWorkDir, { recursive: true, force: true });
   }
 }
 
-function inspectTs7FromGitRef(rootDir, ref, apiHostDir) {
-  let cacheKey = null;
-  try {
-    const sha = execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
-      cwd: rootDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd: rootDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    if (sha) {
-      cacheKey = `${path.resolve(rootDir, commonDir)}::${sha}`;
-      const cached = gitRefTs7ResponseCache.get(cacheKey);
-      if (cached) return cached;
+function getScriptCacheSalt(apiHostDir) {
+  const hit = scriptSaltByHostDir.get(apiHostDir);
+  if (hit) return hit;
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(SELF_FILE_PATH));
+  const tsPkgPath = path.join(apiHostDir, "node_modules/typescript/package.json");
+  if (fs.existsSync(tsPkgPath)) {
+    hash.update("\0");
+    hash.update(fs.readFileSync(tsPkgPath));
+  }
+  const salt = hash.digest("hex");
+  scriptSaltByHostDir.set(apiHostDir, salt);
+  return salt;
+}
+
+function resolveBaselineCacheDir(opts) {
+  if (opts.cacheDir === null || opts.cacheDir === false) return null;
+  if (typeof opts.cacheDir === "string") {
+    return opts.cacheDir.length > 0 ? path.resolve(opts.cacheDir) : null;
+  }
+  const envDir = process.env.WXTZ_CONTRACT_COMPAT_CACHE_DIR;
+  if (envDir !== undefined) {
+    return envDir.length > 0 ? path.resolve(envDir) : null;
+  }
+  return DEFAULT_DISK_CACHE_DIR;
+}
+
+function serializeBaselineCachePayload(key, baseline, baseTs7) {
+  const validatorSpecs = [];
+  for (const [action, spec] of baseline.validatorSpecs) {
+    const enums = [];
+    for (const [field, vals] of spec.enums) {
+      enums.push([field, [...vals]]);
     }
-  } catch {
-    cacheKey = null;
+    validatorSpecs.push([
+      action,
+      {
+        fields: [...spec.fields],
+        required: [...spec.required],
+        deprecatedFields: [...spec.deprecatedFields],
+        enums,
+      },
+    ]);
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-compat-ref-"));
+  const contractMaps = [];
+  for (const [action, cm] of baseline.contractMaps) {
+    contractMaps.push([
+      action,
+      {
+        reqFields: [...cm.reqFields.entries()],
+        resFields: [...cm.resFields.entries()],
+      },
+    ]);
+  }
+
+  const ts7Actions = [];
+  for (const [action, info] of baseTs7.actions) {
+    ts7Actions.push([
+      action,
+      {
+        resTypeStr: info.resTypeStr,
+        fields: [...info.fields.entries()],
+        openEscapeReasons: info.openEscapeReasons,
+        hasLegacySystemConfigIndex: info.hasLegacySystemConfigIndex,
+        isLegacySystemConfigOnly: info.isLegacySystemConfigOnly,
+        topLevelNullable: info.topLevelNullable,
+        topLevelOptional: info.topLevelOptional,
+      },
+    ]);
+  }
+
+  return JSON.stringify({
+    schemaVersion: CACHE_SCHEMA_VERSION,
+    key,
+    baseline: {
+      metaActions: [...baseline.metaActions],
+      validatorSpecs,
+      contractMaps,
+    },
+    baseTs7: {
+      hasCloudContractMap: Boolean(baseTs7.hasCloudContractMap),
+      actions: ts7Actions,
+    },
+  });
+}
+
+function deserializeBaselineCachePayload(rawJson, expectedKey) {
+  const parsed = JSON.parse(rawJson);
+  if (
+    !parsed ||
+    parsed.schemaVersion !== CACHE_SCHEMA_VERSION ||
+    parsed.key !== expectedKey ||
+    !parsed.baseline ||
+    !parsed.baseTs7 ||
+    !Array.isArray(parsed.baseline.metaActions) ||
+    !Array.isArray(parsed.baseline.validatorSpecs) ||
+    !Array.isArray(parsed.baseline.contractMaps) ||
+    !Array.isArray(parsed.baseTs7.actions)
+  ) {
+    return null;
+  }
+
+  const validatorSpecs = new Map();
+  for (const [action, spec] of parsed.baseline.validatorSpecs) {
+    const enums = new Map();
+    for (const [field, vals] of spec.enums) {
+      enums.set(field, new Set(vals));
+    }
+    validatorSpecs.set(action, {
+      fields: new Set(spec.fields),
+      required: new Set(spec.required),
+      deprecatedFields: new Set(spec.deprecatedFields),
+      enums,
+    });
+  }
+
+  const contractMaps = new Map();
+  for (const [action, cm] of parsed.baseline.contractMaps) {
+    contractMaps.set(action, {
+      reqFields: new Map(cm.reqFields),
+      resFields: new Map(cm.resFields),
+    });
+  }
+
+  const ts7Actions = new Map();
+  for (const [action, info] of parsed.baseTs7.actions) {
+    ts7Actions.set(action, {
+      resTypeStr: String(info.resTypeStr),
+      fields: new Map(info.fields),
+      openEscapeReasons: Array.isArray(info.openEscapeReasons) ? info.openEscapeReasons : [],
+      hasLegacySystemConfigIndex: Boolean(info.hasLegacySystemConfigIndex),
+      isLegacySystemConfigOnly: Boolean(info.isLegacySystemConfigOnly),
+      topLevelNullable: Boolean(info.topLevelNullable),
+      topLevelOptional: Boolean(info.topLevelOptional),
+    });
+  }
+
+  return {
+    baseline: {
+      metaActions: new Set(parsed.baseline.metaActions),
+      validatorSpecs,
+      contractMaps,
+    },
+    baseTs7: {
+      hasCloudContractMap: Boolean(parsed.baseTs7.hasCloudContractMap),
+      actions: ts7Actions,
+    },
+  };
+}
+
+function buildCacheCoords(cacheDir, apiHostDir, commitSha) {
+  const salt = getScriptCacheSalt(apiHostDir);
+  const key = `${salt}:${commitSha}`;
+  const filePath = path.join(cacheDir, `baseline-v${CACHE_SCHEMA_VERSION}-${salt.slice(0, 16)}-${commitSha}.json`);
+  const memKey = `${cacheDir}::${key}`;
+  return { key, filePath, memKey };
+}
+
+function readBaselineCache(cacheDir, apiHostDir, commitSha) {
+  const { key, filePath, memKey } = buildCacheCoords(cacheDir, apiHostDir, commitSha);
+  const memHit = gitRefEvaluatedCache.get(memKey);
+  if (memHit) return memHit;
+  if (!fs.existsSync(filePath)) return null;
   try {
-    let rawTree = "";
-    try {
-      rawTree = execFileSync("git", ["ls-tree", "-r", "--name-only", ref, SHARED_SRC_REL_DIR], {
-        cwd: rootDir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch {
-      return { hasCloudContractMap: false, actions: new Map() };
+    const entry = deserializeBaselineCachePayload(fs.readFileSync(filePath, "utf8"), key);
+    if (entry) {
+      gitRefEvaluatedCache.set(memKey, entry);
+      return entry;
     }
-    let written = 0;
-    for (const line of rawTree.split(/\r?\n/)) {
-      const rel = line.trim();
-      if (!rel || !rel.endsWith(".ts") || rel.endsWith(".test.ts") || rel.includes("/__tests__/")) continue;
-      const content = execFileSync("git", ["show", `${ref}:${rel}`], {
-        cwd: rootDir,
-        encoding: "utf8",
-        maxBuffer: 16 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const dst = path.join(tmpDir, rel);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.writeFileSync(dst, content, "utf8");
-      written += 1;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function writeBaselineCache(cacheDir, apiHostDir, commitSha, entry) {
+  const { key, filePath, memKey } = buildCacheCoords(cacheDir, apiHostDir, commitSha);
+  gitRefEvaluatedCache.set(memKey, entry);
+  let tmpFile = null;
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    tmpFile = `${filePath}.${process.pid}.${++cacheTmpSeq}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmpFile, serializeBaselineCachePayload(key, entry.baseline, entry.baseTs7), "utf8");
+    fs.renameSync(tmpFile, filePath);
+    tmpFile = null;
+  } catch {
+    if (tmpFile) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch (cleanupErr) {
+        void cleanupErr;
+      }
     }
-    if (written === 0) {
-      return { hasCloudContractMap: false, actions: new Map() };
-    }
-    writeMinimalSharedTsconfig(tmpDir);
-    const result = inspectTs7ProjectDir(tmpDir, apiHostDir);
-    if (cacheKey) {
-      gitRefTs7ResponseCache.set(cacheKey, result);
-    }
-    return result;
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -1130,13 +1441,31 @@ export function checkContractCompat(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const startedAt = performance.now();
   const apiHostDir = resolveTs7ApiHostDir(rootDir);
+  const headTargetDir = opts.headDir ?? rootDir;
   let baselineLabel;
-  let baselineFiles;
-  let baselineTag = null;
+  let baseline;
+  let baseTs7;
+  let headTs7;
 
   if (opts.baselineDir) {
     baselineLabel = opts.baselineDir;
-    baselineFiles = readFilesFromDir(opts.baselineDir);
+    baseline = extractContractSnapshot(readFilesFromDir(opts.baselineDir));
+    if (baseline.metaActions.size === 0) {
+      return {
+        ok: false,
+        skipped: false,
+        baseTag: baselineLabel,
+        baselineActionCount: 0,
+        headActionCount: 0,
+        durationMs: Math.round(performance.now() - startedAt),
+        violations: [{ kind: "baseline_empty", action: "*", message: `No CLOUD_ACTION_META actions found in baseline "${baselineLabel}"` }],
+      };
+    }
+    ({ baseTs7, headTs7 } = inspectTs7ProjectsSingleServer({
+      baseSource: { kind: "dir", dir: opts.baselineDir },
+      headDir: headTargetDir,
+      apiHostDir,
+    }));
   } else {
     const tag = opts.baseTag ?? resolveLatestSemverTag(rootDir);
     if (!tag) {
@@ -1172,34 +1501,48 @@ export function checkContractCompat(opts = {}) {
         violations: [],
       };
     }
-    baselineTag = tag;
+
     baselineLabel = tag;
-    baselineFiles = readFilesFromGitRef(rootDir, tag);
+    const cacheDir = resolveBaselineCacheDir(opts);
+    const commitSha = resolveGitCommitSha(rootDir, tag);
+    const cachedBase = commitSha && cacheDir ? readBaselineCache(cacheDir, apiHostDir, commitSha) : null;
+
+    if (cachedBase && cachedBase.baseline.metaActions.size > 0) {
+      baseline = cachedBase.baseline;
+      ({ baseTs7, headTs7 } = inspectTs7ProjectsSingleServer({
+        baseSource: { kind: "cached", value: cachedBase.baseTs7 },
+        headDir: headTargetDir,
+        apiHostDir,
+      }));
+    } else {
+      const bundle = readGitRefBundle(rootDir, commitSha ?? tag);
+      baseline = extractContractSnapshot(bundle.contractFiles);
+      if (baseline.metaActions.size === 0) {
+        return {
+          ok: false,
+          skipped: false,
+          baseTag: baselineLabel,
+          baselineActionCount: 0,
+          headActionCount: 0,
+          durationMs: Math.round(performance.now() - startedAt),
+          violations: [{ kind: "baseline_empty", action: "*", message: `No CLOUD_ACTION_META actions found in baseline "${baselineLabel}"` }],
+        };
+      }
+      ({ baseTs7, headTs7 } = inspectTs7ProjectsSingleServer({
+        baseSource: { kind: "blobs", blobs: bundle.sharedBlobs },
+        headDir: headTargetDir,
+        apiHostDir,
+      }));
+      if (commitSha && cacheDir) {
+        writeBaselineCache(cacheDir, apiHostDir, commitSha, { baseline, baseTs7 });
+      }
+    }
   }
 
-  const headTargetDir = opts.headDir ?? rootDir;
-  const headFiles = readFilesFromDir(headTargetDir);
-  const baseline = extractContractSnapshot(baselineFiles);
-  if (baseline.metaActions.size === 0) {
-    return {
-      ok: false,
-      skipped: false,
-      baseTag: baselineLabel,
-      baselineActionCount: 0,
-      headActionCount: 0,
-      durationMs: Math.round(performance.now() - startedAt),
-      violations: [{ kind: "baseline_empty", action: "*", message: `No CLOUD_ACTION_META actions found in baseline "${baselineLabel}"` }],
-    };
-  }
-  const head = extractContractSnapshot(headFiles);
-
-  const baseTs7 = opts.baselineDir
-    ? inspectTs7FromDir(opts.baselineDir, apiHostDir)
-    : inspectTs7FromGitRef(rootDir, baselineTag, apiHostDir);
-  const headTs7 = inspectTs7FromDir(headTargetDir, apiHostDir);
+  const head = extractContractSnapshot(readFilesFromDir(headTargetDir));
   const ts7Pair = baseTs7.actions.size > 0 || headTs7.actions.size > 0 ? { baseTs7, headTs7 } : null;
-
   const diff = diffContractSnapshots(baseline, head, ts7Pair);
+
   return {
     ok: diff.ok,
     skipped: false,

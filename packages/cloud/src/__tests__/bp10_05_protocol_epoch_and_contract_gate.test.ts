@@ -667,3 +667,149 @@ test("BP13-04: check-contract-compat enforces 133/133 TS7 response coverage, inp
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("BP10-05: check-contract-compat preserves multi-byte UTF-8 git cat-file --batch blobs and meets cold/warm latency budget", async () => {
+  const compatMod = (await import(pathToFileURL(path.join(ROOT, "scripts/check-contract-compat.mjs")).href)) as {
+    parseGitCatFileBatch: (buf: Buffer, requestedKeys: string[]) => Map<string, Buffer>;
+    readGitRefBundle: (rootDir: string, treeIsh: string) => {
+      contractFiles: Map<string, string>;
+      sharedBlobs: Map<string, Buffer>;
+    };
+    checkContractCompat: (opts?: Record<string, unknown>) => {
+      ok: boolean;
+      violations: Array<{ kind: string; action: string; field?: string; value?: string; message: string }>;
+    };
+  };
+
+  const blobA = Buffer.from("织女端适老提示：请勿包含英文缩写 🚀\r\n第二行\n第三行 «αβγ»", "utf8");
+  const blobB = Buffer.from('export const EMOJI_TAG = "🧶🧵🪡";\n', "utf8");
+  assert.notEqual(blobA.length, blobA.toString("utf8").length);
+
+  const wire = Buffer.concat([
+    Buffer.from(`1111111111111111111111111111111111111111 blob ${blobA.length}\n`, "utf8"),
+    blobA,
+    Buffer.from("\ndeadbeef missing\n", "utf8"),
+    Buffer.from(`2222222222222222222222222222222222222222 blob ${blobB.length}\n`, "utf8"),
+    blobB,
+    Buffer.from("\n", "utf8"),
+  ]);
+  const parsedBatch = compatMod.parseGitCatFileBatch(wire, [
+    "1111111111111111111111111111111111111111",
+    "deadbeef",
+    "2222222222222222222222222222222222222222",
+  ]);
+  assert.equal(parsedBatch.has("deadbeef"), false);
+  assert.deepEqual(parsedBatch.get("1111111111111111111111111111111111111111"), blobA);
+  assert.deepEqual(parsedBatch.get("2222222222222222222222222222222222222222"), blobB);
+  assert.throws(() =>
+    compatMod.parseGitCatFileBatch(wire.subarray(0, wire.length - 3), [
+      "1111111111111111111111111111111111111111",
+      "deadbeef",
+      "2222222222222222222222222222222222222222",
+    ]),
+  );
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp10-05-utf8-batch-"));
+  try {
+    const repoDir = path.join(tmpRoot, "utf8-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, stdio: "ignore" });
+
+    const metaSrc = [
+      'export const UTF8_REASONS = ["尺码偏小📏", "毛线色差🧶"] as const;',
+      'export const CLOUD_ACTION_META = { "demo.utf8": { domain: "buyer", readOnly: false, authLevel: "buyer" } } as const;',
+      "",
+    ].join("\n");
+    const contractSrc = [
+      "export interface CloudContractMap {",
+      '  "demo.utf8": { req: { reason: "尺码偏小📏" | "毛线色差🧶" }; res: { label: "织女手工成品🪡"; ok: boolean } };',
+      "}",
+      "",
+    ].join("\n");
+    const specBaseSrc = [
+      "export const CLIENT_ACTION_PAYLOAD_SPECS = {",
+      '  "demo.utf8": { fields: { reason: "string" }, required: ["reason"], enums: { reason: UTF8_REASONS } },',
+      "} as const;",
+      "",
+    ].join("\n");
+
+    const writeRepoFile = (rel: string, content: string) => {
+      const abs = path.join(repoDir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, "utf8");
+    };
+    writeRepoFile("packages/shared/src/contracts/metaContracts.ts", metaSrc);
+    writeRepoFile("packages/shared/src/contracts/cloudContracts.ts", contractSrc);
+    writeRepoFile("packages/cloud/src/runtime/payloadValidatorSpecsClient.ts", specBaseSrc);
+    fs.symlinkSync(path.join(ROOT, "node_modules"), path.join(repoDir, "node_modules"), "dir");
+
+    execFileSync("git", ["add", "packages"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "chore: seed utf8 contracts"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["tag", "v1.0.0"], { cwd: repoDir, stdio: "ignore" });
+
+    const bundle = compatMod.readGitRefBundle(repoDir, "v1.0.0");
+    assert.equal(bundle.contractFiles.get("packages/shared/src/contracts/metaContracts.ts"), metaSrc);
+    assert.equal(bundle.contractFiles.get("packages/shared/src/contracts/cloudContracts.ts"), contractSrc);
+    assert.equal(bundle.sharedBlobs.get("packages/shared/src/contracts/cloudContracts.ts")?.toString("utf8"), contractSrc);
+
+    writeRepoFile(
+      "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts",
+      [
+        "export const CLIENT_ACTION_PAYLOAD_SPECS = {",
+        '  "demo.utf8": { fields: { reason: "string" }, required: ["reason"], enums: { reason: ["尺码偏小📏"] } },',
+        "} as const;",
+        "",
+      ].join("\n"),
+    );
+    const narrowed = compatMod.checkContractCompat({ rootDir: repoDir, cacheDir: null });
+    assert.equal(narrowed.ok, false);
+    assert.ok(
+      narrowed.violations.some((v) => v.kind === "enum_narrowed" && v.action === "demo.utf8" && v.value === "毛线色差🧶"),
+      JSON.stringify(narrowed.violations),
+    );
+
+    const freshCacheDir = path.join(tmpRoot, "cold-cache");
+    const scriptAbs = path.join(ROOT, "scripts/check-contract-compat.mjs");
+    const coldRun = spawnSync(process.execPath, [scriptAbs, "--json"], {
+      cwd: ROOT,
+      env: { ...process.env, WXTZ_CONTRACT_COMPAT_CACHE_DIR: freshCacheDir },
+      encoding: "utf8",
+    });
+    assert.equal(coldRun.status, 0, coldRun.stderr || coldRun.stdout);
+    const coldParsed = JSON.parse(coldRun.stdout) as {
+      ok: boolean;
+      skipped: boolean;
+      baseTag: string;
+      baselineActionCount: number;
+      headActionCount: number;
+      ts7AuditedResponseActions: number;
+      durationMs: number;
+      violations: unknown[];
+    };
+    assert.equal(coldParsed.ok, true);
+    assert.equal(coldParsed.headActionCount, 133);
+    assert.equal(coldParsed.ts7AuditedResponseActions, 133);
+    const maxColdDurationMs = process.env.CI ? 15_000 : 3000;
+    assert.ok(coldParsed.durationMs < maxColdDurationMs, `Expected cold <${maxColdDurationMs}ms, got ${coldParsed.durationMs}ms`);
+
+    const cacheEntries = fs.readdirSync(freshCacheDir);
+    assert.equal(cacheEntries.filter((f) => f.endsWith(".json")).length, 1);
+    assert.equal(cacheEntries.filter((f) => f.endsWith(".tmp")).length, 0);
+
+    const warmRun = spawnSync(process.execPath, [scriptAbs, "--json"], {
+      cwd: ROOT,
+      env: { ...process.env, WXTZ_CONTRACT_COMPAT_CACHE_DIR: freshCacheDir },
+      encoding: "utf8",
+    });
+    assert.equal(warmRun.status, 0, warmRun.stderr || warmRun.stdout);
+    const warmParsed = JSON.parse(warmRun.stdout) as typeof coldParsed;
+    assert.deepEqual(
+      { ...warmParsed, durationMs: 0 },
+      { ...coldParsed, durationMs: 0 },
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
