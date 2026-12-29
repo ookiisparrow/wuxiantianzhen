@@ -1479,16 +1479,16 @@ def _render_profile_workflow_line(profile: str) -> str:
     if profile == "light":
         return (
             "卡片分级：`light`（轻量模式）— 跳过重复 `/architect` 与重型 `/interrogate`，"
-            "直接按边界硬约束完成最小实现；迭代期使用 `verify:fast`，提交前只跑 1 次全量 12 道 `verify` 与远端 DeepSeek 复核。"
+            "直接按边界硬约束完成最小实现；迭代期使用 `verify:fast`，提交前只跑 1 次全量 14 道 `verify` 与远端 DeepSeek 复核。"
         )
     if profile == "heavy":
         return (
             "卡片分级：`heavy`（高危重型模式）— 保留全套 `/architect` 跨边界设计与 `/interrogate` 对抗复核及对应形式化验证；"
-            "迭代期使用 `verify:fast`，提交前只跑 1 次全量 12 道 `verify` 与远端 DeepSeek 复核。"
+            "迭代期使用 `verify:fast`，提交前只跑 1 次全量 14 道 `verify` 与远端 DeepSeek 复核。"
         )
     return (
         "卡片分级：`standard`（标准模式）— 跨边界改动按需做轻量设计核对，避免重复铺陈；"
-        "迭代期使用 `verify:fast`，提交前只跑 1 次全量 12 道 `verify` 与远端 DeepSeek 复核。"
+        "迭代期使用 `verify:fast`，提交前只跑 1 次全量 14 道 `verify` 与远端 DeepSeek 复核。"
     )
 
 
@@ -1510,9 +1510,9 @@ def render_card_prompt(
         f".agents/skills/verify-{m}-formal/SKILL.md" for m in card["formalModels"]
     )
     formal_section = (
-        f"受影响形式化模型：{', '.join(card['formalModels'])}（改动涉及覆盖源码时按对应技能 {formal_skills} 跑通，推进 SYNC_COMMIT 时合入必用 --merge）。"
+        f"受影响形式化模型：{', '.join(card['formalModels'])}（改动涉及覆盖源码或模型时按对应技能 {formal_skills} 跑通 `npm run formal:<slug>`，合入统一走默认 Squash）。"
         if card["formalModels"]
-        else "形式化模型：默认无；如触及监控文件或 Tier-2 壳层，仍须跑通 ./scripts/with-node.sh npm run check:formal-drift。"
+        else "形式化模型：默认无；全仓 `check:formal-drift`（SANY + AST 侧车漂移守卫）仍须全绿。"
     )
     review_line = (
         "统一审查路径：等待远端 3 项 Verify + 远端 DeepSeek 0 introduced blocker 后直接用下方 pr:merge 命令合入；本地 Claude（`./scripts/with-node.sh npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`）仅在高危变更且额度充足时于远端全绿后按需加跑。"
@@ -1554,7 +1554,7 @@ def render_card_prompt(
             f"重要前置与隔离约束（你运行在 {wt_hint} 中，严禁修改主仓根目录文件或切主仓分支；所有文件编辑与命令 `Cwd` 必须在该 worktree 目录内执行）："
         )
         conflict_note = (
-            "\n- 并行波次冲突处理：若兄弟卡先合入导致本 PR 落后（`behind`），`pr:merge --auto-update-behind` 会自动触发 update-branch、等远端 CI 与 DeepSeek 复评后合入；若遇合并冲突（`dirty`），请执行 `git fetch origin main && git merge origin/main`（**推进 `SYNC_COMMIT` 后严禁 `git rebase`**），解决冲突后重跑 `./scripts/with-node.sh npm run verify`（长任务设 `NotificationTimeoutSeconds: 900`）并 `git push` 再重试合入。"
+            "\n- 并行波次冲突处理：若兄弟卡先合入导致本 PR 落后（`behind`），`pr:merge --auto-update-behind` 会自动触发 update-branch、等远端 CI 与 DeepSeek 复评后合入；若遇合并冲突（`dirty`），请执行 `git fetch origin main && git merge origin/main`（禁止对已有评审评论的分支强推重写历史），解决冲突后重跑 `./scripts/with-node.sh npm run verify`（长任务设 `NotificationTimeoutSeconds: 900`）并 `git push` 再重试合入。"
         )
         false_positive_return = (
             "先在 PR 评论贴出 `decisions.tsv` 反证，再在最终回执 JSON 中返回 `status: \"needs_human_merge\"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。"
@@ -1606,7 +1606,7 @@ def render_card_prompt(
 - 迭代期快检：改码与修测期间优先使用 `./scripts/with-node.sh npm run verify:fast -- {tests_cli}` 快速闭环；最终提交前只跑 1 次全量 `./scripts/with-node.sh npm run verify`（14 道门禁），并跑通 `./scripts/with-node.sh npm run build:cloud` 与 `./scripts/with-node.sh npm run smoke:cloud`。
 - 创建或查询 PR 时统一运行 `./scripts/with-node.sh gh ...`（自动优先 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`，避免本机插件 shim 触发 TLS 证书报错）。
 - {review_line}
-- 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。{conflict_note}
+- 全部通过后执行 `{merge_cmd}` 合入 `main`（默认 Squash and merge，严禁跳过门禁或使用 `--admin`）。{conflict_note}
 - 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，{false_positive_return}
 
 {receipt_footer}"""

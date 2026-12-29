@@ -23,6 +23,7 @@ type FormalParityInputs = {
   packageFormalScriptSlugs: ReadonlyArray<string>;
   packageDriftCheckSlugs: ReadonlyArray<string>;
   verifyWorkflowFormalSlugs: ReadonlyArray<string>;
+  nightlyWorkflowFormalSlugs: ReadonlyArray<string>;
   agentsTableFormalSlugs: ReadonlyArray<string>;
   bypassRangeFormalSlugs: ReadonlyArray<string>;
 };
@@ -144,6 +145,10 @@ async function collectFormalParityInputs(rootDir: string): Promise<FormalParityI
     extractVerifyFormalJobSection(verifyYaml),
     /\bnpm run formal:([a-z0-9-]+)/g,
   );
+  const nightlyYamlPath = path.join(rootDir, ".github/workflows/nightly-deep.yml");
+  const nightlyWorkflowFormalSlugs = fs.existsSync(nightlyYamlPath)
+    ? extractRegexSlugs(fs.readFileSync(nightlyYamlPath, "utf8"), /\bnpm run formal:([a-z0-9-]+)/g)
+    : [];
 
   const agentsMd = fs.readFileSync(path.join(rootDir, "AGENTS.md"), "utf8");
   const agentsTableFormalSlugs = extractRegexSlugs(
@@ -158,6 +163,7 @@ async function collectFormalParityInputs(rootDir: string): Promise<FormalParityI
     packageFormalScriptSlugs,
     packageDriftCheckSlugs,
     verifyWorkflowFormalSlugs,
+    nightlyWorkflowFormalSlugs,
     agentsTableFormalSlugs,
     bypassRangeFormalSlugs,
   };
@@ -170,6 +176,7 @@ function checkFormalRegistrationParity(inputs: FormalParityInputs): string[] {
     { label: "package.json (scripts.formal:<slug>)", slugs: inputs.packageFormalScriptSlugs },
     { label: "package.json (scripts[\"check:formal-drift\"])", slugs: inputs.packageDriftCheckSlugs },
     { label: ".github/workflows/verify.yml (jobs.formal)", slugs: inputs.verifyWorkflowFormalSlugs },
+    { label: ".github/workflows/nightly-deep.yml", slugs: inputs.nightlyWorkflowFormalSlugs },
     { label: "AGENTS.md (§5 table)", slugs: inputs.agentsTableFormalSlugs },
     { label: "scripts/audit/bypass-range-*.mjs (formalDrift)", slugs: inputs.bypassRangeFormalSlugs },
   ];
@@ -275,16 +282,18 @@ test("Formal TLA+ 6-way registration parity guard passes on live repo and fails 
     packageFormalScriptSlugs: ["alpha-model"],
     packageDriftCheckSlugs: ["alpha-model"],
     verifyWorkflowFormalSlugs: ["alpha-model"],
+    nightlyWorkflowFormalSlugs: ["alpha-model"],
     agentsTableFormalSlugs: ["alpha-model"],
     bypassRangeFormalSlugs: ["alpha-model"],
   });
-  assert.equal(mismatch.length, 6);
+  assert.equal(mismatch.length, 7);
   assert.ok(mismatch.some((msg) => msg.includes("scripts/formal/check-<slug>.mjs") && msg.includes("beta-model")));
   assert.ok(mismatch.some((msg) => msg.includes("package.json (scripts.formal:<slug>)") && msg.includes("beta-model")));
   assert.ok(
     mismatch.some((msg) => msg.includes('package.json (scripts["check:formal-drift"])') && msg.includes("beta-model")),
   );
   assert.ok(mismatch.some((msg) => msg.includes(".github/workflows/verify.yml (jobs.formal)") && msg.includes("beta-model")));
+  assert.ok(mismatch.some((msg) => msg.includes(".github/workflows/nightly-deep.yml") && msg.includes("beta-model")));
   assert.ok(mismatch.some((msg) => msg.includes("AGENTS.md (§5 table)") && msg.includes("beta-model")));
   assert.ok(mismatch.some((msg) => msg.includes("scripts/audit/bypass-range-*.mjs (formalDrift)") && msg.includes("beta-model")));
 });

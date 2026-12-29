@@ -587,6 +587,9 @@ class TestPromptAndTsv(unittest.TestCase):
         )
         self.assertIn("保留全套 `/architect` 跨边界设计与 `/interrogate` 对抗复核", heavy_prompt)
         self.assertIn("verify-order-split-stock-formal", heavy_prompt)
+        self.assertIn("14 道 `verify`", heavy_prompt)
+        self.assertNotIn("SYNC_COMMIT", heavy_prompt)
+        self.assertNotIn("12 道", heavy_prompt)
 
         cloud_manifest = copy.deepcopy(m)
         cloud_manifest["mergeMode"] = "cloud"
@@ -1997,6 +2000,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
         )
         self.assertIn("--auto-update-behind", exec_prompt)
         self.assertIn("git merge origin/main", exec_prompt)
+        self.assertNotIn("SYNC_COMMIT", exec_prompt)
         merge_prompt = planner.render_merge_owned_pr_prompt(
             card,
             m,

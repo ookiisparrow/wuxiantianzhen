@@ -317,3 +317,263 @@ test("CI guard: verify.yml stays aligned with check-remote-ci required checks an
   );
   assert.equal(emptyBypassCli.status, 2);
 });
+
+function extractFormalJobYaml(verifyYaml: string): string {
+  const start = verifyYaml.search(/^ {2}formal:\s*$/m);
+  assert.ok(start >= 0, "Expected jobs.formal in .github/workflows/verify.yml");
+  const rest = verifyYaml.slice(start + 1);
+  const nextJob = rest.search(/\n {2}[a-zA-Z0-9_-]+:\s*\n/);
+  return nextJob < 0 ? verifyYaml.slice(start) : verifyYaml.slice(start, start + 1 + nextJob);
+}
+
+function extractDetectFormalScript(formalJobYaml: string): string {
+  const lines = formalJobYaml.split(/\r?\n/);
+  const idIdx = lines.findIndex((line) => /^ {8}id:\s*detect-formal\s*$/.test(line));
+  assert.ok(idIdx >= 0, "Expected step id: detect-formal inside jobs.formal");
+  let runIdx = -1;
+  for (let i = idIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (/^ {6}-\s+/.test(line)) break;
+    if (/^ {8}run:\s*\|\s*$/.test(line)) {
+      runIdx = i;
+      break;
+    }
+  }
+  assert.ok(runIdx >= 0, "Expected block scalar run: | in detect-formal step");
+  const bodyLines: string[] = [];
+  for (let i = runIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trim() !== "" && !line.startsWith("          ")) break;
+    bodyLines.push(line.startsWith("          ") ? line.slice(10) : "");
+  }
+  const script = bodyLines.join("\n").trim();
+  assert.ok(script.length > 0, "Expected non-empty detect-formal shell script");
+  return script;
+}
+
+function commitIndexPaths(cwd: string, parentSha: string, relPaths: ReadonlyArray<string>, message: string): string {
+  const blobSha = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd,
+    input: "v1\n",
+    encoding: "utf8",
+  }).trim();
+  const indexInput = `${relPaths.map((relPath) => `100644 ${blobSha}\t${relPath}`).join("\n")}\n`;
+  execFileSync("git", ["update-index", "--index-info"], {
+    cwd,
+    input: indexInput,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const treeSha = runGit(cwd, ["write-tree"]);
+  const commitSha = runGit(cwd, ["commit-tree", treeSha, "-p", parentSha, "-m", message]);
+  runGit(cwd, ["update-ref", "HEAD", commitSha]);
+  return commitSha;
+}
+
+function runDetectFormalUnderPipefail(
+  script: string,
+  cwd: string,
+  envOverrides: { EVENT_NAME: string; PR_BASE_SHA?: string },
+): { runTlc: string; stdout: string; stderr: string } {
+  const outPath = path.join(cwd, `.gh-output-${Math.random().toString(36).slice(2)}`);
+  fs.writeFileSync(outPath, "", "utf8");
+  try {
+    const res = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], {
+      cwd,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GITHUB_OUTPUT: outPath,
+        EVENT_NAME: envOverrides.EVENT_NAME,
+        PR_BASE_SHA: envOverrides.PR_BASE_SHA ?? "",
+      },
+    });
+    assert.equal(
+      res.status,
+      0,
+      `detect-formal exited ${String(res.status)} (signal=${String(res.signal)})\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`,
+    );
+    const outContent = fs.readFileSync(outPath, "utf8").trim();
+    const match = /^run_tlc=(true|false)$/m.exec(outContent);
+    assert.ok(match, `Expected run_tlc=true|false in GITHUB_OUTPUT, got: ${JSON.stringify(outContent)}`);
+    return { runTlc: match[1]!, stdout: res.stdout, stderr: res.stderr };
+  } finally {
+    fs.rmSync(outPath, { force: true });
+  }
+}
+
+test("CI guard: verify.yml jobs.formal stays unskipped for Ruleset and detect-formal is pipefail/SIGPIPE-safe above 128 KiB", () => {
+  const verifyYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
+  const formalJobYaml = extractFormalJobYaml(verifyYaml);
+
+  assert.doesNotMatch(
+    formalJobYaml,
+    /^ {4}if\s*:/m,
+    "jobs.formal must never declare a job-level if: (skipped conclusion deadlocks Ruleset 29841868 and pr:merge)",
+  );
+
+  const stepBlocks = formalJobYaml
+    .split(/\r?\n(?= {6}- name: )/)
+    .filter((chunk) => chunk.startsWith("      - name: "));
+  const detectIdx = stepBlocks.findIndex((block) => /^\s*id:\s*detect-formal\s*$/m.test(block));
+  const gateZeroIdx = stepBlocks.findIndex((block) => block.includes("node scripts/check-stitch-territory.mjs"));
+  assert.ok(gateZeroIdx >= 0 && detectIdx > gateZeroIdx, "Gate 0 must execute before detect-formal in jobs.formal");
+  assert.doesNotMatch(
+    stepBlocks[gateZeroIdx]!,
+    /steps\.detect-formal\.outputs\.run_tlc/,
+    "Gate 0 in jobs.formal must always run on pull_request regardless of run_tlc",
+  );
+
+  const gatedAfterDetect = stepBlocks.slice(detectIdx + 1);
+  assert.ok(gatedAfterDetect.length >= 11, `Expected setup + 6 formal steps after detect-formal, got ${gatedAfterDetect.length}`);
+  for (const block of gatedAfterDetect) {
+    assert.match(
+      block,
+      /if:\s*steps\.detect-formal\.outputs\.run_tlc\s*==\s*'true'/,
+      `Step after detect-formal must be gated on run_tlc == 'true':\n${block}`,
+    );
+  }
+
+  const script = extractDetectFormalScript(formalJobYaml);
+  assert.doesNotMatch(script, /\bgit\b[^\n|]*\|/, "detect-formal must never pipe git diff directly into grep under pipefail");
+
+  const dir = initTempRepo();
+  try {
+    const baseSha = runGit(dir, ["rev-parse", "HEAD"]);
+    const bulkNonFormalPaths = Array.from(
+      { length: 2200 },
+      (_, idx) =>
+        `packages/cloud/src/module_${String(idx).padStart(4, "0")}/中文业务路径_防管道缓冲区截断校验文件_${String(idx).padStart(4, "0")}.ts`,
+    );
+    bulkNonFormalPaths.push(".github/workflows/nightly-deep.yml", "formal_notes.md");
+    const totalPathBytes = bulkNonFormalPaths.reduce((sum, item) => sum + Buffer.byteLength(item, "utf8") + 1, 0);
+    assert.ok(totalPathBytes > 192 * 1024, `Expected > 192 KiB diff path list, got ${totalPathBytes} B`);
+
+    commitIndexPaths(dir, baseSha, ["formal/00_lead_model.tla", ...bulkNonFormalPaths], "formal at line 1 + >192KiB");
+    const diffBytes = Buffer.byteLength(
+      execFileSync("git", ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", `${baseSha}...HEAD`], {
+        cwd: dir,
+        maxBuffer: 16 * 1024 * 1024,
+      }),
+    );
+    assert.ok(diffBytes > 192 * 1024, `Expected git diff stdout > 192 KiB, got ${diffBytes} B`);
+    const hitFormalLarge = runDetectFormalUnderPipefail(script, dir, {
+      EVENT_NAME: "pull_request",
+      PR_BASE_SHA: baseSha,
+    });
+    assert.equal(hitFormalLarge.runTlc, "true");
+
+    runGit(dir, ["read-tree", baseSha]);
+    const nonFormalHead = commitIndexPaths(dir, baseSha, bulkNonFormalPaths, "non-formal >192KiB");
+    const skipLargeNonFormal = runDetectFormalUnderPipefail(script, dir, {
+      EVENT_NAME: "pull_request",
+      PR_BASE_SHA: baseSha,
+    });
+    assert.equal(skipLargeNonFormal.runTlc, "false");
+
+    const pushOnNonFormal = runDetectFormalUnderPipefail(script, dir, {
+      EVENT_NAME: "push",
+      PR_BASE_SHA: baseSha,
+    });
+    assert.equal(pushOnNonFormal.runTlc, "true");
+
+    const dispatchOnNonFormal = runDetectFormalUnderPipefail(script, dir, {
+      EVENT_NAME: "workflow_dispatch",
+    });
+    assert.equal(dispatchOnNonFormal.runTlc, "true");
+
+    runGit(dir, ["read-tree", baseSha]);
+    commitIndexPaths(dir, baseSha, ["scripts/formal/formal-runner-common.mjs"], "touch formal script");
+    assert.equal(
+      runDetectFormalUnderPipefail(script, dir, { EVENT_NAME: "pull_request", PR_BASE_SHA: baseSha }).runTlc,
+      "true",
+    );
+
+    runGit(dir, ["read-tree", baseSha]);
+    commitIndexPaths(dir, baseSha, [".github/workflows/verify.yml"], "touch verify workflow");
+    assert.equal(
+      runDetectFormalUnderPipefail(script, dir, { EVENT_NAME: "pull_request", PR_BASE_SHA: baseSha }).runTlc,
+      "true",
+    );
+
+    runGit(dir, ["read-tree", baseSha]);
+    const seededFormalBase = commitIndexPaths(dir, baseSha, ["formal/RenamedAway.tla"], "seed formal file");
+    execFileSync("git", ["update-index", "--force-remove", "formal/RenamedAway.tla"], { cwd: dir });
+    commitIndexPaths(dir, seededFormalBase, ["docs/RenamedAway.txt"], "move formal file outside formal/");
+    assert.equal(
+      runDetectFormalUnderPipefail(script, dir, { EVENT_NAME: "pull_request", PR_BASE_SHA: seededFormalBase }).runTlc,
+      "true",
+    );
+
+    runGit(dir, ["update-ref", "HEAD", nonFormalHead]);
+    assert.equal(
+      runDetectFormalUnderPipefail(script, dir, { EVENT_NAME: "pull_request", PR_BASE_SHA: "" }).runTlc,
+      "true",
+    );
+    assert.equal(
+      runDetectFormalUnderPipefail(script, dir, {
+        EVENT_NAME: "pull_request",
+        PR_BASE_SHA: "0000000000000000000000000000000000000000",
+      }).runTlc,
+      "true",
+    );
+    assert.equal(
+      runDetectFormalUnderPipefail(script, dir, {
+        EVENT_NAME: "pull_request",
+        PR_BASE_SHA: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      }).runTlc,
+      "true",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CI guard: nightly-deep.yml runs scheduled 03:17 CST deep formal, FC_NUM_RUNS=2000 fuzz, soak, release env guard, and Node 20.19 smoke", () => {
+  const nightlyPath = path.join(ROOT, ".github/workflows/nightly-deep.yml");
+  assert.equal(fs.existsSync(nightlyPath), true, "Expected .github/workflows/nightly-deep.yml to exist");
+  const nightlyYaml = fs.readFileSync(nightlyPath, "utf8");
+
+  assert.match(nightlyYaml, /^on:\s*$[\s\S]*?schedule:\s*\r?\n\s*-\s*cron:\s*["']17 19 \* \* \*["']/m);
+  assert.match(nightlyYaml, /^ {2}workflow_dispatch:\s*$/m);
+  assert.match(nightlyYaml, /^permissions:\s*\r?\n {2}contents:\s*read\s*$/m);
+  assert.doesNotMatch(nightlyYaml, /:\s*write\b/, "nightly-deep.yml must remain strictly read-only");
+
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")) as {
+    scripts?: Record<string, string>;
+  };
+  const formalSlugs = Object.keys(pkgJson.scripts ?? {})
+    .map((key) => /^formal:([a-z0-9-]+)$/.exec(key)?.[1] ?? "")
+    .filter(Boolean)
+    .sort();
+  assert.ok(formalSlugs.length >= 6);
+  for (const slug of formalSlugs) {
+    assert.match(
+      nightlyYaml,
+      new RegExp(`\\bnpm run formal:${slug}\\b`),
+      `nightly-deep.yml missing npm run formal:${slug}`,
+    );
+  }
+
+  assert.match(nightlyYaml, /\bnode scripts\/guard-env\.mjs --release\b/);
+  assert.match(nightlyYaml, /\bnpm run test:fuzz\b/);
+  assert.match(nightlyYaml, /FC_NUM_RUNS:\s*["']2000["']|\bFC_NUM_RUNS=2000\b/);
+  assert.match(nightlyYaml, /#246\b/);
+  assert.match(nightlyYaml, /\bnpm run sim:soak\b/);
+  assert.match(nightlyYaml, /node-version:\s*["']20\.19["']/);
+  assert.match(nightlyYaml, /\bnpm run build:cloud\b/);
+  assert.match(nightlyYaml, /\bnpm run smoke:cloud\b/);
+
+  const referencedTestPaths = [...nightlyYaml.matchAll(/\bpackages\/[A-Za-z0-9_./-]+\.test\.ts\b/g)].map((m) => m[0]);
+  const expectedDeepFuzzPaths = [
+    "packages/shared/src/__tests__/wave1_properties.test.ts",
+    "packages/cloud/src/__tests__/fast_check_invariants.test.ts",
+    "packages/cloud/src/__tests__/stateful_conformance.test.ts",
+    "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts",
+  ];
+  assert.deepEqual(referencedTestPaths, expectedDeepFuzzPaths);
+  for (const relPath of referencedTestPaths) {
+    const absPath = path.join(ROOT, relPath);
+    assert.equal(fs.existsSync(absPath) && fs.statSync(absPath).isFile(), true, `Missing nightly test file: ${relPath}`);
+  }
+});

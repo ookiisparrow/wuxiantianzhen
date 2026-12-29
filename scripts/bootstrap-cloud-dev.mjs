@@ -1,14 +1,4 @@
 #!/usr/bin/env node
-/**
- * Idempotent Cloud Devbox bootstrap and readiness checker for wuxiantianzhen.
- *
- * Converges a fresh or paused cloud VM to full verification parity:
- * 1. Verifies Node >= 22.9 and pnpm availability
- * 2. Unshallows Git clone when shallow (required by TLA+ SYNC_COMMIT ancestry checks)
- * 3. Installs frozen pnpm dependencies and links @wxtz/* workspaces
- * 4. Activates .githooks (core.hooksPath=.githooks)
- * 5. Ensures Java >= 11 and pinned .tools/formal/tla2tools.jar (v1.7.4 SHA-256)
- */
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -152,7 +142,7 @@ export function inspectCloudDevReadiness(rootDir = ROOT, deps = {}) {
       detail: !shallowRes.ok
         ? "unable to inspect git history"
         : isShallow
-          ? "shallow clone detected (breaks TLA+ SYNC_COMMIT ancestry checks)"
+          ? "shallow clone detected (breaks diff-base, release-tag contract-compat, and fix-feedback checks)"
           : "full git history available",
       hint: "Run `git fetch --unshallow origin`",
     },
