@@ -815,4 +815,40 @@ test("Formal engine closes SANY preamble/inline-==== lexing, cfg CONSTRAINT/CHEC
   } finally {
     fs.rmSync(tmpOrder, { recursive: true, force: true });
   }
+
+  type BypassCasesModule = {
+    withSandboxMutations: <T>(
+      sandboxDir: string,
+      mutations: ReadonlyArray<{ kind: string; relPath: string; content?: string }>,
+      fn: () => T,
+    ) => T;
+    withSandboxMutationsAsync: <T>(
+      sandboxDir: string,
+      mutations: ReadonlyArray<{ kind: string; relPath: string; content?: string }>,
+      fn: () => Promise<T>,
+    ) => Promise<T>;
+  };
+  const bypassCasesMod = (await import(pathToFileURL(path.join(AUDIT_DIR, "bypass-range-cases.mjs")).href)) as BypassCasesModule;
+  const tmpBinSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bin-snapshot-"));
+  try {
+    const binDir = path.join(tmpBinSandbox, ".tools/formal");
+    fs.mkdirSync(binDir, { recursive: true });
+    const jarPath = path.join(binDir, "mock.jar");
+    const rawBytes = Buffer.from([0x00, 0xff, 0xfe, 0x80, 0x50, 0x4b, 0x03, 0x04, 0xc3, 0x28]);
+    fs.writeFileSync(jarPath, rawBytes, { mode: 0o755 });
+    const origMode = fs.statSync(jarPath).mode & 0o777;
+    bypassCasesMod.withSandboxMutations(tmpBinSandbox, [{ kind: "remove", relPath: ".tools/formal" }], () => {
+      assert.equal(fs.existsSync(binDir), false);
+    });
+    assert.equal(Buffer.compare(fs.readFileSync(jarPath), rawBytes), 0);
+    assert.equal(fs.statSync(jarPath).mode & 0o777, origMode);
+
+    await bypassCasesMod.withSandboxMutationsAsync(tmpBinSandbox, [{ kind: "remove", relPath: ".tools/formal/mock.jar" }], async () => {
+      assert.equal(fs.existsSync(jarPath), false);
+    });
+    assert.equal(Buffer.compare(fs.readFileSync(jarPath), rawBytes), 0);
+    assert.equal(fs.statSync(jarPath).mode & 0o777, origMode);
+  } finally {
+    fs.rmSync(tmpBinSandbox, { recursive: true, force: true });
+  }
 });

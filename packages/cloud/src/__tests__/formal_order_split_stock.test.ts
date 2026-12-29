@@ -249,7 +249,17 @@ test("OrderSplitStock SKILL.md parity rejects retired SYNC_COMMIT/SYNC_COVERED_S
 test("OrderSplitStock structural drift & SANY: clean passes, missing covered file fails, unlisted sidecar/cross-workspace/bare-dir fails, benign edit passes, TLA corruption fails", async () => {
   const mod = await loadModule();
   const rootDrift = mod.evaluateOrderSplitStockDrift({ rootDir: ROOT });
-  assert.equal(rootDrift.ok, true, `Expected clean drift check on ROOT, errors: ${[...rootDrift.sidecarMismatches, ...rootDrift.cfgValidation.errors, ...rootDrift.sany.errors].join("; ")}`);
+  assert.equal(
+    rootDrift.ok,
+    true,
+    `Expected clean drift check on ROOT, errors: ${[
+      ...rootDrift.sidecarMismatches,
+      ...rootDrift.constantMismatches,
+      ...rootDrift.cfgMismatches,
+      ...rootDrift.cfgValidation.errors,
+      ...rootDrift.sany.errors,
+    ].join("; ")}`,
+  );
 
   const cleanTmp = copyOrderSplitRepoToTempRoot(rootDrift.effectiveCoveredFiles);
   try {
@@ -312,6 +322,17 @@ test("OrderSplitStock structural drift & SANY: clean passes, missing covered fil
       assert.ok(dynRes.sidecarMismatches.some((m) => m.includes("unresolvable dynamic import")));
     } finally {
       fs.writeFileSync(stockPath, origStock, "utf8");
+    }
+
+    const cfgPath = path.join(cleanTmp, "formal/order-split-stock/OrderSplitStock.cfg");
+    const origCfg = fs.readFileSync(cfgPath, "utf8");
+    try {
+      fs.writeFileSync(cfgPath, `${origCfg}\nCHECK_DEADLOCK FALSE\n`, "utf8");
+      const cfgDrift = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipSany: true });
+      assert.equal(cfgDrift.ok, false);
+      assert.ok(cfgDrift.cfgMismatches.some((e) => e.includes("CHECK_DEADLOCK FALSE")));
+    } finally {
+      fs.writeFileSync(cfgPath, origCfg, "utf8");
     }
 
     const tlaPath = path.join(cleanTmp, "formal/order-split-stock/OrderSplitStock.tla");

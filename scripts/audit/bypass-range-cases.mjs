@@ -254,7 +254,7 @@ function snapshotSandboxPath(abs) {
   const lst = fs.lstatSync(abs, { throwIfNoEntry: false });
   if (!lst) return { kind: "missing" };
   if (lst.isSymbolicLink()) return { kind: "symlink", target: fs.readlinkSync(abs) };
-  if (lst.isFile()) return { kind: "file", content: fs.readFileSync(abs, "utf8") };
+  if (lst.isFile()) return { kind: "file", content: fs.readFileSync(abs), mode: lst.mode };
   if (lst.isDirectory()) {
     const entries = fs.readdirSync(abs).map((name) => [name, snapshotSandboxPath(path.join(abs, name))]);
     return { kind: "dir", entries };
@@ -266,7 +266,7 @@ function restoreSandboxSnapshot(abs, prev, sandboxDir) {
   fs.rmSync(abs, { recursive: true, force: true });
   if (prev.kind === "file") {
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, prev.content, "utf8");
+    fs.writeFileSync(abs, prev.content, { mode: prev.mode });
   } else if (prev.kind === "symlink") {
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     const targetExistsDir = (() => {
@@ -284,7 +284,7 @@ function restoreSandboxSnapshot(abs, prev, sandboxDir) {
 }
 
 function readOriginalFileText(abs, prev) {
-  if (prev.kind === "file") return prev.content;
+  if (prev.kind === "file") return prev.content.toString("utf8");
   if (prev.kind === "symlink") {
     try { return fs.readFileSync(abs, "utf8"); } catch { return ""; }
   }
