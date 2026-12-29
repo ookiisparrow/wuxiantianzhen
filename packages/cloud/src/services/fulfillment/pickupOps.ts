@@ -122,7 +122,7 @@ export async function scheduleMpPickupForShipment(
     const isCircuitOpen = outcome.status === "failed" && outcome.retryable;
     const isDefinitiveFail = outcome.status === "failed" && !outcome.retryable;
     const prevAmbiguous = lockedShip.pickupAmbiguousRetryCount ?? 0;
-    const nextRetry = isDefinitiveFail && !hints?.skipRetryIncrementOnError && prevAmbiguous === 0 ? lockedShip.pickupRetryCount + 1 : lockedShip.pickupRetryCount;
+    const nextRetry = isDefinitiveFail && prevAmbiguous === 0 ? lockedShip.pickupRetryCount + 1 : lockedShip.pickupRetryCount;
     const nextAmbiguous = outcome.status === "unknown" ? prevAmbiguous + 1 : prevAmbiguous;
     const holdReason = isCircuitOpen ? undefined
       : isDefinitiveFail && prevAmbiguous > 0

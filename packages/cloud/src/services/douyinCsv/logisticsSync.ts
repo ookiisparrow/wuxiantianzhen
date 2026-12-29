@@ -195,7 +195,7 @@ export async function syncDouyinPackageLogistics(
             aftersaleOrderIds: curPkg.aftersaleOrderIds?.length ? curPkg.aftersaleOrderIds : curPkg.externalOrderIds,
             aftersaleRequestedAt: curPkg.aftersaleRequestedAt ?? now,
             aftersaleNote: `已取消包裹收到抖店活跃运单 ${cleanTracking}，已置为待撤件/拦截告警，请立即处理`,
-          }, now, `取消包裹更新告警状态并发冲突 (${packageId})`);
+          }, now, `取消包裹更新告警状态并发冲突 (${effPkgId})`);
           return {
             ...noopTx(effPkgId, curPkg, curShip ?? undefined),
             cancelledLiveTrackAlert: { trackingNo: cleanTracking, pkgStatus: curPkg.status, weaverId: curPkg.assignedWeaverId, phantomStockShortage },
@@ -213,13 +213,13 @@ export async function syncDouyinPackageLogistics(
         if (hasRealPickup && (curPkg.status === "ready_to_ship" || (curPkg.status === "manual_hold" && curShip?.status === "pickup_scheduled"))) {
           const effectivePickupMs = pickedUpAtMs ?? signedAtMs ?? now;
           const shipAftersalePatch = escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", PICKUP_NOTE);
-          curPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "shipped", { shippedAt: effectivePickupMs, ...shipAftersalePatch }, now, `包裹揽收流转并发冲突 (${packageId})`);
+          curPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "shipped", { shippedAt: effectivePickupMs, ...shipAftersalePatch }, now, `包裹揽收流转并发冲突 (${effPkgId})`);
           shippedMoved = true;
           curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, { targetStatus: "in_transit", createIfMissing: true, overwriteTracking: true, pickedUpAt: effectivePickupMs })).ship;
         }
         if (signedAtMs && curPkg.status === "shipped") {
           const signAftersalePatch = escalateAftersaleOnLogisticsAdvance(curPkg, "signed", SIGN_NOTE);
-          curPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "signed", { signedAt: signedAtMs, settleEligibleAt: signedAtMs + 7 * DAY_MS, ...signAftersalePatch }, now, `包裹签收流转并发冲突 (${packageId})`);
+          curPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "signed", { signedAt: signedAtMs, settleEligibleAt: signedAtMs + 7 * DAY_MS, ...signAftersalePatch }, now, `包裹签收流转并发冲突 (${effPkgId})`);
           signedMoved = true;
           if (curShip && curShip.status !== "signed") {
             const { commonPatch } = computeShipmentPatch(curShip, meta, true, "signed");
@@ -234,9 +234,9 @@ export async function syncDouyinPackageLogistics(
         }
         if (shippedMoved || signedMoved) await accruePackageYarnOnShippedTx(tx, curPkg, now);
         if (curPkg.status === "shipped" && (curPkg.aftersaleState === "cancel_pickup_pending" || curPkg.aftersaleState === "pending_review")) {
-          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", PICKUP_NOTE), now, `包裹售后升格并发冲突 (${packageId})`);
+          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", PICKUP_NOTE), now, `包裹售后升格并发冲突 (${effPkgId})`);
         } else if (curPkg.status === "signed" && (curPkg.aftersaleState === "cancel_pickup_pending" || curPkg.aftersaleState === "pending_review" || curPkg.aftersaleState === "in_transit_intercept")) {
-          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "signed", SIGN_NOTE), now, `包裹售后升格并发冲突 (${packageId})`);
+          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "signed", SIGN_NOTE), now, `包裹售后升格并发冲突 (${effPkgId})`);
         }
         if (!pickupScheduledMoved && !shippedMoved && !signedMoved && hasMeta && (curPkg.status === "ready_to_ship" || curPkg.status === "shipped" || curPkg.status === "signed")) {
           curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, { overwriteTracking: false })).ship;

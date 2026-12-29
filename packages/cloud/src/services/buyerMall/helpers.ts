@@ -441,10 +441,17 @@ export function partitionPackageForPartialReturn(
 
 export async function cancelScheduledMpPickupForRefund(
   db: DbAdapter, pkg: OrderPackageDoc, logisticsPort: Pick<LogisticsPort, "cancelPickup"> | undefined, now: number,
+  trigger?: RefundDoc["trigger"],
 ): Promise<void> {
   if ((pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") || !logisticsPort) return;
-  const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
-  if (!ship || ship.status !== "pickup_scheduled" || !ship.kuaidi100TaskId) return;
+  const [freshPkg, ship] = await Promise.all([
+    db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+    db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
+  ]);
+  if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+  if (trigger) assertRefundTriggerAllowed(trigger, freshPkg.status);
+  if (freshPkg.channel !== "mp_wechat" || (freshPkg.status !== "ready_to_ship" && freshPkg.status !== "manual_hold")) return;
+  if (!ship || ship.status !== "pickup_scheduled" || !ship.kuaidi100TaskId || ship.fulfillMode !== "kuaidi100_pickup") return;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await logisticsPort.cancelPickup(ship.kuaidi100TaskId, "buyer_refund_requested_auto_cancel", ship.kuaidi100OrderId, "platform_prepaid");
@@ -454,7 +461,13 @@ export async function cancelScheduledMpPickupForRefund(
       await new Promise((r) => setTimeout(r, 100));
     }
   }
-  const freshShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
+  const [freshShip, freshPkgAfter] = await Promise.all([
+    db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id),
+    db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+  ]);
+  if (!freshPkgAfter || (freshPkgAfter.status !== "ready_to_ship" && freshPkgAfter.status !== "manual_hold")) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件期间包裹状态并发变更，请刷新后重试");
+  }
   const reset = freshShip && freshShip.status === "pickup_scheduled" && freshShip.kuaidi100TaskId === ship.kuaidi100TaskId
     ? await transitionDoc(db, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", (cur) => ({
         ...CLEAR_SCHEDULED_SHIPMENT_FIELDS,
@@ -516,7 +529,7 @@ export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit:
     unpaidPayIds.length > 0 ? getManyByIds<PaymentDoc>(db, COLLECTIONS.PAYMENTS, unpaidPayIds) : Promise.resolve(new Map<string, PaymentDoc>()),
   ]);
   const pkgByOrderId = new Map<string, OrderPackageDoc>(), latestRefundByOrderId = new Map<string, RefundDoc>();
-  for (const pkg of pkgs) if (pkg.channel === "mp_wechat") for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
+  for (const pkg of pkgs) if (pkg.channel === "mp_wechat" && Array.isArray(pkg.orderIds)) for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
   const relevantPkgs = [...new Set(pkgByOrderId.values())];
   const relevantPkgIds = relevantPkgs.map((p) => p._id);
   const weaverIds = [...new Set(relevantPkgs.map((p) => p.assignedWeaverId).filter((id): id is NonNullable<OrderPackageDoc["assignedWeaverId"]> => Boolean(id)))];
@@ -524,7 +537,7 @@ export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit:
     relevantPkgIds.length > 0 ? getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, relevantPkgIds.map((id) => shipmentId(id))) : Promise.resolve(new Map<string, ShipmentDoc>()),
     weaverIds.length > 0 ? getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : Promise.resolve(new Map<string, UserDoc>()),
   ]);
-  for (const r of refunds) { const prev = latestRefundByOrderId.get(r.orderId); if (!prev || r.createdAt > prev.createdAt) latestRefundByOrderId.set(r.orderId, r); }
+  for (const r of refunds) if (r.channel === "mp_wechat") { const prev = latestRefundByOrderId.get(r.orderId); if (!prev || r.createdAt > prev.createdAt) latestRefundByOrderId.set(r.orderId, r); }
   return orders.map((order) => {
     const pkg = pkgByOrderId.get(order._id), ship = pkg ? shipMap.get(shipmentId(pkg._id)) : undefined, latestRef = latestRefundByOrderId.get(order._id);
     const weaverProj = pkg?.assignedWeaverId ? projectDoubleBlindWeaverIdentity(weaverMap.get(pkg.assignedWeaverId)) : {};

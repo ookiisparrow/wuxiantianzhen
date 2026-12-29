@@ -72,12 +72,14 @@ export function isStaleCourierCallback(
   ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount" | "pickupGenerationOffset" | "anomalyTypes" | "trackingNo" | "voidedTrackingNos">,
   params: { thirdOrderId?: string; taskId?: string; orderId?: string; trackingNo?: string; state: string },
 ): boolean {
-  if (ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed")) return false;
+  const cbGen = parsePickupGeneration(params.thirdOrderId);
+  if (ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed")) {
+    return cbGen !== undefined && cbGen < (ship.pickupGenerationOffset ?? 0);
+  }
   if (isVoidedTrackingNo(ship, params.trackingNo)) return true;
   if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) return true;
   if (params.orderId && ship.kuaidi100OrderId && params.orderId !== ship.kuaidi100OrderId) return true;
   const curGen = getPickupGeneration(ship);
-  const cbGen = parsePickupGeneration(params.thirdOrderId);
   if (cbGen !== undefined && cbGen !== curGen) {
     const isReconciledTaskMatch =
       cbGen < curGen &&
@@ -388,6 +390,9 @@ function buildTerminalPackageCleanupPatch(
 }
 export async function reversePackageInTx(tx: TxDbAdapter, pkg: OrderPackageDoc, opts: ReversePackageInTxOptions) {
   assertTxAdapter(tx, "reversePackageInTx");
+  if (opts.toStatus === "cancelled_full" && !opts.releaseStock && (pkg.reservedStockDocId || pkg.isReadyStockReuse)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "cancelled_full 持有库存预占指针时必须显式传入 releaseStock", { packageId: pkg._id });
+  }
   if (opts.refundOrderIds?.length) {
     const owned = new Set(pkg.orderIds);
     for (const oid of opts.refundOrderIds) if (!owned.has(oid)) throw new AppError(ERROR_CODES.FORBIDDEN, "逆向取消拒绝跨包裹修改订单状态", { packageId: pkg._id, orderId: oid });
@@ -457,6 +462,9 @@ async function releaseDetachedOrderStockTx(
 }
 export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: OrderPackageDoc, slice: PartialSplitSlice, opts: SplitPackageForPartialReturnOptions) {
   assertTxAdapter(tx, "splitPackageForPartialReturnTx");
+  if (opts.splitStatus === "cancelled_full" && !opts.releaseDetachedStock && (pkg.reservedStockDocId || pkg.isReadyStockReuse)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "cancelled_full 拆包持有库存预占指针时必须显式传入 releaseDetachedStock", { packageId: pkg._id });
+  }
   if (TERMINAL_PACKAGE_STATUSES.has(pkg.status) || !canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, opts.splitStatus)) {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态 (${pkg.status}) 不可按 ${opts.splitStatus} 部分退拆包`, { packageId: pkg._id, status: pkg.status, splitStatus: opts.splitStatus });
   }

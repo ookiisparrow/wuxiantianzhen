@@ -58,30 +58,49 @@ export async function sweepOverdueMpPickups(
     return { checkedCount: 0, reshippedCount: 0, escalatedCount: 0, skippedCount: 0 };
   }
   const cutoff = nowUtcMs - (opts.overdueMs ?? OVERDUE_MP_PICKUP_MS);
-  const overdueShips = await db.findWhere<ShipmentDoc>(
-    COLLECTIONS.SHIPMENTS,
-    { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled" },
-    (s) => !s.pickedUpAt && (s.pickupScheduledAt ?? s.updatedAt) <= cutoff && (s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT,
-    { orderBy: { field: "updatedAt", direction: "asc" }, limit: Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT)) },
-  );
-  if (overdueShips.length === 0) return { checkedCount: 0, reshippedCount: 0, escalatedCount: 0, skippedCount: 0 };
-  const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, overdueShips.map((s) => s.packageId));
-  let reshippedCount = 0, escalatedCount = 0, skippedCount = 0;
-  const faultTracker = new BatchSystemicFaultTracker();
-  await runBounded(overdueShips, 4, async (ship) => {
-    const pkg = pkgMap.get(ship.packageId);
-    if (!pkg || pkg.channel !== "mp_wechat" || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg)) {
-      skippedCount++;
-      return;
+  const targetLimit = Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT));
+  const pageSize = Math.max(targetLimit, SWEEP_BATCH_LIMIT);
+  const maxScan = Math.min(Math.max(targetLimit * 5, 200), 1000);
+  const eligible: Array<{ ship: ShipmentDoc; weaverId: NonNullable<OrderPackageDoc["assignedWeaverId"]> }> = [];
+  const seenShipIds = new Set<string>();
+  let cursorUpdatedAt: number | undefined, totalScanned = 0, checkedCount = 0, reshippedCount = 0, escalatedCount = 0, skippedCount = 0;
+  while (totalScanned < maxScan && eligible.length < targetLimit) {
+    const page = await db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", ...(cursorUpdatedAt !== undefined ? { updatedAt: { $gte: cursorUpdatedAt } } : {}) },
+      (s) => !s.pickedUpAt && (s.pickupScheduledAt ?? s.updatedAt) <= cutoff && (s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT,
+      { orderBy: { field: "updatedAt", direction: "asc" }, limit: pageSize },
+    );
+    const freshBatch = page.filter((s) => !seenShipIds.has(s._id));
+    if (freshBatch.length === 0) break;
+    for (const s of freshBatch) seenShipIds.add(s._id);
+    totalScanned += freshBatch.length;
+    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, freshBatch.map((s) => s.packageId));
+    for (const ship of freshBatch) {
+      checkedCount++;
+      const pkg = pkgMap.get(ship.packageId);
+      if (!pkg || pkg.channel !== "mp_wechat" || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg)) {
+        skippedCount++;
+        continue;
+      }
+      eligible.push({ ship, weaverId: pkg.assignedWeaverId });
+      if (eligible.length >= targetLimit) break;
     }
-    const weaverId = pkg.assignedWeaverId;
+    if (page.length < pageSize) break;
+    const lastUpdatedAt = page[page.length - 1]!.updatedAt;
+    cursorUpdatedAt = lastUpdatedAt === cursorUpdatedAt || page[0]!.updatedAt === lastUpdatedAt ? lastUpdatedAt + 1 : lastUpdatedAt;
+  }
+  if (eligible.length === 0) return { checkedCount, reshippedCount, escalatedCount, skippedCount };
+  const faultTracker = new BatchSystemicFaultTracker();
+  await runBounded(eligible, 4, async ({ ship, weaverId }) => {
+    const pkgId = ship.packageId;
     const step = await runQuarantinedEntityStep(
       {
-        db, service: "fulfillment_sweep", operation: "overdue_mp_pickup_reship", entityId: pkg._id, packageId: pkg._id, nowUtcMs, tracker: faultTracker,
-        onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkg._id, reason, nowUtcMs),
+        db, service: "fulfillment_sweep", operation: "overdue_mp_pickup_reship", entityId: pkgId, packageId: pkgId, nowUtcMs, tracker: faultTracker,
+        onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkgId, reason, nowUtcMs),
       },
       () => weaverReportCourierNoShow(db, {
-        packageId: pkg._id,
+        packageId: pkgId,
         weaverId,
         reason: "超过6小时未揽收自动换约快递100上门",
         logisticsPort,
@@ -92,5 +111,5 @@ export async function sweepOverdueMpPickups(
     else if (step.value.mode === "auto_reship_queued") reshippedCount++;
     else escalatedCount++;
   });
-  return { checkedCount: overdueShips.length, reshippedCount, escalatedCount, skippedCount };
+  return { checkedCount, reshippedCount, escalatedCount, skippedCount };
 }

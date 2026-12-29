@@ -636,3 +636,102 @@ test("BP11-06 (#121): handleKuaidi100Webhook pickup_failed/cancelled isolates no
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_121_self")))?.trackingNo, "SF_121_SELF");
 });
 
+test("BP12-D3 (#204): settled_fee uploaded-track & 0-cost, metadata guards, post-reseal cancelled _r0, and definitive rebook retry increment", async () => {
+  const db = new InMemoryDb();
+  await db.insert(COLLECTIONS.USERS, mkWeaver("u_w", { pool: "mp", defaultSendAddrId: asAddressId("a_s") }));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("a_s", "u_w", "weaver_send"));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("a_r", "u_b", "buyer_recv"));
+
+  // 1) Post-pickup settled_fee refuses to replace/void already-uploaded trackingNo and handles shippingCostFen=0
+  await seedPickupPkg(db, "pkg_204_fee_up", {
+    status: "pickup_scheduled", trackingNo: asTrackingNo("KD_UP_OLD"), carrierCode: "zhongtong",
+  });
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_fee_up", thirdOrderId: "pkg_204_fee_up_r0", taskId: "t0", orderId: "o0",
+    state: "picked_up", trackingNo: "KD_UP_OLD", carrierCode: "zhongtong", shippingCostFen: 800, nowUtcMs: T0 + 20,
+  });
+  const pickedShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_fee_up")))!;
+  await casPatchDoc(db, COLLECTIONS.SHIPMENTS, pickedShip, { wxShippingSyncStatus: "uploaded", labelVerifiedAt: T0 + 10 }, T0 + 30);
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_fee_up", thirdOrderId: "pkg_204_fee_up_r0", taskId: "t0", orderId: "o0",
+    state: "settled_fee", trackingNo: "KD_UP_NEW", carrierCode: "yuantong", shippingCostFen: 0, nowUtcMs: T0 + 100,
+  });
+  const feeUpShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_fee_up"));
+  assert.equal(feeUpShip?.trackingNo, "KD_UP_OLD");
+  assert.equal(feeUpShip?.voidedTrackingNos, undefined);
+  assert.equal(feeUpShip?.carrierCode, "zhongtong");
+  assert.equal(feeUpShip?.labelVerifiedAt, T0 + 10);
+  assert.equal(feeUpShip?.shippingCostFen, asFen(0));
+  assert.equal(feeUpShip?.shipFeeLedgerNetFen, asFen(0));
+  const signAfterFee = await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_fee_up", thirdOrderId: "pkg_204_fee_up_r0", taskId: "t0", orderId: "o0",
+    state: "signed", trackingNo: "KD_UP_OLD", nowUtcMs: T0 + 200,
+  });
+  assert.equal(signAfterFee.shipmentStatus, "signed");
+
+  // 2) Default metadata branch isolates non-MP / non-kuaidi100_pickup and blocks resealed omitted thirdOrderId
+  await seedPickupPkg(db, "pkg_204_dy_meta", {
+    status: "pickup_scheduled", trackingNo: asTrackingNo("DY_META_KEEP"), carrierCode: "zhongtong", kuaidi100TaskId: "t_dy_m",
+  }, { channel: "douyin_online", poolTarget: "live", externalOrderIds: ["DY_204_M"] });
+  assert.equal((await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_dy_meta", taskId: "t_dy_m", state: "in_progress", trackingNo: "DY_META_CLOBBER", nowUtcMs: T0 + 210,
+  })).handled, false);
+  const dyMetaShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_dy_meta"));
+  assert.equal(dyMetaShip?.trackingNo, "DY_META_KEEP");
+  assert.equal(dyMetaShip?.voidedTrackingNos, undefined);
+
+  await seedPickupPkg(db, "pkg_204_self_meta", {
+    fulfillMode: "weaver_self_ship", status: "pickup_scheduled", trackingNo: asTrackingNo("SF_META_KEEP"), kuaidi100TaskId: "t_self_m",
+  });
+  assert.equal((await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_self_meta", taskId: "t_self_m", state: "in_progress", trackingNo: "SF_META_CLOBBER", nowUtcMs: T0 + 220,
+  })).handled, false);
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_self_meta")))?.trackingNo, "SF_META_KEEP");
+
+  await seedPickupPkg(db, "pkg_204_reseal_meta", {
+    status: "ready_to_ship", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined,
+    pickupGenerationOffset: 4, pickupRetryCount: 0,
+  });
+  assert.equal((await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_reseal_meta", taskId: "t_old_pre_reseal", state: "in_progress", nowUtcMs: T0 + 230,
+  })).handled, false);
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_reseal_meta")))?.status, "ready_to_ship");
+
+  // 3) Post-reseal cancelled shipment rejects pre-reseal _r0 picked_up while still reconciling current epoch _r4
+  await seedPickupPkg(db, "pkg_204_can_epoch", {
+    status: "cancelled", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined,
+    pickupGenerationOffset: 4, pickupRetryCount: 3,
+  });
+  assert.equal((await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_can_epoch", thirdOrderId: "pkg_204_can_epoch_r0", taskId: "t0", state: "picked_up", nowUtcMs: T0 + 240,
+  })).handled, false);
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_can_epoch")))?.status, "cancelled");
+  assert.equal((await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_can_epoch", thirdOrderId: "pkg_204_can_epoch_r4", taskId: "t4", state: "picked_up", nowUtcMs: T0 + 250,
+  })).shipmentStatus, "in_transit");
+
+  // 4) Definitive failure during immediate rebook (skipRetryIncrementOnError: true) still increments retry so next sweep uses _r2 not duplicate _r1
+  await seedPickupPkg(db, "pkg_204_rebook_def");
+  const sentIds: string[] = [];
+  const defFailPort = createKuaidi100LogisticsPort(
+    { key: "K_204", secret: "S_204", callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "SALT_204" },
+    {
+      fetchImpl: async (_u, init) => {
+        const param = JSON.parse(new URLSearchParams(String(init?.body ?? "")).get("param") ?? "{}");
+        sentIds.push(param.thirdOrderId ?? "");
+        return makeJsonResponse({ result: false, returnCode: "400", message: "地址不支持" });
+      },
+    },
+  );
+  const failRes = await handleKuaidi100Webhook(db, {
+    packageId: "pkg_204_rebook_def", thirdOrderId: "pkg_204_rebook_def_r0", taskId: "t0", orderId: "o0",
+    state: "pickup_failed", logisticsPort: defFailPort, nowUtcMs: T0 + 300,
+  });
+  assert.equal(failRes.retries, 2);
+  const retryShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_204_rebook_def"));
+  assert.equal(retryShip?.pickupRetryCount, 2);
+  const nextRes = await scheduleMpPickupForShipment(db, "pkg_204_rebook_def", defFailPort, T0 + 400);
+  assert.equal(nextRes.movedToManualHold, true);
+  assert.deepEqual(sentIds, ["pkg_204_rebook_def_r1", "pkg_204_rebook_def_r2"]);
+});
+

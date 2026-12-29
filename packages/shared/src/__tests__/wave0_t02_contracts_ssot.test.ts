@@ -181,3 +181,16 @@ test("T02-4: CLOUD_ACTION_META and all registered action contracts remain intact
     assert.equal(typeof entry.readOnly, "boolean", `Missing readOnly boolean on CLOUD_ACTION_META[${key}]`);
   }
 });
+
+test("T02-5: mp-buyer sharedPrimitives exports frozen BUYER_REFUND_TRIGGERS matching @wxtz/shared SSOT", async () => {
+  const mpBuyerPrimPath = path.join(ROOT, "packages/mp-buyer/utils/sharedPrimitives.ts");
+  assert.equal(fs.existsSync(mpBuyerPrimPath), true, "packages/mp-buyer/utils/sharedPrimitives.ts must exist");
+  const mpBuyerPrimMod = (await import(pathToFileURL(mpBuyerPrimPath).href)) as Record<string, unknown>;
+  assert.equal(Array.isArray(mpBuyerPrimMod.BUYER_REFUND_TRIGGERS), true);
+  assert.equal(Object.isFrozen(mpBuyerPrimMod.BUYER_REFUND_TRIGGERS), true);
+  assert.deepEqual(
+    [...(mpBuyerPrimMod.BUYER_REFUND_TRIGGERS as unknown[])],
+    [...sharedNamespace.BUYER_REFUND_TRIGGERS],
+  );
+});
+
