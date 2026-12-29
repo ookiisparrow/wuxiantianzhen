@@ -434,7 +434,7 @@ test("resolveCandidatePrNumbers accepts success/failure workflow_run, skips fork
         head_sha: BASE_SHA,
         head_branch: "main",
         head_repository: { full_name: OWNER_REPO },
-        pull_requests: [],
+        pull_requests: [{ number: 499, head: { sha: HEAD_SHA } }],
       },
     },
     execGh: () => {

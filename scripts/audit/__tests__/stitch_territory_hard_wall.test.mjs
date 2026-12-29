@@ -642,6 +642,50 @@ test("Gate 0 rejects 120000 Git symlinks and handles missing entry.patch via loc
     const hitRules = new Set(dirtyFallback.violations.map((v) => v.rule));
     assert.ok(hitRules.has("forbidden-lint-suppression"));
     assert.ok(hitRules.has("forbidden-ts-suppression"));
+
+    const pureRenameZeroLines = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: dirtyHead,
+      title: "refactor(admin): pure zero-line rename",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/pure-rename",
+      files: [
+        {
+          filename: "packages/admin/src/views/clean.js",
+          previous_filename: "packages/admin/src/views/oldClean.js",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          patch: "",
+        },
+      ],
+      config,
+    });
+    assert.equal(pureRenameZeroLines.ok, true, JSON.stringify(pureRenameZeroLines));
+
+    git("checkout", "-b", "stitch/bracket-path", baseSha);
+    fs.writeFileSync(path.join(tmpDir, "packages/admin/src/views/[id].js"), "export const routeId = 1;\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "add bracket filename");
+    const bracketHead = git("rev-parse", "HEAD");
+    const bracketFallback = evaluateStitchTerritoryDiff({
+      rootDir: tmpDir,
+      headSha: bracketHead,
+      title: "feat(admin): bracket route view",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/bracket-path",
+      files: [
+        {
+          filename: "packages/admin/src/views/[id].js",
+          status: "added",
+          additions: 1,
+          deletions: 0,
+          patch: "",
+        },
+      ],
+      config,
+    });
+    assert.equal(bracketFallback.ok, true, JSON.stringify(bracketFallback));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

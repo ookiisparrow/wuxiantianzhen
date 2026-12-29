@@ -451,6 +451,17 @@ export function resolveCandidatePrNumbers({
         skipReason: `触发事件为 ${String(wfRun.event)}（非 pull_request/pull_request_target/workflow_run），跳过`,
       };
     }
+    if (isIndirectPrEvent) {
+      const wfName = String(wfRun.name ?? "").trim();
+      if (wfName && wfName !== "AI PR Review") {
+        return {
+          ok: true,
+          prNumbers: [],
+          headShaByPr: {},
+          skipReason: `间接触发工作流 ${wfName} 非 AI PR Review，跳过自动合入扫描`,
+        };
+      }
+    }
     const headRepoFull = String(wfRun.head_repository?.full_name ?? "").trim();
     if (!headRepoFull || headRepoFull.toLowerCase() !== ownerRepo.toLowerCase()) {
       return {
@@ -486,15 +497,6 @@ export function resolveCandidatePrNumbers({
     }
 
     if (isIndirectPrEvent && (!headBranch || headBranch === defaultBranch)) {
-      const wfName = String(wfRun.name ?? "").trim();
-      if (wfName && wfName !== "AI PR Review") {
-        return {
-          ok: true,
-          prNumbers: [],
-          headShaByPr: {},
-          skipReason: `间接触发工作流 ${wfName} 非 AI PR Review，跳过全量扫描`,
-        };
-      }
       const baseQuery = `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`;
       const basePulls = flattenPaginatedArray(
         parseJsonOrFail(execGh(["api", "--paginate", "--slurp", baseQuery]), "open pulls by base"),
@@ -1159,8 +1161,6 @@ function main() {
         (p) => Number(p?.number) === Number(prNum) && FULL_SHA_RE.test(String(p?.head?.sha ?? "").trim()),
       );
       if (matched) return String(matched.head.sha).trim();
-      const pinned = String(candidateRes.headShaByPr?.[prNum] ?? "").trim();
-      if (FULL_SHA_RE.test(pinned)) return pinned;
       const wfBranch = String(wfRun.head_branch ?? "").trim();
       return wfBranch && wfBranch !== defaultBranch ? String(wfRun.head_sha ?? "").trim() : "";
     }

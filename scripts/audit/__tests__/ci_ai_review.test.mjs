@@ -215,7 +215,7 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
     /-\s*Verify\b/,
     /-\s*requested\b/,
     /github\.event_name\s*==\s*'workflow_run'\s*&&\s*github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*&&\s*github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
-    /github\.event_name\s*==\s*'issue_comment'\s*&&\s*github\.event\.issue\.pull_request\s*&&\s*github\.event\.comment\.author_association\s*==\s*'OWNER'\s*&&\s*\(startsWith\(github\.event\.comment\.body,\s*'\/wxtz-arbitrate'\)\s*\|\|\s*contains\(github\.event\.comment\.body,\s*fromJSON\('"\\n\/wxtz-arbitrate"'\)\)\)/,
+    /github\.event_name\s*==\s*'issue_comment'\s*&&\s*github\.event\.issue\.pull_request\s*&&\s*github\.event\.comment\.author_association\s*==\s*'OWNER'\s*&&\s*contains\(github\.event\.comment\.body,\s*'\/wxtz-arbitrate'\)/,
     /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.workflow_run\.head_branch\s*\|\|\s*github\.event\.issue\.number\s*\|\|\s*github\.event\.pull_request\.number\s*\|\|\s*github\.run_id\s*\}\}/,
     /cancel-in-progress:\s*\$\{\{\s*github\.event_name\s*!=\s*'issue_comment'\s*\}\}/,
     /contents:\s*read/,
@@ -444,9 +444,10 @@ test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + 
     assert.equal(issueCommentOk.outputs.skip_no_pr, "false");
     assert.equal(issueCommentOk.outputs.pr_number, "272");
     assert.equal(issueCommentOk.outputs.check_run_id, "54321");
+    assert.equal(issueCommentOk.outputs.prior_conclusion, "failure");
     assert.equal(issueCommentOk.outputs.expected_state_sha256, "f".repeat(64));
     assert.equal(issueCommentOk.createdChecks.length, 0);
-    assert.equal(issueCommentOk.updatedChecks.length, 1);
+    assert.equal(issueCommentOk.updatedChecks.length, 0);
   } finally {
     if (prevCommentsPath === undefined) delete process.env.COMMENTS_PATH;
     else process.env.COMMENTS_PATH = prevCommentsPath;
@@ -1153,6 +1154,17 @@ test("deterministic findingId, HTML-safe embedded state, and /wxtz-arbitrate zer
     assert.match(finalComment, /#### Owner Arbitrations/);
     assert.match(finalComment, new RegExp(fid1));
     assert.match(finalComment, new RegExp(fid2));
+
+    const truncatedVerdict = mod.applyOwnerArbitrationsToVerdict(
+      {
+        ...initialVerdict,
+        meta: { ...initialVerdict.meta, truncatedBytes: 128 },
+      },
+      mod.evaluateOwnerArbitrationComments(fullComments, { headSha, rootDir: dir }),
+    );
+    assert.equal(Array.isArray(truncatedVerdict.arbitrations), true);
+    assert.equal(truncatedVerdict.arbitrations.length, 2);
+    assert.equal(Array.isArray(truncatedVerdict.rejectedArbitrations), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

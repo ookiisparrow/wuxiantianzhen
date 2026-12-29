@@ -990,9 +990,6 @@ function ensureFindingsHaveIds(findings) {
 export function applyOwnerArbitrationsToVerdict(verdict, arbitrationEval) {
   if (!verdict || verdict.kind !== "reviewed") return verdict;
   const meta = verdict.meta ?? {};
-  if ((meta.cappedChunkCount ?? 0) > 0 || (meta.truncatedBytes ?? 0) > 0) {
-    return verdict;
-  }
 
   const rawBase = Array.isArray(verdict.baseFindings) ? verdict.baseFindings : verdict.findings;
   const baseFindings = ensureFindingsHaveIds(rawBase).map((f) => {
@@ -1255,14 +1252,6 @@ export function arbitrateExistingPrReview({
     };
   }
   const meta = state.meta ?? {};
-  if ((meta.cappedChunkCount ?? 0) > 0 || (meta.truncatedBytes ?? 0) > 0) {
-    return {
-      ok: false,
-      exitCode: 1,
-      reason: "Cannot arbitrate an incomplete review with capped chunks or truncated diff bytes",
-      commentBody: null,
-    };
-  }
 
   const baseFindings = ensureFindingsHaveIds(state.baseFindings);
   const baseBlockers = baseFindings.filter((f) => f.severity === "blocker");

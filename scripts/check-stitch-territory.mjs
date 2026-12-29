@@ -141,15 +141,21 @@ function readGitTreeEntryAtCommit(rootDir, headSha, relPath) {
   if (!rootDir || !headSha || !relPath || !FULL_OR_SHORT_HEX_SHA_RE.test(String(headSha))) {
     return { found: false };
   }
-  const lsProc = spawnSync("git", ["-c", "core.quotepath=false", "ls-tree", String(headSha), "--", relPath], {
-    cwd: rootDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const lsProc = spawnSync(
+    "git",
+    ["-c", "core.quotepath=false", "ls-tree", "-z", String(headSha), "--", `:(literal)${relPath}`],
+    {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
   if (lsProc.status !== 0) return { found: false };
-  const firstLine = String(lsProc.stdout ?? "").trim().split(/\r?\n/)[0] ?? "";
-  const m = /^([0-7]{6})\s+(blob|tree|commit)\s+([0-9a-f]+)\t/.exec(firstLine);
-  if (!m) return { found: false };
+  const rawOut = String(lsProc.stdout ?? "");
+  const nulIdx = rawOut.indexOf("\0");
+  const firstEntry = nulIdx >= 0 ? rawOut.slice(0, nulIdx) : rawOut.trim();
+  const m = /^([0-7]{6})\s+(blob|tree|commit)\s+([0-9a-f]+)\t([\s\S]+)$/.exec(firstEntry);
+  if (!m || m[4] !== relPath) return { found: false };
   const [, mode, objType, blobSha] = m;
   if (mode === "120000") {
     return { found: true, mode, objType, isSymlink: true };
@@ -314,23 +320,31 @@ export function evaluateStitchTerritoryDiff({
         pushViolation(displayPath, hit.rule, hit.detail);
       }
     } else if (!isRemoved && !isSymlink && !isBinaryStat) {
-      const blobInfo = treeEntry ?? (rootDir && headSha && filename ? readGitTreeEntryAtCommit(rootDir, headSha, filename) : { found: false });
-      if (blobInfo.found && !blobInfo.isSymlink) {
-        if (blobInfo.isBinary) {
-          pushViolation(displayPath, "binary-file-disallowed", "禁止提交二进制文件");
-        } else {
-          for (const hit of scanForbiddenStitchLines(blobInfo.text)) {
-            pushViolation(displayPath, hit.rule, hit.detail);
+      const hasZeroAddedOrDeletedLines =
+        entry?.additions === 0 &&
+        entry?.deletions === 0 &&
+        statusLower !== "added" &&
+        statusLower !== "a";
+      if (!hasZeroAddedOrDeletedLines) {
+        const blobInfo =
+          treeEntry ?? (rootDir && headSha && filename ? readGitTreeEntryAtCommit(rootDir, headSha, filename) : { found: false });
+        if (blobInfo.found && !blobInfo.isSymlink) {
+          if (blobInfo.isBinary) {
+            pushViolation(displayPath, "binary-file-disallowed", "禁止提交二进制文件");
+          } else {
+            for (const hit of scanForbiddenStitchLines(blobInfo.text)) {
+              pushViolation(displayPath, hit.rule, hit.detail);
+            }
           }
-        }
-      } else {
-        const explicitZeroEmpty = entry?.size === 0 && Number(entry?.additions) === 0 && Number(entry?.deletions) === 0;
-        if (!explicitZeroEmpty) {
-          pushViolation(
-            displayPath,
-            "missing-patch-fail-closed",
-            "缺少 entry.patch 且无法从本地 Git blob 回退扫描禁用标记，按 fail-closed 拒绝",
-          );
+        } else {
+          const explicitZeroEmpty = entry?.size === 0 && Number(entry?.additions) === 0 && Number(entry?.deletions) === 0;
+          if (!explicitZeroEmpty) {
+            pushViolation(
+              displayPath,
+              "missing-patch-fail-closed",
+              "缺少 entry.patch 且无法从本地 Git blob 回退扫描禁用标记，按 fail-closed 拒绝",
+            );
+          }
         }
       }
     }

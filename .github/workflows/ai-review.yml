@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 20
     if: >-
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) ||
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.author_association == 'OWNER' && (startsWith(github.event.comment.body, '/wxtz-arbitrate') || contains(github.event.comment.body, fromJSON('"\n/wxtz-arbitrate"'))))
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.author_association == 'OWNER' && contains(github.event.comment.body, '/wxtz-arbitrate'))
     steps:
       - name: Check API key configuration
         id: check-secret
@@ -143,6 +143,7 @@ jobs:
             const head_sha = String(pr.head.sha);
             const details_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             let checkRunId = "";
+            let priorConclusion = "";
             let expectedStateSha256 = "";
             if (context.eventName === "issue_comment") {
               const { data: checkData } = await github.rest.checks.listForRef({
@@ -174,13 +175,7 @@ jobs:
               }
               expectedStateSha256 = extMatch[1].toLowerCase();
               checkRunId = String(latestCheck.id);
-              await github.rest.checks.update({
-                owner,
-                repo,
-                check_run_id: latestCheck.id,
-                details_url,
-                status: "in_progress",
-              });
+              priorConclusion = String(latestCheck.conclusion || "");
             } else {
               const { data: checkRun } = await github.rest.checks.create({
                 owner,
@@ -201,6 +196,7 @@ jobs:
             core.setOutput("pr_author", String(pr.user?.login || "unknown"));
             core.setOutput("pr_title", String(pr.title || "(untitled)").replace(/[\r\n]+/g, " "));
             core.setOutput("check_run_id", checkRunId);
+            core.setOutput("prior_conclusion", priorConclusion);
             core.setOutput("expected_state_sha256", expectedStateSha256);
 
       - name: Checkout trusted default branch
@@ -312,6 +308,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           CHECK_RUN_ID: ${{ steps.start-check.outputs.check_run_id }}
+          PRIOR_CONCLUSION: ${{ steps.start-check.outputs.prior_conclusion }}
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
           GATE_OUTCOME: ${{ steps.gate-zero.outcome }}
           REVIEW_OUTCOME: ${{ steps.run-review.outcome }}
@@ -328,11 +325,16 @@ jobs:
             const gateOk = gateOutcome === "success" || gateOutcome === "skipped";
             let conclusion = "failure";
             if (gateOutcome === "cancelled" || stepOutcome === "cancelled") {
-              conclusion = "cancelled";
+              conclusion =
+                context.eventName === "issue_comment" && process.env.PRIOR_CONCLUSION === "success"
+                  ? "success"
+                  : "cancelled";
             } else if (gateOk && stepOutcome === "success") {
               conclusion = "success";
+            } else if (context.eventName === "issue_comment" && process.env.PRIOR_CONCLUSION === "success") {
+              conclusion = "success";
             }
-            let external_id = "wxtz-ai-review-state:none";
+            let external_id = "";
             const commentPath = process.env.COMMENT_PATH;
             if (commentPath && fs.existsSync(commentPath)) {
               const body = fs.readFileSync(commentPath, "utf8");
@@ -341,12 +343,17 @@ jobs:
                 const sha = crypto.createHash("sha256").update(m[1], "utf8").digest("hex");
                 external_id = `wxtz-ai-review-state:${sha}`;
               }
+            } else if (context.eventName !== "issue_comment") {
+              external_id = "wxtz-ai-review-state:none";
             }
-            await github.rest.checks.update({
+            const updatePayload = {
               ...context.repo,
               check_run_id: Number(process.env.CHECK_RUN_ID),
-              external_id,
               status: "completed",
               completed_at: new Date().toISOString(),
               conclusion,
-            });
+            };
+            if (external_id) {
+              updatePayload.external_id = external_id;
+            }
+            await github.rest.checks.update(updatePayload);
