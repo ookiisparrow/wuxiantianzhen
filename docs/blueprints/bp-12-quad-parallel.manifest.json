@@ -195,9 +195,11 @@
       "id": "BP12-C2",
       "title": "结款流程与招新编排解耦收口（PR-18b + PR-19a，净减 <= -25 行）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -30,
+      "cloudBundleBytes": 1008297,
       "dependsOn": [
         "BP12-C1"
       ],
@@ -219,7 +221,8 @@
       "branch": "refactor/bp12-c2-payout-and-funnel-decoupling",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C2",
-      "acceptanceSummary": "实现 docs/08 PR-18b（supplyAndPayout.ts 分离/清理日计提、毛线 CSV 导出与 14 天银行核销重复样板并复用 kit/ledger.ts，核验同批次重跑一致、跨日边界与退票不重计、脱敏样本逐列一致）与 PR-19a（funnel.ts 收敛试样取消恢复与招新编排，保持旧阶段可读、权限/状态/审计一致）；硬降熵目标 netProdLines <= -25（严禁压单行），严禁修改 systemOpsService.ts 与 docs/08（由 BP12-B3 统一勾选）；实跑 formal:payout-settlement 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+      "acceptanceSummary": "实现 docs/08 PR-18b（supplyAndPayout.ts 分离/清理日计提、毛线 CSV 导出与 14 天银行核销重复样板并复用 kit/ledger.ts，核验同批次重跑一致、跨日边界与退票不重计、脱敏样本逐列一致）与 PR-19a（funnel.ts 收敛试样取消恢复与招新编排，保持旧阶段可读、权限/状态/审计一致）；硬降熵目标 netProdLines <= -25（严禁压单行），严禁修改 systemOpsService.ts 与 docs/08（由 BP12-B3 统一勾选）；实跑 formal:payout-settlement 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。",
+      "note": "Commit 91243e8: supplyAndPayout.ts -28 (+55/-83), funnel.ts -2 (+18/-20), total netProdLines=-30. dist/cloud/wxtz-api: 1,008,297 B (984.67 KiB, -66 B vs 1,008,363 B), smoke:cloud OK (coldStartMs 0.64ms). Formal TLC payout-settlement: 37,585 generated / 13,819 distinct, 5/5 invariants, 0 deadlocks, 5/5 mutants caught, SYNC_COMMIT=91243e8, sha256=b49958f13837."
     },
     {
       "id": "BP12-D2",

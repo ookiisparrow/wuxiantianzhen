@@ -29,7 +29,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_RELEASE_TAG}/tla2tools.jar`;
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "b0f3cda";
+export const SYNC_COMMIT = "91243e8";
 export const SYNC_COVERED_SHA256 = "b49958f1383727ef0abe05efa53f3cd94bcdedde4fed1422d3199476f5ad9df0";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/supplyAndPayout.ts",
