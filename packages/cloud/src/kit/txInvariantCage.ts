@@ -59,124 +59,110 @@ interface PackageTotals {
   shipShareFen: number;
 }
 
+const C = COLLECTIONS;
 const VALID_LEDGER_ACCOUNT_CODES: ReadonlySet<string> = new Set(Object.values(LEDGER_ACCOUNT_CODES));
-const WEAVER_LIAB_ACCOUNTS: ReadonlySet<string> = new Set([
-  LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
-  LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN,
-  LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
-  LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT,
-]);
+const ZERO_LIAB: LiabilityTotals = { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
+const LEDGER_LIAB_MAP: Readonly<Record<string, readonly [keyof LiabilityTotals, boolean]>> = {
+  [LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL]: ["yarn", true],
+  [LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE]: ["payable", true],
+  [LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT]: ["deposit", true],
+  [LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN]: ["prepaidYarn", false],
+};
+const ACCOUNT_BAL_FIELDS = [
+  ["yarnPoolBalanceFen", "yarn", false, false],
+  ["payableBalanceFen", "payable", true, false],
+  ["depositFen", "deposit", true, false],
+  ["prepaidYarnBalanceFen", "prepaidYarn", true, true],
+] as const;
+const METRIC_KEYS = ["craftFen", "yarnFen", "materialFen", "shipShareFen"] as const;
+const emptyMetrics = () => ({ itemsMin: 0, craftFen: 0, yarnFen: 0, materialFen: 0, shipShareFen: 0 });
+const AMBIG = "ambiguous", FULFILL = "fulfillment", RESALE = "resale_dedup";
 const TERMINAL_ORDER_STATUSES: ReadonlySet<OrderDoc["status"]> = new Set(["closed", "refunded", "fulfilled"]);
-const INACTIVE_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
-  "cancelled_full",
-  "cancelled_made",
-  "returned",
-  "quality_refunded",
-  "lost_compensated",
-]);
-const ACCEPTED_OFFER_FORBIDDEN_PKG_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
-  "confirming",
-  "waiting_dispatch",
-  "offered",
-  "cancelled_full",
-]);
-const POST_PICKUP_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
-  "shipped",
-  "signed",
-  "settled_ready",
-  "settled",
-]);
+const INACTIVE_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set(["cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated"]);
+const ACCEPTED_OFFER_FORBIDDEN_PKG_STATUSES: ReadonlySet<OrderPackageStatus> = new Set(["confirming", "waiting_dispatch", "offered", "cancelled_full"]);
+const POST_PICKUP_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set(["shipped", "signed", "settled_ready", "settled"]);
 
-function readPre<T extends BaseDoc>(snap: TxMutationSnapshot, col: CollectionName, id: string): T | null | undefined {
-  const bucket = snap.preDocs.get(col);
-  if (!bucket || !bucket.has(id)) return undefined;
-  return (bucket.get(id) ?? null) as T | null;
+function readFrom<T extends BaseDoc>(docs: TxMutationSnapshot["preDocs"], col: CollectionName, id: string): T | null | undefined {
+  const bucket = docs.get(col);
+  return bucket?.has(id) ? (bucket.get(id) ?? null) as T | null : undefined;
 }
-
-function readPost<T extends BaseDoc>(snap: TxMutationSnapshot, col: CollectionName, id: string): T | null | undefined {
-  const postBucket = snap.postDocs.get(col);
-  if (postBucket && postBucket.has(id)) return (postBucket.get(id) ?? null) as T | null;
-  return readPre<T>(snap, col, id);
-}
+const readPre = <T extends BaseDoc>(snap: TxMutationSnapshot, col: CollectionName, id: string) => readFrom<T>(snap.preDocs, col, id);
+const readPost = <T extends BaseDoc>(snap: TxMutationSnapshot, col: CollectionName, id: string) => {
+  const post = readFrom<T>(snap.postDocs, col, id);
+  return post !== undefined ? post : readPre<T>(snap, col, id);
+};
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const isNonNegSafeInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-const isSafeId = (id: unknown): id is string =>
-  typeof id === "string" && id.length > 0 && id === id.trim() && !/[/\\]|^\.\.?$|^(__proto__|constructor|prototype)$/.test(id);
-
-function addTotals(map: Map<string, LiabilityTotals>, key: string): LiabilityTotals {
+const isPosSafeInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+const isSafeId = (id: unknown): id is string => typeof id === "string" && id.length > 0 && id === id.trim() && !/[/\\]|^\.\.?$|^(__proto__|constructor|prototype)$/.test(id);
+const stripDouyinPrefix = (id: string): string => (id.startsWith("douyin_online:") ? id.slice(14) : id);
+const lawReporter = (violations: string[], law: number) => (msg: string): void => { violations.push(`Law${law}: ${msg}`); };
+const scoped = (report: (m: string) => void, lbl: string, id: string) => (msg: string): void => { report(`${lbl} ${id} ${msg}`); };
+const checkCanonicalId = (report: (m: string) => void, label: string, actual: string, expected: string, owner: string): void => {
+  if (actual !== expected) report(`non-canonical ${label} ${actual} for ${owner} (expected ${expected})`);
+};
+const isBoundTo = (stk: BagStickerDoc | null | undefined, pkg: OrderPackageDoc) =>
+  stk?.status === "bound" && stk.boundPackageId === pkg._id;
+const fmtLiab = (t: LiabilityTotals): string => `yarn=${t.yarn}, payable=${t.payable}, deposit=${t.deposit}, prepaidYarn=${t.prepaidYarn}`;
+const balOf = (acc: WeaverAccountDoc, dk: (typeof ACCOUNT_BAL_FIELDS)[number][0], isOpt: boolean) =>
+  (isOpt ? ((acc[dk] as number | undefined) ?? 0) : (acc[dk] as number));
+const unionKeys = (...maps: ReadonlyArray<{ keys(): IterableIterator<string> } | undefined>): Set<string> => {
+  const out = new Set<string>();
+  for (const m of maps) if (m) for (const k of m.keys()) out.add(k);
+  return out;
+};
+const pushToList = (map: Map<string, string[]>, key: string, val: string): void => {
+  const list = map.get(key);
+  if (list) list.push(val); else map.set(key, [val]);
+};
+const addCount = (map: Map<string, number>, key: string, delta = 1): void => { map.set(key, (map.get(key) ?? 0) + delta); };
+const mergeCounts = (dst: Map<string, number>, src: ReadonlyMap<string, number>): void => { for (const [k, v] of src) addCount(dst, k, v); };
+const addTotals = (map: Map<string, LiabilityTotals>, key: string): LiabilityTotals => {
   let rec = map.get(key);
-  if (!rec) {
-    rec = { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
-    map.set(key, rec);
-  }
+  if (!rec) map.set(key, (rec = { ...ZERO_LIAB }));
   return rec;
+};
+
+function checkUniqueStrings(arr: unknown, pkgId: string, field: string, report: (m: string) => void, onItem?: (v: string) => void): void {
+  if (!Array.isArray(arr)) { report(`package ${pkgId} ${field}s must be an array`); return; }
+  const seen = new Set<string>();
+  for (const val of arr) {
+    if (!isNonEmptyStr(val)) report(`package ${pkgId} contains empty ${field}`);
+    else if (seen.has(val)) report(`package ${pkgId} contains duplicate ${field} ${val}`);
+    else seen.add(val);
+    onItem?.(val);
+  }
 }
 
-function summarizeItems(items: unknown, label: string, violations: string[]): PackageTotals {
-  const qtyBySku = new Map<string, number>();
-  const sigQty = new Map<string, number>();
-  const empty: PackageTotals = { valid: false, qtyBySku, sigQty, totalQty: 0, itemsMin: 0, craftFen: 0, yarnFen: 0, materialFen: 0, shipShareFen: 0 };
-  if (!Array.isArray(items)) {
-    violations.push(`Law3: ${label} itemsSnapshot must be an array`);
-    return empty;
-  }
-  let valid = true;
-  let totalQty = 0;
-  let itemsMin = 0;
-  let craftFen = 0;
-  let yarnFen = 0;
-  let materialFen = 0;
-  let shipShareFen = 0;
+function summarizeItems(items: unknown, label: string, report: (msg: string) => void): PackageTotals {
+  const tot: PackageTotals = { valid: true, qtyBySku: new Map(), sigQty: new Map(), totalQty: 0, ...emptyMetrics() };
+  const bad = (msg: string) => { report(`${label} itemsSnapshot ${msg}`); tot.valid = false; };
+  if (!Array.isArray(items)) { bad("must be an array"); return tot; }
   for (const raw of items) {
-    if (!isRecord(raw)) {
-      violations.push(`Law3: ${label} itemsSnapshot contains non-object item`);
-      valid = false;
-      continue;
-    }
+    if (!isRecord(raw)) { bad("contains non-object item"); continue; }
     const it = raw as unknown as PackageItemSnapshot;
     const qty = it.qty;
-    if (typeof qty !== "number" || !Number.isSafeInteger(qty) || qty <= 0) {
-      violations.push(`Law3: ${label} itemsSnapshot has invalid qty=${String(qty)} for sku=${String(it.skuCode)}`);
-      valid = false;
-      continue;
-    }
-    if (!isNonEmptyStr(it.skuCode)) {
-      violations.push(`Law3: ${label} itemsSnapshot item missing skuCode`);
-      valid = false;
-      continue;
-    }
+    if (!isPosSafeInt(qty)) { bad(`has invalid qty=${String(qty)} for sku=${String(it.skuCode)}`); continue; }
+    if (!isNonEmptyStr(it.skuCode)) { bad("item missing skuCode"); continue; }
     const stdMin = it.standardMin;
     const cFen = it.craftFeeFen as number;
     const bonusFen = (it.customSpec?.customCraftBonusFen as number | undefined) ?? 0;
     const yFen = it.yarnPoolAccrualFen as number;
     const mFen = it.materialCostFen as number;
     const sFen = it.weaverShipShareFen as number;
-    if (!isNonNegSafeInt(stdMin) || !isNonNegSafeInt(cFen) || !isNonNegSafeInt(bonusFen) || !isNonNegSafeInt(yFen) || !isNonNegSafeInt(mFen) || !isNonNegSafeInt(sFen)) {
-      violations.push(`Law3: ${label} itemsSnapshot item ${it.skuCode} has invalid standardMin/Fen values`);
-      valid = false;
-      continue;
-    }
-    const sig = `${it.skuCode}\0${stdMin}\0${cFen}\0${bonusFen}\0${yFen}\0${mFen}\0${sFen}`;
-    sigQty.set(sig, (sigQty.get(sig) ?? 0) + qty);
-    qtyBySku.set(it.skuCode, (qtyBySku.get(it.skuCode) ?? 0) + qty);
-    totalQty += qty;
-    itemsMin += stdMin * qty;
-    craftFen += (cFen + bonusFen) * qty;
-    yarnFen += yFen * qty;
-    materialFen += mFen * qty;
-    shipShareFen += sFen * qty;
+    if (![stdMin, cFen, bonusFen, yFen, mFen, sFen].every(isNonNegSafeInt)) { bad(`item ${it.skuCode} has invalid standardMin/Fen values`); continue; }
+    addCount(tot.sigQty, `${it.skuCode}\0${stdMin}\0${cFen}\0${bonusFen}\0${yFen}\0${mFen}\0${sFen}`, qty);
+    addCount(tot.qtyBySku, it.skuCode, qty);
+    tot.totalQty += qty;
+    tot.itemsMin += stdMin * qty;
+    tot.craftFen += (cFen + bonusFen) * qty;
+    tot.yarnFen += yFen * qty;
+    tot.materialFen += mFen * qty;
+    tot.shipShareFen += sFen * qty;
   }
-  return { valid, qtyBySku, sigQty, totalQty, itemsMin, craftFen, yarnFen, materialFen, shipShareFen };
-}
-
-function sameStringSet(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-  const sa = new Set(a ?? []);
-  const sb = new Set(b ?? []);
-  if (sa.size !== sb.size) return false;
-  for (const x of sa) if (!sb.has(x)) return false;
-  return true;
+  return tot;
 }
 
 function sameNumberMap(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
@@ -185,85 +171,71 @@ function sameNumberMap(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, nu
   return true;
 }
 
+function sameStringSet(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const sa = new Set(a ?? []), sb = new Set(b ?? []);
+  if (sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
+}
+
+const samePkgMetrics = (
+  aMin: number,
+  aTot: Pick<PackageTotals, (typeof METRIC_KEYS)[number]>,
+  bMin: number,
+  bTot: Pick<PackageTotals, (typeof METRIC_KEYS)[number]>,
+) => aMin === bMin && METRIC_KEYS.every((k) => aTot[k] === bTot[k]);
+
 function classifyExtIndex(doc: ExternalOrderIndexDoc): "fulfillment" | "resale_dedup" | "ambiguous" {
-  const extPart = doc._id.startsWith("douyin_online:") ? doc._id.slice(14) : doc._id;
-  if (!extPart.trim() || !isNonEmptyStr(doc.orderId) || !isNonEmptyStr(doc.packageId)) return "ambiguous";
-  if (doc.returnStationResale !== undefined && typeof doc.returnStationResale !== "boolean") return "ambiguous";
+  if (!stripDouyinPrefix(doc._id).trim() || !isNonEmptyStr(doc.orderId) || !isNonEmptyStr(doc.packageId)) return AMBIG;
+  if (doc.returnStationResale !== undefined && typeof doc.returnStationResale !== "boolean") return AMBIG;
   const hasRef = isNonEmptyStr(doc.resaleRefundId);
   const p = doc.indexPurpose;
-  if (p === "fulfillment") return doc.returnStationResale === true || hasRef ? "ambiguous" : "fulfillment";
-  if (p === "resale_dedup") return doc.returnStationResale === false || !hasRef ? "ambiguous" : "resale_dedup";
-  if (p !== undefined) return "ambiguous";
-  if (doc.returnStationResale === true) return hasRef ? "resale_dedup" : "ambiguous";
-  return hasRef ? "ambiguous" : "fulfillment";
+  if (p === FULFILL) return doc.returnStationResale === true || hasRef ? AMBIG : FULFILL;
+  if (p === RESALE) return doc.returnStationResale === false || !hasRef ? AMBIG : RESALE;
+  if (p !== undefined) return AMBIG;
+  if (doc.returnStationResale === true) return hasRef ? RESALE : AMBIG;
+  return hasRef ? AMBIG : FULFILL;
 }
 
 function checkLaw1LedgerAndBalances(snap: TxMutationSnapshot, violations: string[]): void {
-  const postLedgers = snap.postDocs.get(COLLECTIONS.LEDGER_ENTRIES);
-  const postAccounts = snap.postDocs.get(COLLECTIONS.WEAVER_ACCOUNTS);
-  const postBatches = snap.postDocs.get(COLLECTIONS.SETTLEMENT_BATCHES);
-  const postPkgs = snap.postDocs.get(COLLECTIONS.ORDER_PACKAGES);
+  const f1 = lawReporter(violations, 1);
+  const postLedgers = snap.postDocs.get(C.LEDGER_ENTRIES);
+  const postAccounts = snap.postDocs.get(C.WEAVER_ACCOUNTS);
+  const postBatches = snap.postDocs.get(C.SETTLEMENT_BATCHES);
+  const postPkgs = snap.postDocs.get(C.ORDER_PACKAGES);
 
   const ledgerDeltas = new Map<string, LiabilityTotals>();
   if (postLedgers) {
     for (const [id, raw] of postLedgers) {
-      if (raw === null) {
-        violations.push(`Law1: ledger entry ${id} cannot be deleted`);
-        continue;
-      }
-      const pre = readPre<LedgerEntryDoc>(snap, COLLECTIONS.LEDGER_ENTRIES, id);
-      if (pre !== null && pre !== undefined) {
-        violations.push(`Law1: append-only ledger entry ${id} cannot be overwritten`);
-        continue;
-      }
+      const le = scoped(f1, "ledger entry", id);
+      if (raw === null) { le("cannot be deleted"); continue; }
+      const pre = readPre<LedgerEntryDoc>(snap, C.LEDGER_ENTRIES, id);
+      if (pre !== null && pre !== undefined) { f1(`append-only ledger entry ${id} cannot be overwritten`); continue; }
       const entry = raw as LedgerEntryDoc;
-      if (!Array.isArray(entry.lines) || entry.lines.length < 2) {
-        violations.push(`Law1: ledger entry ${id} requires at least 2 lines`);
-        continue;
-      }
-      let totalDebit = 0;
-      let totalCredit = 0;
-      let lineInvalid = false;
+      if (!Array.isArray(entry.lines) || entry.lines.length < 2) { le("requires at least 2 lines"); continue; }
+      let totalDebit = 0, totalCredit = 0, lineInvalid = false;
+      const badLine = (msg: string) => { le(msg); lineInvalid = true; };
       for (const rawLine of entry.lines) {
-        if (!isRecord(rawLine)) {
-          violations.push(`Law1: ledger entry ${id} contains invalid non-object line`);
-          lineInvalid = true;
-          continue;
-        }
+        if (!isRecord(rawLine)) { badLine("contains invalid non-object line"); continue; }
         const line = rawLine as unknown as LedgerEntryDoc["lines"][number];
-        if (!VALID_LEDGER_ACCOUNT_CODES.has(line.accountCode)) {
-          violations.push(`Law1: ledger entry ${id} has invalid accountCode ${String(line.accountCode)}`);
-          lineInvalid = true;
-          continue;
-        }
-        const d = line.debitFen as number;
-        const c = line.creditFen as number;
-        if (!isNonNegSafeInt(d) || !isNonNegSafeInt(c)) {
-          violations.push(`Law1: ledger entry ${id} has invalid Fen amounts on ${line.accountCode}`);
-          lineInvalid = true;
-          continue;
-        }
+        const code = line.accountCode;
+        if (!VALID_LEDGER_ACCOUNT_CODES.has(code)) { badLine(`has invalid accountCode ${String(code)}`); continue; }
+        const d = line.debitFen as number, c = line.creditFen as number;
+        if (!isNonNegSafeInt(d) || !isNonNegSafeInt(c)) { badLine(`has invalid Fen amounts on ${code}`); continue; }
         if ((d > 0 && c > 0) || (d === 0 && c === 0)) {
-          violations.push(`Law1: ledger entry ${id} line ${line.accountCode} must have exactly one positive side (debit=${d}, credit=${c})`);
-          lineInvalid = true;
+          badLine(`line ${code} must have exactly one positive side (debit=${d}, credit=${c})`);
           continue;
         }
         totalDebit += d;
         totalCredit += c;
+        const spec = Object.hasOwn(LEDGER_LIAB_MAP, code) ? LEDGER_LIAB_MAP[code] : undefined;
         const cleanSub = typeof line.subAccountId === "string" ? line.subAccountId.trim() : "";
-        if (WEAVER_LIAB_ACCOUNTS.has(line.accountCode) && !cleanSub) {
-          violations.push(`Law1: ledger entry ${id} line ${line.accountCode} requires non-empty subAccountId`);
-          continue;
-        }
-        if (!cleanSub) continue;
-        const rec = addTotals(ledgerDeltas, cleanSub);
-        if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) rec.yarn += c - d;
-        else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) rec.payable += c - d;
-        else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) rec.deposit += c - d;
-        else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN) rec.prepaidYarn += d - c;
+        if (spec && !cleanSub) { le(`line ${code} requires non-empty subAccountId`); continue; }
+        if (!spec || !cleanSub) continue;
+        addTotals(ledgerDeltas, cleanSub)[spec[0]] += spec[1] ? c - d : d - c;
       }
       if (!lineInvalid && (!Number.isSafeInteger(totalDebit) || !Number.isSafeInteger(totalCredit) || totalDebit !== totalCredit || totalDebit <= 0)) {
-        violations.push(`Law1: ledger entry ${id} unbalanced (debit=${totalDebit}, credit=${totalCredit})`);
+        le(`unbalanced (debit=${totalDebit}, credit=${totalCredit})`);
       }
     }
   }
@@ -271,219 +243,145 @@ function checkLaw1LedgerAndBalances(snap: TxMutationSnapshot, violations: string
   const accountDeltas = new Map<string, LiabilityTotals>();
   if (postAccounts) {
     for (const [id, raw] of postAccounts) {
-      const pre = readPre<WeaverAccountDoc>(snap, COLLECTIONS.WEAVER_ACCOUNTS, id);
+      const wa = scoped(f1, "weaver account", id);
+      const pre = readPre<WeaverAccountDoc>(snap, C.WEAVER_ACCOUNTS, id);
       if (raw === null) {
-        if (pre === undefined) {
-          violations.push(`Law1: weaver account ${id} deletion missing pre-image`);
-        } else if (
-          pre &&
-          ((pre.yarnPoolBalanceFen as number) !== 0 ||
-            (pre.payableBalanceFen as number) !== 0 ||
-            (pre.depositFen as number) !== 0 ||
-            ((pre.prepaidYarnBalanceFen as number | undefined) ?? 0) !== 0)
-        ) {
-          violations.push(`Law1: cannot delete weaver account ${id} with non-zero balance`);
+        if (pre === undefined) wa("deletion missing pre-image");
+        else if (pre && ACCOUNT_BAL_FIELDS.some(([dk, , , isOpt]) => balOf(pre, dk, isOpt) !== 0)) {
+          f1(`cannot delete weaver account ${id} with non-zero balance`);
         }
         continue;
       }
       const acc = raw as WeaverAccountDoc;
-      if (!isNonEmptyStr(acc.userId)) {
-        violations.push(`Law1: weaver account ${id} requires non-empty userId`);
-        continue;
+      if (!isNonEmptyStr(acc.userId)) { wa("requires non-empty userId"); continue; }
+      checkCanonicalId(f1, "weaver account id", id, weaverAccountId(acc.userId), `userId ${acc.userId}`);
+      for (const [dk, , nonNeg, isOpt] of ACCOUNT_BAL_FIELDS) {
+        const val = balOf(acc, dk, isOpt);
+        if ((!isOpt || acc[dk] !== undefined) && !(nonNeg ? isNonNegSafeInt(val) : Number.isSafeInteger(val))) wa(`invalid ${dk}=${String(acc[dk])}`);
       }
-      const expectedId = weaverAccountId(acc.userId);
-      if (id !== expectedId) {
-        violations.push(`Law1: non-canonical weaver account id ${id} for userId ${acc.userId} (expected ${expectedId})`);
-      }
-      const yarn = acc.yarnPoolBalanceFen as number;
-      const payable = acc.payableBalanceFen as number;
-      const deposit = acc.depositFen as number;
-      const prepaid = (acc.prepaidYarnBalanceFen as number | undefined) ?? 0;
-      if (!Number.isSafeInteger(yarn)) violations.push(`Law1: weaver account ${id} invalid yarnPoolBalanceFen=${String(acc.yarnPoolBalanceFen)}`);
-      if (!isNonNegSafeInt(payable)) violations.push(`Law1: weaver account ${id} invalid payableBalanceFen=${String(acc.payableBalanceFen)}`);
-      if (!isNonNegSafeInt(deposit)) violations.push(`Law1: weaver account ${id} invalid depositFen=${String(acc.depositFen)}`);
-      if (acc.prepaidYarnBalanceFen !== undefined && !isNonNegSafeInt(prepaid)) {
-        violations.push(`Law1: weaver account ${id} invalid prepaidYarnBalanceFen=${String(acc.prepaidYarnBalanceFen)}`);
-      }
-      if (pre === undefined) {
-        violations.push(`Law1: weaver account ${id} missing pre-image for incremental balance verification`);
-        continue;
-      }
+      if (pre === undefined) { wa("missing pre-image for incremental balance verification"); continue; }
       const rec = addTotals(accountDeltas, acc.userId);
-      rec.yarn += yarn - ((pre?.yarnPoolBalanceFen as number | undefined) ?? 0);
-      rec.payable += payable - ((pre?.payableBalanceFen as number | undefined) ?? 0);
-      rec.deposit += deposit - ((pre?.depositFen as number | undefined) ?? 0);
-      rec.prepaidYarn += prepaid - ((pre?.prepaidYarnBalanceFen as number | undefined) ?? 0);
+      for (const [dk, tk, , isOpt] of ACCOUNT_BAL_FIELDS) {
+        rec[tk] += balOf(acc, dk, isOpt) - ((pre?.[dk] as number | undefined) ?? 0);
+      }
     }
   }
 
-  for (const userId of new Set<string>([...ledgerDeltas.keys(), ...accountDeltas.keys()])) {
-    const l = ledgerDeltas.get(userId) ?? { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
-    const a = accountDeltas.get(userId) ?? { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
+  for (const userId of unionKeys(ledgerDeltas, accountDeltas)) {
+    const l = ledgerDeltas.get(userId) ?? ZERO_LIAB, a = accountDeltas.get(userId) ?? ZERO_LIAB;
     if (l.yarn !== a.yarn || l.payable !== a.payable || l.deposit !== a.deposit || l.prepaidYarn !== a.prepaidYarn) {
-      violations.push(
-        `Law1: weaver ${userId} balance delta (yarn=${a.yarn}, payable=${a.payable}, deposit=${a.deposit}, prepaidYarn=${a.prepaidYarn}) != ledger delta (yarn=${l.yarn}, payable=${l.payable}, deposit=${l.deposit}, prepaidYarn=${l.prepaidYarn})`,
-      );
+      f1(`weaver ${userId} balance delta (${fmtLiab(a)}) != ledger delta (${fmtLiab(l)})`);
     }
   }
 
-  const activeBatchPkgSets = new Map<string, Set<string>>();
+  const activeBatches = new Map<string, { status: SettlementBatchDoc["status"]; pkgs: Set<string> }>();
   if (postBatches) {
     for (const [batchId, raw] of postBatches) {
-      if (raw === null) {
-        violations.push(`Law1: settlement batch ${batchId} cannot be deleted`);
-        continue;
-      }
+      const sb = scoped(f1, "settlement batch", batchId);
+      if (raw === null) { sb("cannot be deleted"); continue; }
       const batch = raw as SettlementBatchDoc;
       if (batch.status === "voided") continue;
-      if (!Array.isArray(batch.items)) {
-        violations.push(`Law1: settlement batch ${batchId} items must be an array`);
-        continue;
-      }
+      if (!Array.isArray(batch.items)) { sb("items must be an array"); continue; }
       const seenPkgs = new Set<string>();
-      let itemsSum = 0;
-      let itemsValid = true;
+      let itemsSum = 0, itemsValid = true;
       for (const rawItem of batch.items) {
-        if (!isRecord(rawItem)) {
-          violations.push(`Law1: settlement batch ${batchId} contains invalid non-object item`);
-          itemsValid = false;
-          continue;
-        }
+        if (!isRecord(rawItem)) { sb("contains invalid non-object item"); itemsValid = false; continue; }
         const item = rawItem as unknown as SettlementBatchDoc["items"][number];
-        const amt = item.amountFen as number;
-        if (!isNonNegSafeInt(amt)) {
-          violations.push(`Law1: settlement batch ${batchId} item has invalid amountFen=${String(item.amountFen)}`);
-          itemsValid = false;
-        } else {
-          itemsSum += amt;
-        }
+        if (!isNonNegSafeInt(item.amountFen)) { sb(`item has invalid amountFen=${String(item.amountFen)}`); itemsValid = false; }
+        else itemsSum += item.amountFen as number;
         if (item.status === "failed") continue;
-        if (!Array.isArray(item.packageIds)) {
-          violations.push(`Law1: settlement batch ${batchId} item packageIds must be an array`);
-          continue;
-        }
+        if (!Array.isArray(item.packageIds)) { sb("item packageIds must be an array"); continue; }
         for (const pkgId of item.packageIds) {
-          if (seenPkgs.has(pkgId)) {
-            violations.push(`Law1: settlement batch ${batchId} contains duplicate packageId ${pkgId}`);
-          } else {
-            seenPkgs.add(pkgId);
-          }
+          if (seenPkgs.has(pkgId)) sb(`contains duplicate packageId ${pkgId}`); else seenPkgs.add(pkgId);
         }
       }
       if (itemsValid && (!isNonNegSafeInt(batch.totalAmountFen) || (batch.totalAmountFen as number) !== itemsSum)) {
-        violations.push(`Law1: settlement batch ${batchId} totalAmountFen=${String(batch.totalAmountFen)} != sum(items.amountFen)=${itemsSum}`);
+        sb(`totalAmountFen=${String(batch.totalAmountFen)} != sum(items.amountFen)=${itemsSum}`);
       }
-      activeBatchPkgSets.set(batchId, seenPkgs);
-      if (postPkgs) {
-        for (const [pkgId, pkgRaw] of postPkgs) {
-          if (pkgRaw === null) continue;
-          const pkg = pkgRaw as OrderPackageDoc;
-          if (pkg.settledBatchId === batchId && !seenPkgs.has(pkgId)) {
-            violations.push(`Law1: package ${pkgId} references settlement batch ${batchId} but is missing from batch items`);
-          } else if (batch.status === "paid" && seenPkgs.has(pkgId) && pkg.settledBatchId !== batchId) {
-            violations.push(`Law1: package ${pkgId} settledBatchId=${String(pkg.settledBatchId)} mismatches paid batch ${batchId}`);
-          }
-        }
-      }
+      activeBatches.set(batchId, { status: batch.status, pkgs: seenPkgs });
     }
   }
 
   if (postPkgs) {
     for (const [pkgId, pkgRaw] of postPkgs) {
-      if (pkgRaw === null) continue;
-      const pkg = pkgRaw as OrderPackageDoc;
-      if (!pkg.settledBatchId || activeBatchPkgSets.has(pkg.settledBatchId)) continue;
-      const batch = readPost<SettlementBatchDoc>(snap, COLLECTIONS.SETTLEMENT_BATCHES, pkg.settledBatchId);
-      if (batch === undefined) continue;
-      if (batch === null || batch.status === "voided") {
-        violations.push(`Law1: package ${pkgId} settledBatchId=${pkg.settledBatchId} references missing or voided settlement batch`);
-        continue;
+      const batchId = pkgRaw ? (pkgRaw as OrderPackageDoc).settledBatchId : undefined;
+      if (!batchId) continue;
+      const active = activeBatches.get(batchId);
+      let hasPkg: boolean;
+      if (active) {
+        hasPkg = active.pkgs.has(pkgId);
+      } else {
+        const batch = readPost<SettlementBatchDoc>(snap, C.SETTLEMENT_BATCHES, batchId);
+        if (batch === undefined) continue;
+        if (batch === null || batch.status === "voided") {
+          f1(`package ${pkgId} settledBatchId=${batchId} references missing or voided settlement batch`);
+          continue;
+        }
+        hasPkg = Array.isArray(batch.items)
+          && batch.items.some((it) => isRecord(it) && it.status !== "failed" && Array.isArray(it.packageIds) && (it.packageIds as readonly string[]).includes(pkgId));
       }
-      const found = Array.isArray(batch.items) && batch.items.some((it) => isRecord(it) && it.status !== "failed" && Array.isArray(it.packageIds) && it.packageIds.some((pid) => pid === pkgId));
-      if (!found) {
-        violations.push(`Law1: package ${pkgId} references settlement batch ${pkg.settledBatchId} but is missing from batch items`);
+      if (!hasPkg) f1(`package ${pkgId} references settlement batch ${batchId} but is missing from batch items`);
+    }
+    for (const [batchId, meta] of activeBatches) {
+      if (meta.status !== "paid") continue;
+      for (const pkgId of meta.pkgs) {
+        const pkgRaw = postPkgs.get(pkgId);
+        if (pkgRaw && (pkgRaw as OrderPackageDoc).settledBatchId !== batchId) {
+          f1(`package ${pkgId} settledBatchId=${String((pkgRaw as OrderPackageDoc).settledBatchId)} mismatches paid batch ${batchId}`);
+        }
       }
     }
   }
 }
 
 function checkLaw2StockAndTerminalOrders(snap: TxMutationSnapshot, violations: string[]): void {
-  const postStocks = snap.postDocs.get(COLLECTIONS.WEAVER_STOCK);
-  const postOrders = snap.postDocs.get(COLLECTIONS.ORDERS);
+  const f2 = lawReporter(violations, 2);
+  const postStocks = snap.postDocs.get(C.WEAVER_STOCK);
+  const postOrders = snap.postDocs.get(C.ORDERS);
 
   if (postStocks) {
     for (const [stockId, raw] of postStocks) {
+      const st = scoped(f2, "stock", stockId);
       if (raw === null) {
-        const pre = readPre<WeaverStockDoc>(snap, COLLECTIONS.WEAVER_STOCK, stockId);
+        const pre = readPre<WeaverStockDoc>(snap, C.WEAVER_STOCK, stockId);
         if (pre === undefined || (pre && (pre.availableQty > 0 || pre.reservedQty > 0 || pre.reservations.length > 0))) {
-          violations.push(`Law2: cannot delete stock ${stockId} with active qty/reservations or missing pre-image`);
+          f2(`cannot delete stock ${stockId} with active qty/reservations or missing pre-image`);
         }
         continue;
       }
       const stock = raw as WeaverStockDoc;
-      if (!isNonNegSafeInt(stock.availableQty)) {
-        violations.push(`Law2: stock ${stockId} invalid availableQty=${String(stock.availableQty)}`);
+      for (const k of ["availableQty", "reservedQty"] as const) {
+        if (!isNonNegSafeInt(stock[k])) st(`invalid ${k}=${String(stock[k])}`);
       }
-      if (!isNonNegSafeInt(stock.reservedQty)) {
-        violations.push(`Law2: stock ${stockId} invalid reservedQty=${String(stock.reservedQty)}`);
-      }
-      if (!Array.isArray(stock.reservations)) {
-        violations.push(`Law2: stock ${stockId} invalid reservations`);
-        continue;
-      }
+      if (!Array.isArray(stock.reservations)) { st("invalid reservations"); continue; }
       const seenOrders = new Set<string>();
       let reservedSum = 0;
       for (const rawRes of stock.reservations) {
-        if (!isRecord(rawRes)) {
-          violations.push(`Law2: stock ${stockId} contains invalid non-object reservation`);
-          continue;
-        }
+        if (!isRecord(rawRes)) { st("contains invalid non-object reservation"); continue; }
         const r = rawRes as unknown as WeaverStockDoc["reservations"][number];
-        if (!isNonEmptyStr(r.orderId)) {
-          violations.push(`Law2: stock ${stockId} reservation missing orderId`);
-          continue;
-        }
-        if (seenOrders.has(r.orderId)) {
-          violations.push(`Law2: stock ${stockId} holds duplicate reservation for order ${r.orderId}`);
-        } else {
-          seenOrders.add(r.orderId);
-        }
-        if (typeof r.qty !== "number" || !Number.isSafeInteger(r.qty) || r.qty <= 0) {
-          violations.push(`Law2: stock ${stockId} reservation for order ${r.orderId} invalid qty=${String(r.qty)}`);
-        } else {
-          reservedSum += r.qty;
-        }
-        const ord = readPost<OrderDoc>(snap, COLLECTIONS.ORDERS, r.orderId);
-        if (ord && TERMINAL_ORDER_STATUSES.has(ord.status)) {
-          violations.push(`Law2: stock ${stockId} holds leaked reservation for terminal order ${r.orderId} (${ord.status})`);
-        } else if (ord && typeof r.qty === "number" && r.qty > ord.qty) {
-          violations.push(`Law2: stock ${stockId} reservation for order ${r.orderId} qty=${r.qty} exceeds order qty=${ord.qty}`);
-        }
+        if (!isNonEmptyStr(r.orderId)) { st("reservation missing orderId"); continue; }
+        if (seenOrders.has(r.orderId)) st(`holds duplicate reservation for order ${r.orderId}`); else seenOrders.add(r.orderId);
+        if (!isPosSafeInt(r.qty)) st(`reservation for order ${r.orderId} invalid qty=${String(r.qty)}`); else reservedSum += r.qty;
+        const ord = readPost<OrderDoc>(snap, C.ORDERS, r.orderId);
+        if (ord && TERMINAL_ORDER_STATUSES.has(ord.status)) st(`holds leaked reservation for terminal order ${r.orderId} (${ord.status})`);
+        else if (ord && typeof r.qty === "number" && r.qty > ord.qty) st(`reservation for order ${r.orderId} qty=${r.qty} exceeds order qty=${ord.qty}`);
       }
-      if (stock.reservedQty !== reservedSum) {
-        violations.push(`Law2: stock ${stockId} reservedQty=${stock.reservedQty} != sum(reservations.qty)=${reservedSum}`);
-      }
+      if (stock.reservedQty !== reservedSum) st(`reservedQty=${stock.reservedQty} != sum(reservations.qty)=${reservedSum}`);
       const activeItems = Array.isArray(stock.items) ? stock.items.filter((it) => isRecord(it) && !it.clearedAt).length : 0;
       if (isNonNegSafeInt(stock.availableQty) && isNonNegSafeInt(stock.reservedQty) && stock.availableQty + stock.reservedQty !== activeItems) {
-        violations.push(`Law2: stock ${stockId} availableQty(${stock.availableQty}) + reservedQty(${stock.reservedQty}) != active items(${activeItems})`);
+        st(`availableQty(${stock.availableQty}) + reservedQty(${stock.reservedQty}) != active items(${activeItems})`);
       }
     }
   }
 
   if (postOrders) {
-    const observedStockIds = new Set<string>([
-      ...(snap.preDocs.get(COLLECTIONS.WEAVER_STOCK)?.keys() ?? []),
-      ...(postStocks?.keys() ?? []),
-    ]);
+    const observedStockIds = unionKeys(snap.preDocs.get(C.WEAVER_STOCK), postStocks);
     for (const [ordId, raw] of postOrders) {
-      if (raw === null) continue;
-      const ord = raw as OrderDoc;
-      if (!TERMINAL_ORDER_STATUSES.has(ord.status)) continue;
+      if (raw === null || !TERMINAL_ORDER_STATUSES.has((raw as OrderDoc).status)) continue;
       for (const stockId of observedStockIds) {
-        const stock = readPost<WeaverStockDoc>(snap, COLLECTIONS.WEAVER_STOCK, stockId);
-        if (!stock || !Array.isArray(stock.reservations)) continue;
-        if (stock.reservations.some((r) => isRecord(r) && r.orderId === ordId)) {
-          violations.push(`Law2: terminal order ${ordId} (${ord.status}) still has leaked reservation in stock ${stockId}`);
+        const stock = readPost<WeaverStockDoc>(snap, C.WEAVER_STOCK, stockId);
+        if (stock && Array.isArray(stock.reservations) && stock.reservations.some((r) => isRecord(r) && r.orderId === ordId)) {
+          f2(`terminal order ${ordId} (${(raw as OrderDoc).status}) still has leaked reservation in stock ${stockId}`);
         }
       }
     }
@@ -491,26 +389,34 @@ function checkLaw2StockAndTerminalOrders(snap: TxMutationSnapshot, violations: s
 }
 
 function collectObservedExternalIdsForOrder(snap: TxMutationSnapshot, orderId: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const scan = (bucket: ReadonlyMap<string, BaseDoc | null> | undefined) => {
-    if (!bucket) return;
+  const out: string[] = [], seen = new Set<string>();
+  for (const bucket of [snap.postDocs.get(C.EXTERNAL_ORDER_INDEX), snap.preDocs.get(C.EXTERNAL_ORDER_INDEX)]) {
+    if (!bucket) continue;
     for (const [idxId, raw] of bucket) {
-      if (raw === null) continue;
-      const idx = raw as ExternalOrderIndexDoc;
-      if (idx.orderId !== orderId) continue;
-      const ext = idxId.startsWith("douyin_online:") ? idxId.slice(14) : idxId;
+      if (raw === null || (raw as ExternalOrderIndexDoc).orderId !== orderId) continue;
+      const ext = stripDouyinPrefix(idxId);
       if (ext && !seen.has(ext)) { seen.add(ext); out.push(ext); }
     }
-  };
-  scan(snap.postDocs.get(COLLECTIONS.EXTERNAL_ORDER_INDEX));
-  scan(snap.preDocs.get(COLLECTIONS.EXTERNAL_ORDER_INDEX));
+  }
   return out;
 }
 
+const makeGroupSide = () => ({ orderCounts: new Map<string, number>(), extCounts: new Map<string, number>(), skuQty: new Map<string, number>(), sigQty: new Map<string, number>(), totalMin: 0, ...emptyMetrics() });
+function addPkgToSide(side: ReturnType<typeof makeGroupSide>, pkg: OrderPackageDoc, cached: PackageTotals | undefined, label: string, report: (m: string) => void): void {
+  for (const oid of Array.isArray(pkg.orderIds) ? pkg.orderIds : []) addCount(side.orderCounts, oid);
+  for (const ext of Array.isArray(pkg.externalOrderIds) ? pkg.externalOrderIds : []) addCount(side.extCounts, ext);
+  const t = cached ?? summarizeItems(pkg.itemsSnapshot, label, report);
+  mergeCounts(side.skuQty, t.qtyBySku);
+  mergeCounts(side.sigQty, t.sigQty);
+  side.totalMin += pkg.totalMin;
+  side.itemsMin += t.itemsMin;
+  for (const k of METRIC_KEYS) side[k] += t[k];
+}
+
 function checkLaw3PackageConservationAndIndices(snap: TxMutationSnapshot, violations: string[]): void {
-  const postPkgs = snap.postDocs.get(COLLECTIONS.ORDER_PACKAGES);
-  const postIndices = snap.postDocs.get(COLLECTIONS.EXTERNAL_ORDER_INDEX);
+  const f3 = lawReporter(violations, 3);
+  const postPkgs = snap.postDocs.get(C.ORDER_PACKAGES);
+  const postIndices = snap.postDocs.get(C.EXTERNAL_ORDER_INDEX);
 
   if (postPkgs) {
     const activePkgsByOrderId = new Map<string, string[]>();
@@ -520,7 +426,7 @@ function checkLaw3PackageConservationAndIndices(snap: TxMutationSnapshot, violat
     const pkgTotalsPost = new Map<string, PackageTotals>();
 
     for (const [pkgId, raw] of postPkgs) {
-      const pre = readPre<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
+      const pre = readPre<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId);
       if (raw === null) {
         if (pre && Array.isArray(pre.orderIds) && pre.orderIds.length > 0) {
           changedPrePkgIds.add(pkgId);
@@ -529,244 +435,119 @@ function checkLaw3PackageConservationAndIndices(snap: TxMutationSnapshot, violat
         continue;
       }
       const pkg = raw as OrderPackageDoc;
-      if (!Array.isArray(pkg.orderIds)) {
-        violations.push(`Law3: package ${pkgId} orderIds must be an array`);
-        continue;
-      }
+      if (!Array.isArray(pkg.orderIds)) { f3(`package ${pkgId} orderIds must be an array`); continue; }
       const prevAlreadyEmpty = Boolean(pre && (!Array.isArray(pre.orderIds) || pre.orderIds.length === 0));
-      if (prevAlreadyEmpty && pkg.status === "manual_hold" && pkg.orderIds.length === 0) {
-        continue;
-      }
-      const seenOids = new Set<string>();
-      for (const oid of pkg.orderIds) {
-        if (!isNonEmptyStr(oid)) violations.push(`Law3: package ${pkgId} contains empty orderId`);
-        else if (seenOids.has(oid)) violations.push(`Law3: package ${pkgId} contains duplicate orderId ${oid}`);
-        else seenOids.add(oid);
-        if (!INACTIVE_PACKAGE_STATUSES.has(pkg.status)) {
-          const list = activePkgsByOrderId.get(oid) ?? [];
-          list.push(pkgId);
-          activePkgsByOrderId.set(oid, list);
-        }
-      }
-      if (!Array.isArray(pkg.externalOrderIds)) {
-        violations.push(`Law3: package ${pkgId} externalOrderIds must be an array`);
-      } else {
-        const seenExts = new Set<string>();
-        for (const ext of pkg.externalOrderIds) {
-          if (!isNonEmptyStr(ext)) violations.push(`Law3: package ${pkgId} contains empty externalOrderId`);
-          else if (seenExts.has(ext)) violations.push(`Law3: package ${pkgId} contains duplicate externalOrderId ${ext}`);
-          else seenExts.add(ext);
-        }
-      }
-      for (const v of checkOrderPackageDisjointAftersaleSets(pkg)) {
-        violations.push(`Law3: ${v}`);
-      }
-      const postTot = summarizeItems(pkg.itemsSnapshot, `post package ${pkgId}`, violations);
+      if (prevAlreadyEmpty && pkg.status === "manual_hold" && pkg.orderIds.length === 0) continue;
+      checkUniqueStrings(pkg.orderIds, pkgId, "orderId", f3, (oid) => {
+        if (!INACTIVE_PACKAGE_STATUSES.has(pkg.status)) pushToList(activePkgsByOrderId, oid, pkgId);
+      });
+      checkUniqueStrings(pkg.externalOrderIds, pkgId, "externalOrderId", f3);
+      for (const v of checkOrderPackageDisjointAftersaleSets(pkg)) f3(v);
+      const postTot = summarizeItems(pkg.itemsSnapshot, `post package ${pkgId}`, f3);
       pkgTotalsPost.set(pkgId, postTot);
       if (!pre) continue;
-      const preTot = summarizeItems(pre.itemsSnapshot, `pre package ${pkgId}`, violations);
+      const preTot = summarizeItems(pre.itemsSnapshot, `pre package ${pkgId}`, f3);
       pkgTotalsPre.set(pkgId, preTot);
-      const membershipChanged =
-        !sameStringSet(pre.orderIds, pkg.orderIds) ||
-        !sameStringSet(pre.externalOrderIds, pkg.externalOrderIds) ||
-        !sameNumberMap(preTot.sigQty, postTot.sigQty) ||
-        pre.totalMin !== pkg.totalMin ||
-        preTot.craftFen !== postTot.craftFen ||
-        preTot.yarnFen !== postTot.yarnFen ||
-        preTot.materialFen !== postTot.materialFen ||
-        preTot.shipShareFen !== postTot.shipShareFen;
-      if (membershipChanged) {
+      const changed = !sameStringSet(pre.orderIds, pkg.orderIds) || !sameStringSet(pre.externalOrderIds, pkg.externalOrderIds)
+        || !sameNumberMap(preTot.sigQty, postTot.sigQty) || !samePkgMetrics(pre.totalMin, preTot, pkg.totalMin, postTot);
+      if (changed) {
         changedPrePkgIds.add(pkgId);
         const postSet = new Set(pkg.orderIds);
-        for (const oid of Array.isArray(pre.orderIds) ? pre.orderIds : []) {
-          if (!postSet.has(oid)) removedOrderIdsFromPre.add(oid);
-        }
+        for (const oid of Array.isArray(pre.orderIds) ? pre.orderIds : []) if (!postSet.has(oid)) removedOrderIdsFromPre.add(oid);
       }
     }
 
     for (const [oid, ids] of activePkgsByOrderId) {
-      if (ids.length > 1) {
-        violations.push(`Law3: order ${oid} appears in multiple active packages (${ids.join(", ")})`);
-      }
+      if (ids.length > 1) f3(`order ${oid} appears in multiple active packages (${ids.join(", ")})`);
     }
 
     if (changedPrePkgIds.size > 0) {
       const groupIds = new Set<string>(changedPrePkgIds);
       for (const [pkgId, raw] of postPkgs) {
-        if (raw === null || groupIds.has(pkgId)) continue;
-        const pre = readPre<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
-        if (pre) continue;
+        if (raw === null || groupIds.has(pkgId) || readPre<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId)) continue;
         const pkg = raw as OrderPackageDoc;
-        if (Array.isArray(pkg.orderIds) && pkg.orderIds.some((oid) => removedOrderIdsFromPre.has(oid))) {
-          groupIds.add(pkgId);
-        }
+        if (Array.isArray(pkg.orderIds) && pkg.orderIds.some((oid) => removedOrderIdsFromPre.has(oid))) groupIds.add(pkgId);
       }
 
-      const preOrderCounts = new Map<string, number>();
-      const postOrderCounts = new Map<string, number>();
-      const preExtCounts = new Map<string, number>();
-      const postExtCounts = new Map<string, number>();
-      const preSkuQty = new Map<string, number>();
-      const postSkuQty = new Map<string, number>();
-      const preSigQty = new Map<string, number>();
-      const postSigQty = new Map<string, number>();
-      let preTotalMin = 0;
-      let postTotalMin = 0;
-      let preItemsMin = 0;
-      let postItemsMin = 0;
-      let preCraft = 0;
-      let postCraft = 0;
-      let preYarn = 0;
-      let postYarn = 0;
-      let preMaterial = 0;
-      let postMaterial = 0;
-      let preShipShare = 0;
-      let postShipShare = 0;
-
-      const addCount = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
-      const addQty = (m: Map<string, number>, src: ReadonlyMap<string, number>) => {
-        for (const [k, v] of src) m.set(k, (m.get(k) ?? 0) + v);
-      };
-
+      const preSide = makeGroupSide(), postSide = makeGroupSide();
       for (const pkgId of groupIds) {
-        const pre = readPre<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
-        if (pre) {
-          for (const oid of Array.isArray(pre.orderIds) ? pre.orderIds : []) addCount(preOrderCounts, oid);
-          for (const ext of Array.isArray(pre.externalOrderIds) ? pre.externalOrderIds : []) addCount(preExtCounts, ext);
-          const t = pkgTotalsPre.get(pkgId) ?? summarizeItems(pre.itemsSnapshot, `pre package ${pkgId}`, violations);
-          addQty(preSkuQty, t.qtyBySku);
-          addQty(preSigQty, t.sigQty);
-          preTotalMin += pre.totalMin;
-          preItemsMin += t.itemsMin;
-          preCraft += t.craftFen;
-          preYarn += t.yarnFen;
-          preMaterial += t.materialFen;
-          preShipShare += t.shipShareFen;
-        }
-        const post = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
-        if (post) {
-          for (const oid of Array.isArray(post.orderIds) ? post.orderIds : []) addCount(postOrderCounts, oid);
-          for (const ext of Array.isArray(post.externalOrderIds) ? post.externalOrderIds : []) addCount(postExtCounts, ext);
-          const t = pkgTotalsPost.get(pkgId) ?? summarizeItems(post.itemsSnapshot, `post package ${pkgId}`, violations);
-          addQty(postSkuQty, t.qtyBySku);
-          addQty(postSigQty, t.sigQty);
-          postTotalMin += post.totalMin;
-          postItemsMin += t.itemsMin;
-          postCraft += t.craftFen;
-          postYarn += t.yarnFen;
-          postMaterial += t.materialFen;
-          postShipShare += t.shipShareFen;
-        }
+        const pre = readPre<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId);
+        if (pre) addPkgToSide(preSide, pre, pkgTotalsPre.get(pkgId), `pre package ${pkgId}`, f3);
+        const post = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId);
+        if (post) addPkgToSide(postSide, post, pkgTotalsPost.get(pkgId), `post package ${pkgId}`, f3);
       }
 
-      const addedOrderIds: string[] = [];
-      const removedOrderIds: string[] = [];
-      for (const oid of new Set<string>([...preOrderCounts.keys(), ...postOrderCounts.keys()])) {
-        const diff = (postOrderCounts.get(oid) ?? 0) - (preOrderCounts.get(oid) ?? 0);
-        if (diff > 0) addedOrderIds.push(oid);
-        else if (diff < 0) removedOrderIds.push(oid);
+      const addedOrderIds: string[] = [], removedOrderIds: string[] = [];
+      for (const oid of unionKeys(preSide.orderCounts, postSide.orderCounts)) {
+        const diff = (postSide.orderCounts.get(oid) ?? 0) - (preSide.orderCounts.get(oid) ?? 0);
+        if (diff > 0) addedOrderIds.push(oid); else if (diff < 0) removedOrderIds.push(oid);
       }
 
+      const sm = (msg: string) => f3(`package split/merge ${msg}`);
       if (addedOrderIds.length === 0 && removedOrderIds.length === 0) {
-        if (
-          !sameNumberMap(preExtCounts, postExtCounts) ||
-          !sameNumberMap(preSigQty, postSigQty) ||
-          preTotalMin !== postTotalMin ||
-          preCraft !== postCraft ||
-          preYarn !== postYarn ||
-          preMaterial !== postMaterial ||
-          preShipShare !== postShipShare
-        ) {
-          violations.push(`Law3: package split/merge group (${[...groupIds].join(", ")}) lost or mutated SKU/time/amount totals without order membership change`);
+        if (!sameNumberMap(preSide.extCounts, postSide.extCounts) || !sameNumberMap(preSide.sigQty, postSide.sigQty) || !samePkgMetrics(preSide.totalMin, preSide, postSide.totalMin, postSide)) {
+          sm(`group (${[...groupIds].join(", ")}) lost or mutated SKU/time/amount totals without order membership change`);
         }
       } else {
         const netExpectedSkuDelta = new Map<string, number>();
         const expectedExtAdded = new Map<string, number>();
         const expectedExtRemoved = new Map<string, number>();
-        let removedWithoutExtCount = 0;
-        let validExplicitDeltas = true;
+        let removedWithoutExtCount = 0, validExplicitDeltas = true;
 
         for (const oid of addedOrderIds) {
-          const preOrd = readPre<OrderDoc>(snap, COLLECTIONS.ORDERS, oid);
-          const postOrd = readPost<OrderDoc>(snap, COLLECTIONS.ORDERS, oid);
-          if (preOrd !== null || !postOrd) {
-            violations.push(`Law3: package merge added non-new order ${oid}`);
-            validExplicitDeltas = false;
-            continue;
-          }
-          netExpectedSkuDelta.set(postOrd.skuCode, (netExpectedSkuDelta.get(postOrd.skuCode) ?? 0) + postOrd.qty);
-          if (isNonEmptyStr(postOrd.externalOrderId)) {
-            const cleanExt = postOrd.externalOrderId.trim();
-            expectedExtAdded.set(cleanExt, (expectedExtAdded.get(cleanExt) ?? 0) + 1);
-          }
+          const preOrd = readPre<OrderDoc>(snap, C.ORDERS, oid), postOrd = readPost<OrderDoc>(snap, C.ORDERS, oid);
+          if (preOrd !== null || !postOrd) { f3(`package merge added non-new order ${oid}`); validExplicitDeltas = false; continue; }
+          addCount(netExpectedSkuDelta, postOrd.skuCode, postOrd.qty);
+          if (isNonEmptyStr(postOrd.externalOrderId)) addCount(expectedExtAdded, postOrd.externalOrderId.trim());
         }
 
         for (const oid of removedOrderIds) {
-          const postOrd = readPost<OrderDoc>(snap, COLLECTIONS.ORDERS, oid);
+          const postOrd = readPost<OrderDoc>(snap, C.ORDERS, oid);
           if (!postOrd || !TERMINAL_ORDER_STATUSES.has(postOrd.status)) {
-            violations.push(`Law3: package split/update dropped order ${oid} without child package or terminal order status`);
+            f3(`package split/update dropped order ${oid} without child package or terminal order status`);
             validExplicitDeltas = false;
             continue;
           }
-          netExpectedSkuDelta.set(postOrd.skuCode, (netExpectedSkuDelta.get(postOrd.skuCode) ?? 0) - postOrd.qty);
+          addCount(netExpectedSkuDelta, postOrd.skuCode, -postOrd.qty);
           if (isNonEmptyStr(postOrd.externalOrderId)) {
-            const cleanExt = postOrd.externalOrderId.trim();
-            expectedExtRemoved.set(cleanExt, (expectedExtRemoved.get(cleanExt) ?? 0) + 1);
+            addCount(expectedExtRemoved, postOrd.externalOrderId.trim());
           } else {
             const idxExts = collectObservedExternalIdsForOrder(snap, oid);
-            if (idxExts.length > 0) {
-              for (const ext of idxExts) expectedExtRemoved.set(ext, (expectedExtRemoved.get(ext) ?? 0) + 1);
-            } else {
-              removedWithoutExtCount++;
-            }
+            if (idxExts.length > 0) for (const ext of idxExts) addCount(expectedExtRemoved, ext);
+            else removedWithoutExtCount++;
           }
         }
 
         if (validExplicitDeltas) {
-          for (const sku of new Set<string>([...preSkuQty.keys(), ...postSkuQty.keys(), ...netExpectedSkuDelta.keys()])) {
-            const actualDelta = (postSkuQty.get(sku) ?? 0) - (preSkuQty.get(sku) ?? 0);
+          for (const sku of unionKeys(preSide.skuQty, postSide.skuQty, netExpectedSkuDelta)) {
+            const actualDelta = (postSide.skuQty.get(sku) ?? 0) - (preSide.skuQty.get(sku) ?? 0);
             const expectedDelta = netExpectedSkuDelta.get(sku) ?? 0;
-            if (actualDelta !== expectedDelta) {
-              violations.push(`Law3: package split/merge SKU ${sku} qty delta=${actualDelta} != expected=${expectedDelta}`);
+            if (actualDelta !== expectedDelta) sm(`SKU ${sku} qty delta=${actualDelta} != expected=${expectedDelta}`);
+          }
+          const sigCheck = removedOrderIds.length === 0
+            ? [preSide.sigQty, postSide.sigQty, "merge", "existing"] as const
+            : addedOrderIds.length === 0 ? [postSide.sigQty, preSide.sigQty, "detach", "surviving"] as const : null;
+          if (sigCheck) {
+            const [src, dst, op, verb] = sigCheck;
+            for (const [sig, n] of src) {
+              if ((dst.get(sig) ?? 0) < n) { f3(`package ${op} altered ${verb} item snapshot signature (${sig.split("\0")[0]})`); break; }
             }
           }
-          if (removedOrderIds.length === 0) {
-            for (const [sig, preCount] of preSigQty) {
-              if ((postSigQty.get(sig) ?? 0) < preCount) {
-                violations.push(`Law3: package merge altered existing item snapshot signature (${sig.split("\0")[0]})`);
-                break;
-              }
-            }
-          } else if (addedOrderIds.length === 0) {
-            for (const [sig, postCount] of postSigQty) {
-              if (postCount > (preSigQty.get(sig) ?? 0)) {
-                violations.push(`Law3: package detach altered surviving item snapshot signature (${sig.split("\0")[0]})`);
-                break;
-              }
-            }
-          }
-          if (postTotalMin - preTotalMin !== postItemsMin - preItemsMin) {
-            violations.push(`Law3: package split/merge totalMin delta=${postTotalMin - preTotalMin} != itemsSnapshot standardMin delta=${postItemsMin - preItemsMin}`);
-          }
+          const totalMinDelta = postSide.totalMin - preSide.totalMin, itemsMinDelta = postSide.itemsMin - preSide.itemsMin;
+          if (totalMinDelta !== itemsMinDelta) sm(`totalMin delta=${totalMinDelta} != itemsSnapshot standardMin delta=${itemsMinDelta}`);
           let unexplainedRemovedExts = 0;
-          for (const ext of new Set<string>([...preExtCounts.keys(), ...postExtCounts.keys(), ...expectedExtAdded.keys(), ...expectedExtRemoved.keys()])) {
-            const diff = (postExtCounts.get(ext) ?? 0) - (preExtCounts.get(ext) ?? 0);
-            const expAdd = expectedExtAdded.get(ext) ?? 0;
-            const expRem = expectedExtRemoved.get(ext) ?? 0;
+          for (const ext of unionKeys(preSide.extCounts, postSide.extCounts, expectedExtAdded, expectedExtRemoved)) {
+            const diff = (postSide.extCounts.get(ext) ?? 0) - (preSide.extCounts.get(ext) ?? 0);
+            const expAdd = expectedExtAdded.get(ext) ?? 0, expRem = expectedExtRemoved.get(ext) ?? 0;
             const netExp = expAdd - expRem;
-            if (diff > netExp) {
-              violations.push(`Law3: package split/merge added unexplained externalOrderId ${ext} (delta=${diff}, expected=${netExp})`);
-            } else if (diff < netExp) {
-              const shortfall = netExp - diff;
-              if (removedWithoutExtCount > 0 && expRem === 0 && expAdd === 0) {
-                unexplainedRemovedExts += shortfall;
-              } else {
-                violations.push(`Law3: package split/merge dropped externalOrderId ${ext} (delta=${diff}, expected=${netExp})`);
-              }
+            if (diff < netExp && removedWithoutExtCount > 0 && expRem === 0 && expAdd === 0) {
+              unexplainedRemovedExts += netExp - diff;
+            } else if (diff !== netExp) {
+              sm(`${diff > netExp ? "added unexplained" : "dropped"} externalOrderId ${ext} (delta=${diff}, expected=${netExp})`);
             }
           }
           if (unexplainedRemovedExts > removedWithoutExtCount) {
-            violations.push(`Law3: package split/merge dropped ${unexplainedRemovedExts} externalOrderId(s) exceeding ${removedWithoutExtCount} detached order(s) without externalOrderId`);
+            sm(`dropped ${unexplainedRemovedExts} externalOrderId(s) exceeding ${removedWithoutExtCount} detached order(s) without externalOrderId`);
           }
         }
       }
@@ -776,179 +557,118 @@ function checkLaw3PackageConservationAndIndices(snap: TxMutationSnapshot, violat
   if (postIndices) {
     for (const [idxId, raw] of postIndices) {
       if (raw === null) continue;
-      const idx = raw as ExternalOrderIndexDoc;
+      const idx = raw as ExternalOrderIndexDoc, idxRef = scoped(f3, "externalOrderIndex", idxId);
       const kind = classifyExtIndex({ ...idx, _id: idxId as ExternalOrderIndexDoc["_id"] });
-      if (kind === "ambiguous") {
-        violations.push(`Law3: externalOrderIndex ${idxId} has ambiguous or conflicting purpose/ownership fields`);
-        continue;
-      }
-      const pkg = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, idx.packageId);
-      if (pkg === null) {
-        violations.push(`Law3: externalOrderIndex ${idxId} references missing package ${idx.packageId}`);
-        continue;
-      }
+      if (kind === AMBIG) { idxRef("has ambiguous or conflicting purpose/ownership fields"); continue; }
+      const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, idx.packageId);
+      if (pkg === null) { idxRef(`references missing package ${idx.packageId}`); continue; }
       if (pkg === undefined) continue;
-      if (!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) {
-        violations.push(`Law3: externalOrderIndex ${idxId} references package ${idx.packageId} with empty orderIds`);
-        continue;
-      }
-      if (kind === "fulfillment" && !pkg.orderIds.includes(idx.orderId)) {
-        violations.push(`Law3: fulfillment externalOrderIndex ${idxId} orderId ${idx.orderId} is missing from package ${idx.packageId}`);
+      if (!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) { idxRef(`references package ${idx.packageId} with empty orderIds`); continue; }
+      if (kind === FULFILL && !pkg.orderIds.includes(idx.orderId)) {
+        f3(`${FULFILL} externalOrderIndex ${idxId} orderId ${idx.orderId} is missing from package ${idx.packageId}`);
       }
     }
   }
 }
 
 function checkLaw4PackageShipmentPair(snap: TxMutationSnapshot, violations: string[]): void {
-  const postShips = snap.postDocs.get(COLLECTIONS.SHIPMENTS);
-  const postPkgs = snap.postDocs.get(COLLECTIONS.ORDER_PACKAGES);
-  const touchedPkgIds = new Set<string>();
+  const f4 = lawReporter(violations, 4);
+  const postShips = snap.postDocs.get(C.SHIPMENTS);
+  const touchedPkgIds = new Set<string>(snap.postDocs.get(C.ORDER_PACKAGES)?.keys() ?? []);
 
-  if (postPkgs) {
-    for (const id of postPkgs.keys()) touchedPkgIds.add(id);
-  }
   if (postShips) {
     for (const [shipId, raw] of postShips) {
-      if (raw === null) {
-        if (shipId.startsWith("ship_")) touchedPkgIds.add(shipId.slice(5));
-        continue;
-      }
+      if (raw === null) { if (shipId.startsWith("ship_")) touchedPkgIds.add(shipId.slice(5)); continue; }
       const ship = raw as ShipmentDoc;
-      if (!isSafeId(ship.packageId)) {
-        violations.push(`Law4: shipment ${shipId} has missing or unsafe packageId`);
-        continue;
-      }
-      const expectedShipId = shipmentId(ship.packageId);
-      if (shipId !== expectedShipId) {
-        violations.push(`Law4: non-canonical ShipmentId ${shipId} for package ${ship.packageId} (expected ${expectedShipId})`);
-      }
-      const pkg = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, ship.packageId);
-      if (!pkg) {
-        violations.push(`Law4: orphan shipment ${shipId} references missing package ${ship.packageId}`);
-      }
+      if (!isSafeId(ship.packageId)) { f4(`shipment ${shipId} has missing or unsafe packageId`); continue; }
+      checkCanonicalId(f4, "ShipmentId", shipId, shipmentId(ship.packageId), `package ${ship.packageId}`);
+      if (!readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, ship.packageId)) f4(`orphan shipment ${shipId} references missing package ${ship.packageId}`);
       touchedPkgIds.add(ship.packageId);
     }
   }
 
   for (const pkgId of touchedPkgIds) {
-    const pkg = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
+    const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId);
     if (!pkg) continue;
-    const expectedShipId = shipmentId(pkgId);
-    const ship = readPost<ShipmentDoc>(snap, COLLECTIONS.SHIPMENTS, expectedShipId);
+    const expectedShipId = shipmentId(pkgId), ship = readPost<ShipmentDoc>(snap, C.SHIPMENTS, expectedShipId);
     if (ship === undefined) {
-      const pre = readPre<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
+      const pre = readPre<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId);
       if (pre && POST_PICKUP_PACKAGE_STATUSES.has(pre.status) && POST_PICKUP_PACKAGE_STATUSES.has(pkg.status)) continue;
     }
-    if (ship && ship._id !== expectedShipId) {
-      violations.push(`Law4: non-canonical ShipmentId ${ship._id} for package ${pkgId} (expected ${expectedShipId})`);
-    }
-    for (const v of checkPackageShipmentInvariant(pkg, ship ?? null)) {
-      violations.push(`Law4: ${v}`);
-    }
+    if (ship) checkCanonicalId(f4, "ShipmentId", ship._id, expectedShipId, `package ${pkgId}`);
+    for (const v of checkPackageShipmentInvariant(pkg, ship ?? null)) f4(v);
   }
 }
 
 function checkLaw5OffersAndBagStickers(snap: TxMutationSnapshot, violations: string[]): void {
-  const postOffers = snap.postDocs.get(COLLECTIONS.DISPATCH_OFFERS);
-  const preOffers = snap.preDocs.get(COLLECTIONS.DISPATCH_OFFERS);
-  const postPkgs = snap.postDocs.get(COLLECTIONS.ORDER_PACKAGES);
-  const postStickers = snap.postDocs.get(COLLECTIONS.BAG_STICKERS);
+  const f5 = lawReporter(violations, 5);
+  const postOffers = snap.postDocs.get(C.DISPATCH_OFFERS), preOffers = snap.preDocs.get(C.DISPATCH_OFFERS);
+  const postPkgs = snap.postDocs.get(C.ORDER_PACKAGES), postStickers = snap.postDocs.get(C.BAG_STICKERS);
 
   if (postOffers) {
     const touchedOfferPkgIds = new Set<string>();
     for (const [offerId, raw] of postOffers) {
       if (raw === null) continue;
       const offer = raw as DispatchOfferDoc;
-      if (!isSafeId(offer.packageId) || !Number.isSafeInteger(offer.attemptNo) || offer.attemptNo < 1) {
-        violations.push(`Law5: dispatch offer ${offerId} has invalid packageId or attemptNo`);
-        continue;
-      }
-      const expectedOfferId = dispatchOfferId(offer.packageId, offer.attemptNo);
-      if (offerId !== expectedOfferId) {
-        violations.push(`Law5: non-canonical DispatchOfferId ${offerId} for (${offer.packageId}, ${offer.attemptNo}) (expected ${expectedOfferId})`);
-      }
+      if (!isSafeId(offer.packageId) || !isPosSafeInt(offer.attemptNo)) { f5(`dispatch offer ${offerId} has invalid packageId or attemptNo`); continue; }
+      checkCanonicalId(f5, "DispatchOfferId", offerId, dispatchOfferId(offer.packageId, offer.attemptNo), `(${offer.packageId}, ${offer.attemptNo})`);
       touchedOfferPkgIds.add(offer.packageId);
-      const pkg = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, offer.packageId);
-      if (offer.status === "pending") {
-        if (!pkg) {
-          violations.push(`Law5: pending dispatch offer ${offerId} references missing package ${offer.packageId}`);
-        } else if (
-          pkg.status !== "offered" ||
-          pkg.assignedWeaverId !== offer.weaverId ||
-          pkg.attemptCount !== offer.attemptNo
-        ) {
-          violations.push(
-            `Law5: pending dispatch offer ${offerId} disagrees with package ${pkg._id} (status=${pkg.status}, weaver=${String(pkg.assignedWeaverId)}, attempt=${pkg.attemptCount})`,
-          );
-        }
-      } else if (offer.status === "accepted") {
-        if (!pkg) {
-          violations.push(`Law5: accepted dispatch offer ${offerId} references missing package ${offer.packageId}`);
-        } else if (ACCEPTED_OFFER_FORBIDDEN_PKG_STATUSES.has(pkg.status) || pkg.assignedWeaverId !== offer.weaverId) {
-          violations.push(
-            `Law5: accepted dispatch offer ${offerId} disagrees with package ${pkg._id} (status=${pkg.status}, assignedWeaver=${String(pkg.assignedWeaverId)}, offerWeaver=${String(offer.weaverId)})`,
-          );
-        }
+      if (offer.status !== "pending" && offer.status !== "accepted") continue;
+      const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, offer.packageId);
+      const disagree = (detail: string) => f5(`${offer.status} dispatch offer ${offerId} disagrees with package ${pkg!._id} (status=${pkg!.status}, ${detail})`);
+      if (!pkg) f5(`${offer.status} dispatch offer ${offerId} references missing package ${offer.packageId}`);
+      else if (offer.status === "pending" && (pkg.status !== "offered" || pkg.assignedWeaverId !== offer.weaverId || pkg.attemptCount !== offer.attemptNo)) {
+        disagree(`weaver=${String(pkg.assignedWeaverId)}, attempt=${pkg.attemptCount}`);
+      } else if (offer.status === "accepted" && (ACCEPTED_OFFER_FORBIDDEN_PKG_STATUSES.has(pkg.status) || pkg.assignedWeaverId !== offer.weaverId)) {
+        disagree(`assignedWeaver=${String(pkg.assignedWeaverId)}, offerWeaver=${String(offer.weaverId)}`);
       }
     }
 
-    const pendingByPkg = new Map<string, string[]>();
-    const acceptedByPkg = new Map<string, string[]>();
-    for (const offerId of new Set<string>([...(preOffers?.keys() ?? []), ...postOffers.keys()])) {
-      const offer = readPost<DispatchOfferDoc>(snap, COLLECTIONS.DISPATCH_OFFERS, offerId);
+    const pendingByPkg = new Map<string, string[]>(), acceptedByPkg = new Map<string, string[]>();
+    for (const offerId of unionKeys(preOffers, postOffers)) {
+      const offer = readPost<DispatchOfferDoc>(snap, C.DISPATCH_OFFERS, offerId);
       if (!offer || !touchedOfferPkgIds.has(offer.packageId)) continue;
-      if (offer.status === "pending") {
-        (pendingByPkg.get(offer.packageId) ?? pendingByPkg.set(offer.packageId, []).get(offer.packageId)!).push(offerId);
-      } else if (offer.status === "accepted") {
-        (acceptedByPkg.get(offer.packageId) ?? acceptedByPkg.set(offer.packageId, []).get(offer.packageId)!).push(offerId);
-      }
+      if (offer.status === "pending") pushToList(pendingByPkg, offer.packageId, offerId);
+      else if (offer.status === "accepted") pushToList(acceptedByPkg, offer.packageId, offerId);
     }
     for (const pkgId of touchedOfferPkgIds) {
-      const pend = pendingByPkg.get(pkgId) ?? [];
-      const acc = acceptedByPkg.get(pkgId) ?? [];
-      if (pend.length > 1) violations.push(`Law5: package ${pkgId} has multiple pending dispatch offers (${pend.join(", ")})`);
-      if (acc.length > 1) violations.push(`Law5: package ${pkgId} has multiple accepted dispatch offers (${acc.join(", ")})`);
-      if (pend.length > 0 && acc.length > 0) {
-        violations.push(`Law5: package ${pkgId} has simultaneous pending and accepted dispatch offers (${[...pend, ...acc].join(", ")})`);
+      const pend = pendingByPkg.get(pkgId) ?? [], acc = acceptedByPkg.get(pkgId) ?? [];
+      for (const [lbl, list] of [["pending", pend], ["accepted", acc]] as const) {
+        if (list.length > 1) f5(`package ${pkgId} has multiple ${lbl} dispatch offers (${list.join(", ")})`);
       }
+      if (pend.length > 0 && acc.length > 0) f5(`package ${pkgId} has simultaneous pending and accepted dispatch offers (${[...pend, ...acc].join(", ")})`);
     }
   }
 
   if (postPkgs) {
     for (const [pkgId, raw] of postPkgs) {
       if (raw === null) continue;
-      const pkg = raw as OrderPackageDoc;
-      const pre = readPre<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, pkgId);
-      if (pre && pre.status === "offered" && (pkg.status !== "offered" || pkg.attemptCount !== pre.attemptCount || pkg.assignedWeaverId !== pre.assignedWeaverId)) {
+      const pkg = raw as OrderPackageDoc, pre = readPre<OrderPackageDoc>(snap, C.ORDER_PACKAGES, pkgId);
+      const offerSlotChanged = !pre || pre.status !== pkg.status || pre.attemptCount !== pkg.attemptCount || pre.assignedWeaverId !== pkg.assignedWeaverId;
+      if (pre?.status === "offered" && offerSlotChanged) {
         const oldOfferId = dispatchOfferId(pkg._id, pre.attemptCount);
-        const oldOffer = readPost<DispatchOfferDoc>(snap, COLLECTIONS.DISPATCH_OFFERS, oldOfferId);
-        if (oldOffer && oldOffer.status === "pending") {
-          violations.push(`Law5: package ${pkgId} left offered state (attempt=${pre.attemptCount}) while offer ${oldOfferId} remains pending`);
+        if (readPost<DispatchOfferDoc>(snap, C.DISPATCH_OFFERS, oldOfferId)?.status === "pending") {
+          f5(`package ${pkgId} left offered state (attempt=${pre.attemptCount}) while offer ${oldOfferId} remains pending`);
         }
       }
-      if (pkg.status === "offered" && (!pre || pre.status !== "offered" || pre.attemptCount !== pkg.attemptCount || pre.assignedWeaverId !== pkg.assignedWeaverId)) {
+      if (pkg.status === "offered" && offerSlotChanged) {
         const expectedOfferId = dispatchOfferId(pkg._id, pkg.attemptCount);
-        const offer = readPost<DispatchOfferDoc>(snap, COLLECTIONS.DISPATCH_OFFERS, expectedOfferId);
+        const offer = readPost<DispatchOfferDoc>(snap, C.DISPATCH_OFFERS, expectedOfferId);
         if (!offer || offer.status !== "pending" || offer.weaverId !== pkg.assignedWeaverId || offer.attemptNo !== pkg.attemptCount) {
-          violations.push(`Law5: offered package ${pkgId} lacks matching pending dispatch offer ${expectedOfferId}`);
+          f5(`offered package ${pkgId} lacks matching pending dispatch offer ${expectedOfferId}`);
         }
       }
       if (pre?.bagQrCode && pre.bagQrCode !== pkg.bagQrCode && isSafeId(pre.bagQrCode)) {
-        const oldStkId = bagStickerId(pre.bagQrCode);
-        const oldStk = readPost<BagStickerDoc>(snap, COLLECTIONS.BAG_STICKERS, oldStkId);
-        if (oldStk && oldStk.status === "bound" && oldStk.boundPackageId === pkg._id) {
-          violations.push(`Law5: package ${pkgId} cleared/replaced bagQrCode ${pre.bagQrCode} while sticker ${oldStkId} remains bound`);
+        const oldStkId = bagStickerId(pre.bagQrCode), oldStk = readPost<BagStickerDoc>(snap, C.BAG_STICKERS, oldStkId);
+        if (isBoundTo(oldStk, pkg)) {
+          f5(`package ${pkgId} cleared/replaced bagQrCode ${pre.bagQrCode} while sticker ${oldStkId} remains bound`);
         }
       }
-      if (pkg.bagQrCode && !INACTIVE_PACKAGE_STATUSES.has(pkg.status) && (!pre || pre.bagQrCode !== pkg.bagQrCode)) {
-        if (!isSafeId(pkg.bagQrCode)) {
-          violations.push(`Law5: package ${pkgId} has unsafe bagQrCode ${String(pkg.bagQrCode)}`);
-          continue;
-        }
-        const stkId = bagStickerId(pkg.bagQrCode);
-        const stk = readPost<BagStickerDoc>(snap, COLLECTIONS.BAG_STICKERS, stkId);
-        if (!stk || stk.status !== "bound" || stk.boundPackageId !== pkg._id || stk.code !== pkg.bagQrCode) {
-          violations.push(`Law5: package ${pkgId} bagQrCode ${pkg.bagQrCode} lacks matching bound bag sticker ${stkId}`);
+      if (pkg.bagQrCode && !INACTIVE_PACKAGE_STATUSES.has(pkg.status) && pre?.bagQrCode !== pkg.bagQrCode) {
+        if (!isSafeId(pkg.bagQrCode)) { f5(`package ${pkgId} has unsafe bagQrCode ${String(pkg.bagQrCode)}`); continue; }
+        const stkId = bagStickerId(pkg.bagQrCode), stk = readPost<BagStickerDoc>(snap, C.BAG_STICKERS, stkId);
+        if (!isBoundTo(stk, pkg) || stk!.code !== pkg.bagQrCode) {
+          f5(`package ${pkgId} bagQrCode ${pkg.bagQrCode} lacks matching bound bag sticker ${stkId}`);
         }
       }
     }
@@ -957,37 +677,23 @@ function checkLaw5OffersAndBagStickers(snap: TxMutationSnapshot, violations: str
   if (postStickers) {
     for (const [stkId, raw] of postStickers) {
       if (raw === null) continue;
-      const stk = raw as BagStickerDoc;
-      if (!isSafeId(stk.code)) {
-        violations.push(`Law5: bag sticker ${stkId} has missing or unsafe code`);
-        continue;
-      }
-      const expectedStkId = bagStickerId(stk.code);
-      if (stkId !== expectedStkId) {
-        violations.push(`Law5: non-canonical BagStickerId ${stkId} for code ${stk.code} (expected ${expectedStkId})`);
-      }
-      const preStk = readPre<BagStickerDoc>(snap, COLLECTIONS.BAG_STICKERS, stkId);
+      const stk = raw as BagStickerDoc, stkRef = scoped(f5, "bound bag sticker", stkId);
+      if (!isSafeId(stk.code)) { f5(`bag sticker ${stkId} has missing or unsafe code`); continue; }
+      checkCanonicalId(f5, "BagStickerId", stkId, bagStickerId(stk.code), `code ${stk.code}`);
+      const preStk = readPre<BagStickerDoc>(snap, C.BAG_STICKERS, stkId);
       if (stk.status !== "bound") {
         if (preStk?.status === "bound" && preStk.boundPackageId) {
-          const pkg = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, preStk.boundPackageId);
+          const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, preStk.boundPackageId);
           if (pkg && !INACTIVE_PACKAGE_STATUSES.has(pkg.status) && pkg.bagQrCode === stk.code) {
-            violations.push(`Law5: bag sticker ${stkId} left bound status (${stk.status}) while active package ${pkg._id} still holds bagQrCode ${stk.code}`);
+            f5(`bag sticker ${stkId} left bound status (${stk.status}) while active package ${pkg._id} still holds bagQrCode ${stk.code}`);
           }
         }
         continue;
       }
-      if (!isSafeId(stk.boundPackageId)) {
-        violations.push(`Law5: bound bag sticker ${stkId} missing or unsafe boundPackageId`);
-        continue;
-      }
-      const pkg = readPost<OrderPackageDoc>(snap, COLLECTIONS.ORDER_PACKAGES, stk.boundPackageId);
-      if (!pkg) {
-        violations.push(`Law5: bound bag sticker ${stkId} references missing package ${stk.boundPackageId}`);
-        continue;
-      }
-      if (pkg.bagQrCode !== stk.code) {
-        violations.push(`Law5: bound bag sticker ${stkId} (code=${stk.code}) disagrees with package ${pkg._id} bagQrCode=${String(pkg.bagQrCode)}`);
-      }
+      if (!isSafeId(stk.boundPackageId)) { stkRef("missing or unsafe boundPackageId"); continue; }
+      const pkg = readPost<OrderPackageDoc>(snap, C.ORDER_PACKAGES, stk.boundPackageId);
+      if (!pkg) { stkRef(`references missing package ${stk.boundPackageId}`); continue; }
+      if (pkg.bagQrCode !== stk.code) stkRef(`(code=${stk.code}) disagrees with package ${pkg._id} bagQrCode=${String(pkg.bagQrCode)}`);
     }
   }
 }
