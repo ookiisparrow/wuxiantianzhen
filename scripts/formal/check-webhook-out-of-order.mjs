@@ -37,7 +37,7 @@ const MAIN_CFG_FILENAME = "WebhookOutOfOrder.cfg";
 const SKILL_REL = ".agents/skills/verify-webhook-out-of-order-formal/SKILL.md";
 const TLA_SHA256 = DEFAULT_TLA_SHA256;
 
-export const SYNC_COMMIT = "f0e3a28";
+export const SYNC_COMMIT = "7d6be97";
 export const SYNC_COVERED_SHA256 = "b7d98b84da6609a38d507bf8197d47e95f92c8442dc8c66d2329a7f95581a059";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
