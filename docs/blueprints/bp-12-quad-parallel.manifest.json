@@ -173,7 +173,7 @@
       "id": "BP12-B2",
       "title": "小程序更新弹窗防闩锁文案与契约兼容门禁边角加固",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -192,7 +192,10 @@
       "branch": "fix/bp12-b2-mp-upgrade-latch-and-contract-compat",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B2",
-      "acceptanceSummary": "Closes #160, Closes #159：在 packages/mp-weaver/utils/cloud.ts 与 packages/mp-buyer/utils/cloud.ts 跟踪 onUpdateReady 就绪态后再调 applyUpdate()、在 showModal.success 复位 upgradeModalShowing、避免回调内重复注册 onUpdateReady、分离可点击弹窗 CTA 与非交互 toast/error 文案并通过 check-weaver-ux；在 scripts/check-contract-compat.mjs 处理 SpreadElement、解析 *ContractMap 具名类型别名并在浅克隆缺失 SemVer tag 时显式告警/Fail-Closed；在 bp10_05_protocol_epoch_and_contract_gate.test.ts 按 CI 分档 < 3000ms 断言（严禁修改 Territory S 下的 packages/mp-*/__tests__/*；#159 第 4 项 Gate #13 已在 PR #182 合入）。"
+      "acceptanceSummary": "Closes #160, Closes #159：在 packages/mp-weaver/utils/cloud.ts 与 packages/mp-buyer/utils/cloud.ts 跟踪 onUpdateReady 就绪态后再调 applyUpdate()、在 showModal.success 复位 upgradeModalShowing、避免回调内重复注册 onUpdateReady、分离可点击弹窗 CTA 与非交互 toast/error 文案并通过 check-weaver-ux；在 scripts/check-contract-compat.mjs 处理 SpreadElement、解析 *ContractMap 具名类型别名并在浅克隆缺失 SemVer tag 时显式告警/Fail-Closed；在 bp10_05_protocol_epoch_and_contract_gate.test.ts 按 CI 分档 < 3000ms 断言（严禁修改 Territory S 下的 packages/mp-*/__tests__/*；#159 第 4 项 Gate #13 已在 PR #182 合入）。",
+      "netProdLines": 191,
+      "cloudBundleBytes": 1009005,
+      "note": "mp-buyer/utils/cloud.ts +36, mp-weaver/utils/cloud.ts +33, scripts/check-contract-compat.mjs +122. Cloud/shared production code untouched; cloud bundle 1,009,005 B matches origin/main b857195. #159 item 4 (Gate #13) already merged in PR #182; bp10_05 wall-clock CI gating already merged in PR #176 (93b52a4)."
     },
     {
       "id": "BP12-C2",
