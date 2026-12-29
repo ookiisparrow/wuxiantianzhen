@@ -33,6 +33,97 @@ const BROWSER_GLOBALS = new Set([
   "console", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
   "globalThis", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined",
 ]);
+const MP_GLOBALS = new Set([...BROWSER_GLOBALS, "wx"]);
+const MP_RUNTIME_PRIMITIVES_TS = `export type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
+export type CloudRuntimeHost = { cloudEnvId?: string; cloudResourceAppid?: string; _cloudInstance?: WxCloudInstance | null; _cloudInitPromise?: Promise<WxCloudInstance> | null };
+
+export const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
+export const UPGRADE_FALLBACK_COPY = "小程序有新功能啦，请稍后重新打开小程序";
+const UPDATE_NOT_READY_COPY = "更新还没准备好，请稍后再试";
+
+export const apiErr = (message: string, code?: string): Error & { code?: string } => Object.assign(new Error(message), code ? { code } : {});
+
+export function createUpdateManagerController(): { register: () => void; prompt: (existingUm?: WxUpdateManager) => void } {
+  let modalShowing = false;
+  let bound = false;
+  let ready = false;
+  let pendingApply = false;
+  let boundUm: WxUpdateManager | undefined;
+  const ensure = (existingUm?: WxUpdateManager): WxUpdateManager | undefined => {
+    const um = existingUm ?? boundUm ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
+    if (!um) return undefined;
+    if (!bound) {
+      bound = true;
+      boundUm = um;
+      um.onUpdateReady(() => {
+        ready = true;
+        if (pendingApply) { pendingApply = false; um.applyUpdate(); return; }
+        prompt(um);
+      });
+      um.onUpdateFailed(() => {
+        ready = false;
+        pendingApply = false;
+        wx?.showToast?.({ title: UPDATE_NOT_READY_COPY, icon: "none", duration: 2600 });
+      });
+    }
+    return um;
+  };
+  const prompt = (existingUm?: WxUpdateManager): void => {
+    if (modalShowing) return;
+    const um = ensure(existingUm);
+    if (!um || !ready) {
+      if (um && !wx?.showModal) pendingApply = true;
+      wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
+      return;
+    }
+    if (!wx?.showModal) { um.applyUpdate(); return; }
+    modalShowing = true;
+    wx.showModal({
+      title: "发现新版本",
+      content: UPGRADE_PROMPT_COPY,
+      showCancel: false,
+      confirmText: "立即更新",
+      success: (res) => { modalShowing = false; if (res?.confirm && ready) um.applyUpdate(); },
+      fail: () => { modalShowing = false; },
+    });
+  };
+  return { register: () => { ensure(); }, prompt };
+}
+
+export function postLocalJson<T = Record<string, unknown>>(url: string, data: Record<string, unknown>): Promise<CloudResult<T>> {
+  return new Promise((resolve, reject) => wx.request({
+    url, method: "POST", header: { "Content-Type": "application/json" }, timeout: 15_000, data,
+    success({ statusCode, data: p }) {
+      const rec = isRecord(p) ? p : null;
+      if (typeof statusCode === "number" && statusCode >= 400) return reject(apiErr(typeof rec?.message === "string" ? rec.message : \`请求失败 (\${statusCode})\`, typeof rec?.code === "string" ? rec.code : "HTTP_ERROR"));
+      if (!rec) return reject(apiErr("服务端返回数据格式异常，请稍后重试", "INVALID_RESPONSE"));
+      resolve(rec as unknown as CloudResult<T>);
+    },
+    fail(err) {
+      const raw = readErrorMessage(err);
+      reject(apiErr(raw.includes("url not in domain list") ? "手机预览请先点右上角「···」选「打开调试」，重启后即可连上电脑联调服务" : raw || "无法连接本机联调服务，请确认手机和电脑在同一 Wi-Fi 并已运行 npm run dev", "NETWORK_ERROR"));
+    },
+  }));
+}
+
+export function initCloudRuntime(gd: CloudRuntimeHost): void {
+  if (!wx?.cloud) return;
+  const resourceAppid = String(gd?.cloudResourceAppid || "").trim(), resourceEnv = String(gd?.cloudEnvId || "").trim();
+  if (resourceAppid && resourceEnv && typeof wx.cloud.Cloud === "function") {
+    const shared = new wx.cloud.Cloud({ resourceAppid, resourceEnv });
+    gd._cloudInstance = shared;
+    gd._cloudInitPromise = Promise.resolve(shared.init()).then(() => shared).catch((err) => { gd._cloudInitPromise = gd._cloudInstance = null; throw err; });
+    return;
+  }
+  void wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
+}
+
+export async function resolveCloudClient(gd?: CloudRuntimeHost): Promise<WxCloudInstance> {
+  if (gd && !gd._cloudInitPromise && !gd._cloudInstance && gd.cloudResourceAppid && gd.cloudEnvId && wx?.cloud?.Cloud) initCloudRuntime(gd);
+  const client = (await gd?._cloudInitPromise) || gd?._cloudInstance || wx?.cloud;
+  if (!client || typeof client.callFunction !== "function") throw apiErr("云服务暂不可用，请稍后重试", "CLOUD_UNAVAILABLE");
+  return client;
+}`;
 
 function parseModuleAst(source, label) {
   const parsed = parseJsTsAst(source, label, { sourceType: "module" });
@@ -361,8 +452,8 @@ export function findUnboundIdentifiers(jsSource, label, allowedGlobals = BROWSER
   return unbound;
 }
 
-function assertNoUnboundIdentifiers(jsSource, label) {
-  const unbound = findUnboundIdentifiers(jsSource, label);
+function assertNoUnboundIdentifiers(jsSource, label, allowedGlobals = BROWSER_GLOBALS) {
+  const unbound = findUnboundIdentifiers(jsSource, label, allowedGlobals);
   if (unbound.length > 0) {
     const details = unbound.map((u) => `${u.name} (line ${u.line})`).join(", ");
     throw new Error(`Unbound identifier(s) detected in generated ${label}: ${details}`);
@@ -474,9 +565,14 @@ export function buildSharedBrowserArtifacts() {
     .filter((action) => CLOUD_ACTION_META[action].domain === "weaver" && CLOUD_ACTION_META[action].readOnly)
     .sort();
   const readOnlyWeaverBlock = `export const READ_ONLY_WEAVER_ACTIONS = Object.freeze([\n${readOnlyWeaverActions.map((a) => `  ${JSON.stringify(a)},`).join("\n")}\n] as const);\n`;
-  const mpWeaverSharedPrimitivesTs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${cleanStripped(primSource)}\n${readOnlyWeaverBlock}`;
+  stripAllowedImports(MP_RUNTIME_PRIMITIVES_TS, parseModuleAst(MP_RUNTIME_PRIMITIVES_TS, "MP_RUNTIME_PRIMITIVES_TS.ts"), new Set(), "MP_RUNTIME_PRIMITIVES_TS.ts");
+  const mpHeader = `/// <reference path="../typings/wx.d.ts" />\n// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts + scripts/sync-shared-browser.mjs — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n`;
+  const mpRuntimeBlock = `${cleanStripped(MP_RUNTIME_PRIMITIVES_TS)}`;
+  const mpWeaverSharedPrimitivesTs = `${mpHeader}${cleanStripped(primSource)}\n${readOnlyWeaverBlock}\n${mpRuntimeBlock}`;
   const buyerRefundTriggersBlock = `export const BUYER_REFUND_TRIGGERS = Object.freeze([\n${BUYER_REFUND_TRIGGERS.map((t) => `  ${JSON.stringify(t)},`).join("\n")}\n] as const);\n`;
-  const mpBuyerSharedPrimitivesTs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${cleanStripped(primSource)}\n${buyerRefundTriggersBlock}`;
+  const mpBuyerSharedPrimitivesTs = `${mpHeader}${cleanStripped(primSource)}\n${buyerRefundTriggersBlock}\n${mpRuntimeBlock}`;
+  assertNoUnboundIdentifiers(cleanStripped(stripTypeScriptTypes(mpWeaverSharedPrimitivesTs, { mode: "strip" })), "packages/mp-weaver/utils/sharedPrimitives.ts", MP_GLOBALS);
+  assertNoUnboundIdentifiers(cleanStripped(stripTypeScriptTypes(mpBuyerSharedPrimitivesTs, { mode: "strip" })), "packages/mp-buyer/utils/sharedPrimitives.ts", MP_GLOBALS);
 
   return { adminJs, adminDts, adminCsvJs, adminCsvDts, inPageTs, mpWeaverSharedPrimitivesTs, mpBuyerSharedPrimitivesTs };
 }

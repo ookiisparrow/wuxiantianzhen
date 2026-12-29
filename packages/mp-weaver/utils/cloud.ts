@@ -8,15 +8,25 @@ import type {
 } from "../../shared/src/contracts/cloudContracts.ts";
 import {
   READ_ONLY_WEAVER_ACTIONS,
+  UPGRADE_FALLBACK_COPY,
+  UPGRADE_PROMPT_COPY,
+  apiErr,
+  createUpdateManagerController,
   fenToYuanText,
+  initCloudRuntime,
   isRecord,
   isWeChatCancelError,
   normalizePhoneDigits,
+  postLocalJson,
   readErrorCode,
   readErrorMessage,
+  resolveCloudClient,
 } from "./sharedPrimitives";
+import type { CloudResult } from "./sharedPrimitives";
 
 export {
+  UPGRADE_FALLBACK_COPY,
+  UPGRADE_PROMPT_COPY,
   fenToYuanText,
   isRecord,
   isWeChatCancelError,
@@ -36,123 +46,23 @@ export type ReviewerSession = {
   reviewer: { _id: string; username: string; displayName: string; todayCount?: number; totalCount?: number; exquisiteCount?: number; passCount?: number; rejectCount?: number };
 };
 export type WeaverCloudRuntimeHost = Pick<WeaverGlobalData, "cloudEnvId" | "cloudResourceAppid" | "_cloudInstance" | "_cloudInitPromise">;
-type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 type SubscribeState = WxSubscribeState;
 
 export const CLIENT_CONTRACT_EPOCH = 3;
-export const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
-export const UPGRADE_FALLBACK_COPY = "小程序有新功能啦，请稍后重新打开小程序";
-const UPDATE_NOT_READY_COPY = "更新还没准备好，请稍后再试";
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(READ_ONLY_WEAVER_ACTIONS);
-let upgradeModalShowing = false;
-let updateManagerBound = false;
-let updateReady = false;
-let pendingApplyOnReady = false;
-let boundUpdateManager: WxUpdateManager | undefined;
-
-function ensureWeaverUpdateManager(existingUm?: WxUpdateManager): WxUpdateManager | undefined {
-  const um = existingUm ?? boundUpdateManager ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
-  if (!um) return undefined;
-  if (!updateManagerBound) {
-    updateManagerBound = true;
-    boundUpdateManager = um;
-    um.onUpdateReady(() => {
-      updateReady = true;
-      if (pendingApplyOnReady) {
-        pendingApplyOnReady = false;
-        um.applyUpdate();
-        return;
-      }
-      promptWeaverMiniProgramUpgrade(um);
-    });
-    um.onUpdateFailed(() => {
-      updateReady = false;
-      pendingApplyOnReady = false;
-      wx?.showToast?.({ title: UPDATE_NOT_READY_COPY, icon: "none", duration: 2600 });
-    });
-  }
-  return um;
-}
-
-export function registerWeaverUpdateManager(): void {
-  ensureWeaverUpdateManager();
-}
-
-export function promptWeaverMiniProgramUpgrade(existingUm?: WxUpdateManager): void {
-  if (upgradeModalShowing) return;
-  const um = ensureWeaverUpdateManager(existingUm);
-  if (!um) {
-    wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
-    return;
-  }
-  if (!updateReady) {
-    if (!wx?.showModal) pendingApplyOnReady = true;
-    wx?.showToast?.({ title: UPGRADE_FALLBACK_COPY, icon: "none", duration: 2600 });
-    return;
-  }
-  if (wx?.showModal) {
-    upgradeModalShowing = true;
-    wx.showModal({
-      title: "发现新版本",
-      content: UPGRADE_PROMPT_COPY,
-      showCancel: false,
-      confirmText: "立即更新",
-      success: (res) => {
-        upgradeModalShowing = false;
-        if (res?.confirm && updateReady) um.applyUpdate();
-      },
-      fail: () => { upgradeModalShowing = false; },
-    });
-    return;
-  }
-  um.applyUpdate();
-}
+const weaverUpdater = createUpdateManagerController();
+export const registerWeaverUpdateManager = (): void => weaverUpdater.register();
+export const promptWeaverMiniProgramUpgrade = (existingUm?: WxUpdateManager): void => weaverUpdater.prompt(existingUm);
 
 export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
-const apiErr = (msg: string, code?: string): Error & { code?: string } => Object.assign(new Error(msg), code ? { code } : {});
 export const isWeaverLocalDev = (): boolean => Boolean(getGd()?.localDev?.enabled);
 export const getWeaverLocalOpenid = (): string => String(getGd()?.localDev?.openid || "oid_w_live_01");
 export const ensureWeaverLoggedIn = (phone?: string, nickname?: string): Promise<CloudActionOutput<"auth.login">> =>
   callWeaverCloud("auth.login", { ...(phone ? { phone } : {}), ...(nickname ? { nickname } : {}) });
-
-export function initWeaverCloudRuntime(gd: WeaverCloudRuntimeHost): void {
-  if (!wx?.cloud) return;
-  const resourceAppid = String(gd?.cloudResourceAppid || "").trim(), resourceEnv = String(gd?.cloudEnvId || "").trim();
-  if (resourceAppid && resourceEnv && typeof wx.cloud.Cloud === "function") {
-    const shared = new wx.cloud.Cloud({ resourceAppid, resourceEnv });
-    gd._cloudInstance = shared;
-    gd._cloudInitPromise = Promise.resolve(shared.init()).then(() => shared).catch((err) => { gd._cloudInitPromise = gd._cloudInstance = null; throw err; });
-    return;
-  }
-  void wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
-}
-
-async function getCloudClient(): Promise<WxCloudInstance> {
-  const gd = getGd();
-  if (gd && !gd._cloudInitPromise && !gd._cloudInstance && gd.cloudResourceAppid && gd.cloudEnvId && wx?.cloud?.Cloud) initWeaverCloudRuntime(gd);
-  const client = (await gd?._cloudInitPromise) || gd?._cloudInstance || wx?.cloud;
-  if (!client || typeof client.callFunction !== "function") throw apiErr("云服务暂不可用，请稍后重试", "CLOUD_UNAVAILABLE");
-  return client;
-}
-
-function postLocalDev<T>(apiUrl: string, data: Record<string, unknown>): Promise<CloudResult<T>> {
-  return new Promise((resolve, reject) => wx.request({
-    url: apiUrl, method: "POST", header: { "Content-Type": "application/json" }, timeout: 15_000, data,
-    success({ statusCode, data: p }) {
-      const rec = isRecord(p) ? p : null;
-      if (typeof statusCode === "number" && statusCode >= 400) return reject(apiErr(typeof rec?.message === "string" ? rec.message : `请求失败 (${statusCode})`, typeof rec?.code === "string" ? rec.code : "HTTP_ERROR"));
-      if (!rec) return reject(apiErr("服务端返回数据格式异常，请稍后重试", "INVALID_RESPONSE"));
-      resolve(rec as unknown as CloudResult<T>);
-    },
-    fail(err) {
-      const raw = readErrorMessage(err);
-      reject(apiErr(raw.includes("url not in domain list") ? "手机预览请先点右上角「···」选「打开调试」，重启后即可连上电脑联调服务" : raw || "无法连接本机联调服务，请确认手机和电脑在同一 Wi-Fi 并已运行 npm run dev", "NETWORK_ERROR"));
-    },
-  }));
-}
+export const initWeaverCloudRuntime = (gd: WeaverCloudRuntimeHost): void => initCloudRuntime(gd);
 
 async function dispatchApi<T>(action: string, payload: Record<string, unknown>, opts: { silent?: boolean }, extra: Record<string, unknown> = {}): Promise<T> {
   const dev = getGd()?.localDev;
@@ -161,12 +71,12 @@ async function dispatchApi<T>(action: string, payload: Record<string, unknown>, 
   let body: CloudResult<T>;
   try {
     body = dev?.enabled && dev.apiUrl
-      ? await postLocalDev<T>(dev.apiUrl, { action, app: "mp-weaver", openid: dev.openid || "oid_w_live_01", clientMeta, ...extra, payload })
-      : (((await (await getCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-weaver", clientMeta, ...extra, payload } }))?.result || {}) as CloudResult<T>);
+      ? await postLocalJson<T>(dev.apiUrl, { action, app: "mp-weaver", openid: dev.openid || "oid_w_live_01", clientMeta, ...extra, payload })
+      : (((await (await resolveCloudClient(getGd())).callFunction({ name: "wxtz-api", data: { action, app: "mp-weaver", clientMeta, ...extra, payload } }))?.result || {}) as CloudResult<T>);
   } catch (err: unknown) { return fail(readErrorMessage(err, "网络异常，请稍后重试"), readErrorCode(err) || "NETWORK_ERROR"); }
   if (!body.ok) {
     if (body.code === "UPGRADE_REQUIRED") {
-      promptWeaverMiniProgramUpgrade();
+      weaverUpdater.prompt();
       throw apiErr(UPGRADE_FALLBACK_COPY, "UPGRADE_REQUIRED");
     }
     return fail(body.message || "请求失败，请稍后重试", body.code);
@@ -334,12 +244,12 @@ export async function uploadWeaverImage(filePath: string, cloudPath: string): Pr
     const origin = dev.devOrigin || String(dev.apiUrl).replace(/\/wxtz-api\/?$/, "");
     let base64 = "";
     try { const fsm = wx.getFileSystemManager?.(); if (fsm && filePath) base64 = String(fsm.readFileSync(filePath, "base64") || ""); } catch (err) { console.warn("[cloud] readFileSync failed before dev upload:", err); }
-    const res: CloudResult<{ fileID?: string }> & { fileID?: string } = await postLocalDev<{ fileID?: string }>(`${origin}/__dev/upload`, { fileName: cloudPath.split("/").pop() || "photo.jpg", base64 });
+    const res: CloudResult<{ fileID?: string }> & { fileID?: string } = await postLocalJson<{ fileID?: string }>(`${origin}/__dev/upload`, { fileName: cloudPath.split("/").pop() || "photo.jpg", base64 });
     const fileID = (typeof res.fileID === "string" ? res.fileID : "") || res?.data?.fileID;
     if (!res.ok || !fileID) throw apiErr(res.message || "本地图片上传失败", res.code);
     return String(fileID);
   }
-  const client = await getCloudClient();
+  const client = await resolveCloudClient(getGd());
   if (typeof client.uploadFile !== "function") throw apiErr("图片上传通道暂不可用，请稍后重试", "CLOUD_UNAVAILABLE");
   const fileID = String((await client.uploadFile({ cloudPath, filePath }))?.fileID || "").trim();
   if (!fileID) throw apiErr("图片上传未返回有效地址，请重试", "UPLOAD_FAILED");
