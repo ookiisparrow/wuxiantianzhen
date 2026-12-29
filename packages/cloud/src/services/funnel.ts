@@ -40,6 +40,11 @@ async function assertNoBlockingReviewTx(tx: DbReadWrite, reviewId: string | unde
   if (prevRev && (prevRev.status === "pending" || prevRev.status === "needs_admin")) throw new AppError(ERROR_CODES.CAS_CONFLICT, pendingMsg);
   if (prevRev?.status === "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, approvedMsg);
 }
+async function getFunnelInStage(reader: DbReadWrite, userId: string, stage: RecruitFunnelDoc["stage"], errMsg: string): Promise<RecruitFunnelDoc> {
+  const cur = await reader.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(userId));
+  if (!cur || cur.stage !== stage) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, errMsg);
+  return cur;
+}
 async function cancelSamplePickupWithAlert(
   db: DbAdapter, logistics: LogisticsPort,
   p: { taskId: string; reason: string; orderId?: string; funnelId: string; userId: UserId; nowUtcMs: number },
@@ -100,12 +105,10 @@ export async function submitFunnelEntryStep1(
         : { funnelStage: "rejected" }), { nowUtcMs: now });
       if (!uUpd.updated && userDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "用户信息并发变更，请重试");
     }
-    if (existing) {
-      const fUpd = await replaceFunnelQuizStateTx(tx, existing, doc, isStartingNewCycle, isReapplyingAfterExit);
-      if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
-    } else if (!(await tx.insert(COLLECTIONS.RECRUIT_FUNNEL, doc)).inserted) {
-      throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
-    }
+    const saved = existing
+      ? (await replaceFunnelQuizStateTx(tx, existing, doc, isStartingNewCycle, isReapplyingAfterExit)).updated
+      : (await tx.insert(COLLECTIONS.RECRUIT_FUNNEL, doc)).inserted;
+    if (!saved) throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
     if (!quizOk) {
       return { passedQuizAndRegion: false, stage: doc.stage, silentPool, reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答" };
     }
@@ -131,15 +134,14 @@ export async function passPortfolioAndUnlockExamSample(
 export async function submitFunnelTrialPhotos(
   db: DbAdapter, params: { userId: string; frontPhotoFileId: string; sidePhotoFileId: string; nowUtcMs?: number },
 ): Promise<{ funnel: RecruitFunnelDoc; reviewId: string }> {
-  const now = params.nowUtcMs ?? Date.now(), front = requireString(params.frontPhotoFileId, "frontPhotoFileId"), side = requireString(params.sidePhotoFileId, "sidePhotoFileId"), fId = recruitFunnelId(params.userId);
+  const now = params.nowUtcMs ?? Date.now(), front = requireString(params.frontPhotoFileId, "frontPhotoFileId"), side = requireString(params.sidePhotoFileId, "sidePhotoFileId");
   return db.transaction(async (tx) => {
-    const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-    if (!cur || cur.stage !== "trial_make") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在考级小样试钩阶段");
+    const cur = await getFunnelInStage(tx, params.userId, "trial_make", "当前不在考级小样试钩阶段");
     await assertNoBlockingReviewTx(tx, cur.trialReviewId, "当前试钩照片正在审核中，请等待审核结果", "试钩照片已审核通过，无需重复提交");
     if (cur.trialAttempts >= 2) throw new AppError(ERROR_CODES.FORBIDDEN, "试钩照片提交次数已达上限（最多 2 次）");
     const attemptNo = cur.trialAttempts + 1, reviewId = formatFunnelReviewId("trial", params.userId, cur.cycleNo ?? 1, attemptNo);
     const funnel = await patchFunnelCas(tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2, { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now);
-    await insertFunnelPhotoReviewTx(tx, { _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: asUserId(params.userId), photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now, conflictMsg: "试钩照片审核单生成冲突，请重试" });
+    await insertFunnelPhotoReviewTx(tx, { _id: reviewId, scene: "funnel_trial", targetId: cur._id, weaverId: asUserId(params.userId), photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now, conflictMsg: "试钩照片审核单生成冲突，请重试" });
     return { funnel, reviewId };
   });
 }
@@ -226,11 +228,9 @@ export async function recordPhysicalSampleInspection(
     else if (rawMode === "self_dropoff") confirmedMode = "self_dropoff";
     else throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法发货模式：${rawMode}`);
   }
-  const fId = recruitFunnelId(params.userId);
   const liveGate = params.passed ? await evaluateLiveRecruitGate(db, now) : undefined;
   return db.transaction(async (tx) => {
-    const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-    if (!cur || cur.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物样品验收阶段");
+    const cur = await getFunnelInStage(tx, params.userId, "sample_inspect", "当前不在实物样品验收阶段");
     const attempts = cur.sampleAttempts + 1;
     let nextStage: RecruitFunnelDoc["stage"] = "sample_inspect", cooldownUntil: number | undefined;
     if (params.passed) {
@@ -248,10 +248,9 @@ export async function recordPhysicalSampleInspection(
   });
 }
 export async function releaseWaitCapacityToContract(db: DbAdapter, params: { userId: string; nowUtcMs?: number }): Promise<RecruitFunnelDoc> {
-  const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
+  const now = params.nowUtcMs ?? Date.now();
   return db.transaction(async (tx) => {
-    const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-    if (!cur || cur.stage !== "wait_capacity") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前织女不在供需等候池 (wait_capacity)");
+    const cur = await getFunnelInStage(tx, params.userId, "wait_capacity", "当前织女不在供需等候池 (wait_capacity)");
     return mustAdvanceFunnelStageTx(tx, cur, "pending_contract", now, "放行状态并发冲突");
   });
 }
@@ -349,15 +348,14 @@ export async function shipStarterKitToWeaver(
   db: DbAdapter, params: { userId: string; trackingNo: string; carrier?: string; costFen?: number; nowUtcMs?: number },
 ): Promise<RecruitFunnelDoc> {
   const now = params.nowUtcMs ?? Date.now(), trackingNo = requireString(params.trackingNo, "trackingNo");
-  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(params.userId));
-  if (!cur || cur.stage !== "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅已签约开通的织女可寄发开工套装");
+  const cur = await getFunnelInStage(db, params.userId, "approved", "仅已签约开通的织女可寄发开工套装");
   if (cur.starterKitStatus === "shipped" || cur.starterKitStatus === "received") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该织女开工套装已处于 ${cur.starterKitStatus} 状态`);
   const costFen: Fen | undefined = params.costFen !== undefined ? asNonNegativeFen(params.costFen) : cur.starterKitCostFen;
   return patchFunnelCas(db, cur, (doc) => doc.stage === "approved", { starterKitStatus: "shipped", starterKitTrackingNo: trackingNo, starterKitCarrier: params.carrier?.trim() || "zhongtong", starterKitCostFen: costFen, starterKitShippedAt: now }, "开工套装发货状态冲突", now);
 }
 export async function confirmStarterKitReceived(db: DbAdapter, params: { userId: string; nowUtcMs?: number }): Promise<RecruitFunnelDoc> {
   const now = params.nowUtcMs ?? Date.now();
-  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(params.userId));
-  if (!cur || cur.stage !== "approved" || cur.starterKitStatus !== "shipped") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前没有待签收的开工套装");
+  const cur = await getFunnelInStage(db, params.userId, "approved", "当前没有待签收的开工套装");
+  if (cur.starterKitStatus !== "shipped") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前没有待签收的开工套装");
   return patchFunnelCas(db, cur, (doc) => doc.starterKitStatus === "shipped", { starterKitStatus: "received", starterKitReceivedAt: now }, "开工套装签收状态冲突", now);
 }

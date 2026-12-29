@@ -7,8 +7,8 @@ description: "对「14 天网银结款批次 × 5 分钟核销租约 × 作废/�
 
 本技能用 **TLA+ / TLC** 穷举两织女两批次结款、两管理员进程并发领租约/崩溃释放/超时接管、未打款批次作废、部分退票重入下批与复式记账借贷校验的全部可达状态。
 
-- **SYNC_COMMIT**：`b0f3cda`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`3420f45b2dbe16fc892f4959360682f0cd01339916daaa7e87f1e6c678304004`（仅在确认 `formal/payout-settlement/PayoutSettlement.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-payout-settlement.mjs](../../../scripts/formal/check-payout-settlement.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`91243e8`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`b49958f1383727ef0abe05efa53f3cd94bcdedde4fed1422d3199476f5ad9df0`（仅在确认 `formal/payout-settlement/PayoutSettlement.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-payout-settlement.mjs](../../../scripts/formal/check-payout-settlement.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---
@@ -82,7 +82,7 @@ description: "对「14 天网银结款批次 × 5 分钟核销租约 × 作废/�
 **建模边界**：2 位织女（应付 `w1=2`、`w2=1`）、2 个并发管理员进程（`a1`、`a2`）、最多 2 个顺序批次（`b1`、`b2`）、离散时钟 `LeaseTTL = 2`（对应 `CONFIRMING_STALE_VOID_MS = 5 min`）、`MaxTime = 4`、`MaxLeaseEpoch = 3`。
 
 **明确未覆盖（通过本检验不代表以下场景无竞态）**：
-- **纯墙钟超时但尚未被新进程接管/作废的旧进程提交**：真实实现 `supplyAndPayout.ts:567` 通过服务端事务内的 `status === "confirming" && confirmLeaseOwner === leaseOwner` 围栏与幂等键 `payout:<batchId>:<weaverId>` 保证互斥；若无接管且未作废，旧进程仍可原子完成并被后续接管的 `hasPayoutLedgerEntryTx` 识别。
+- **纯墙钟超时但尚未被新进程接管/作废的旧进程提交**：真实实现 `supplyAndPayout.ts:723` 通过服务端事务内的 `status === "confirming" && confirmLeaseOwner === leaseOwner` 围栏与幂等键 `payout:<batchId>:<weaverId>` 保证互斥；若无接管且未作废，旧进程仍可原子完成并被后续接管的 `hasPayoutLedgerEntryTx` 识别。
 - **多法人主体拆分凭证（`entityAmounts`）的逐主体对账与单主体限定导出（`legalEntityId`）**。
 - **3 个及以上顺序结款批次或 3 名以上并发管理员进程**。
 - **下游网银 CSV 导出、银行卡密文解密失败与线下人工汇款真实到账状态**。
