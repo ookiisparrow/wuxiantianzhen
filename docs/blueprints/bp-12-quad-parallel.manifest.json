@@ -1,0 +1,366 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-12-quad-parallel",
+  "docPath": "docs/12-四赛道并行清淤与架构收口蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 12,
+    "maxWallSeconds": 28800,
+    "maxTotalTokens": 500000000
+  },
+  "cards": [
+    {
+      "id": "BP12-A1",
+      "title": "审计、织女端 UX 扫描器与云构建守卫加固",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "scripts/audit/test-hygiene.mjs",
+        ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs",
+        "scripts/audit/ratchet.mjs",
+        "scripts/audit/bypass-range-p0.mjs",
+        "scripts/build-cloud.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/test_hygiene_trivial_assert.test.mjs",
+        "scripts/audit/__tests__/ratchet_monotonic.test.mjs",
+        "packages/cloud/src/__tests__/correct_phase2_guards.test.ts",
+        "packages/cloud/src/__tests__/pr31_build_cloud_scanner.test.ts"
+      ],
+      "branch": "fix/bp12-a1-audit-ux-and-build-guards",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A1",
+      "acceptanceSummary": "Closes #180, Closes #151, Closes #150, Closes #146：在 test-hygiene.mjs 跟踪 Date.now()/performance.now() 变量与差值绑定；在 check-weaver-ux.mjs 将 styleTexts 纳入 STATIC_EMOJI_BAN 扫描；在 ratchet.mjs 恢复 TemplateLiteral 片段解析失败的词法回退/Fail-Closed；在 bypass-range-p0.mjs 相对仓库根解析 node_modules（严禁删除 packages/cloud/src/ports/http.ts:69 keepAlive 定时器——#150 已证实为误报）；在 build-cloud.mjs 校验扫描完整性并将 node_modules 检查限定至 bytesInOutput > 0，收紧 correct_phase2_guards.test.ts (9) 与 pr31_build_cloud_scanner.test.ts。所有 check-weaver-ux 测试放入 scripts/audit/__tests__/ratchet_monotonic.test.mjs。"
+    },
+    {
+      "id": "BP12-B1",
+      "title": "工作站漂移断路器归一化、配置防火墙与 T11b.5 静态守卫",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/shared/src/doudian/edgePackSchema.ts",
+        "packages/workstation/src/autopilotEngine.ts",
+        "packages/workstation/src/server/httpRouteHandlers.ts",
+        "scripts/dev-flever.mjs",
+        "scripts/manage-daemons.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/bp10_06_edge_pack_and_sentinel.test.ts",
+        "packages/workstation/src/__tests__/wave2b_t11b_inpage_dom_types.test.ts",
+        "packages/workstation/src/__tests__/workstation_resilience_regression.test.ts"
+      ],
+      "branch": "fix/bp12-b1-workstation-drift-firewall-and-t11b",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B1",
+      "acceptanceSummary": "Closes #163, Closes #136, Closes #102：在 edgePackSchema.ts 强校验 active === (Object.keys(modules).length > 0)；在 autopilotEngine.ts createProductFromTemplate 包裹同步兜底 XLSX 写入于 async try/catch 并保留告警追踪；在 dev-flever.mjs --write-breaker 保留其他店铺槽位 modules 并使用 realpathSync 主入口守卫；在 manage-daemons.mjs 对齐 install all / restart all 对 sentinel 的处理；在 httpRouteHandlers.ts 对仅改 cloudEndpointUrl 至 prod 的 test_shop 配置 PATCH 也返回 409 SHOP_MISMATCH；在 wave2b_t11b_inpage_dom_types.test.ts T11b.5 改为全文跨行正则匹配并补充多行插值负向夹具；在 bp10_06_edge_pack_and_sentinel.test.ts 按 CI 分档 < 2000ms 断言。"
+    },
+    {
+      "id": "BP12-C1",
+      "title": "领线导出清单原子预占、结款事务清租约与工单调用方特权隔离",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/services/supplyAndPayout.ts",
+        "packages/cloud/src/services/governance.ts",
+        "packages/cloud/src/runtime/routes/helpers.ts",
+        "packages/cloud/src/runtime/routes/admin.ts"
+      ],
+      "formalModels": [
+        "payout-settlement"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/wave8_settle_drain_and_statewatch.test.ts",
+        "packages/cloud/src/__tests__/typed_db_compile_guards.test.ts",
+        "packages/cloud/src/__tests__/router_and_security.test.ts"
+      ],
+      "branch": "fix/bp12-c1-yarn-manifest-atomicity-and-ticket-privilege",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C1",
+      "acceptanceSummary": "Closes #84, Closes #86, Closes #203：在 supplyAndPayout.ts exportSupplierCsvAndMarkDispatched 原子预占 yarnExport_* 清单键（db.insert 预占循环或 CAS 合并）防并发覆盖并补并发导出与重下载测试；在 typed_db_compile_guards.test.ts 为带非空租约字段的批次经 wx.transaction 验证 transitionSettlementBatchStatus 清除 confirmLeaseOwner/confirmLeaseExpiresAt；在 governance.ts listTickets 新增显式调用方特权标志（includeInternalAlerts/excludeInternalAlerts）并在 routes/helpers.ts 与 routes/admin.ts 显式传入，补 admin.listTickets({ role: 'weaver' }) 保留告警单测试与 projectSafeTicket 剥离 alertSeverity 直测。实跑 formal:payout-settlement 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+    },
+    {
+      "id": "BP12-D1",
+      "title": "买家目录、可售校验与下单前置只读查询并发化",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/services/buyerPortalService.ts",
+        "packages/cloud/src/services/buyerMall.ts"
+      ],
+      "formalModels": [
+        "order-split-stock",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr10_buyer_passport_repeat_intercept_pattern_ttl.test.ts",
+        "packages/cloud/src/__tests__/wave4_mp_healing_and_qc.test.ts"
+      ],
+      "branch": "perf/bp12-d1-buyer-mall-query-parallelization",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-D1",
+      "acceptanceSummary": "Closes #192：在 buyerPortalService.ts 与 buyerMall.ts 将 buyer.listCatalog、buyer.checkSellability、buyer.createOrder 事务外相互独立的只读 DB 查询折叠为 Promise.all 波次并复用预加载 product/weaver 映射；严守确定性错误优先级、buyerUserId 防自买排除与 isMpSellableStockWeaver 语义，严禁并发化事务内写/锁库；保持 dist/cloud/wxtz-api <= 1,020,000 B；实跑 formal:order-split-stock 与 formal:webhook-out-of-order 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+    },
+    {
+      "id": "BP12-A2",
+      "title": "守护进程就绪标记、回滚部分进度账单、审查器清理与跨工作树锁原子回收",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP12-A1",
+        "BP12-B1"
+      ],
+      "touchPaths": [
+        "scripts/manage-daemons.mjs",
+        "scripts/release-rollback.mjs",
+        "scripts/ai-review-runner.mjs",
+        "scripts/audit-prepaid-yarn.ts",
+        "scripts/clean-merged-branches.mjs",
+        ".agents/skills/verify-wxtz-bizflow/scripts/control-bizflow.ts",
+        "scripts/run-verify.mjs",
+        "scripts/pr-merge.mjs",
+        "scripts/blueprint/cli.py",
+        "scripts/blueprint/run_blueprint_workflow.py"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/ai_review_runner.test.mjs",
+        "scripts/audit/__tests__/worktree_isolation_cleanup.test.mjs",
+        "scripts/audit/__tests__/pr_merge_interlock.test.mjs",
+        "packages/cloud/src/__tests__/release_deploy_interlock.test.ts",
+        "scripts/blueprint/test_cli.py",
+        "scripts/blueprint/test_planner.py"
+      ],
+      "branch": "fix/bp12-a2-daemons-rollback-review-and-bizflow",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A2",
+      "acceptanceSummary": "Closes #166, Closes #165, Closes #75, Closes #55, Closes #131, Closes #209：在 manage-daemons.mjs 写入/校验 .wxtz-release-ready 与 node_modules/@wxtz 并在 rmSync 后兜底 git worktree prune；在 release-rollback.mjs 预检 admin-entry/release.json、结构化 try/catch 返回 { ok: false, blockedAt, executed } 并记录 rollback-partial；在 ai-review-runner.mjs 剥离 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL 并统一 parseDurationMs 单位；在 audit-prepaid-yarn.ts 空 stdout Fail-Closed 并在 clean-merged-branches.mjs 防护 BISECT_LOG/ignored；在 control-bizflow.ts cmdCleanup 失败返回 closed: false（订阅模板 ID 待微信审核留空并注明）；在 run-verify.mjs/pr-merge.mjs/cli.py/run_blueprint_workflow.py 完成 #209 原子 linkSync + renameSync 回收、结构化锁超时返回、checksWatchTimeoutMs 超时与小预算地板裁剪。"
+    },
+    {
+      "id": "BP12-B2",
+      "title": "小程序更新弹窗防闩锁文案与契约兼容门禁边角加固",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP12-A1",
+        "BP12-B1"
+      ],
+      "touchPaths": [
+        "packages/mp-weaver/utils/cloud.ts",
+        "packages/mp-buyer/utils/cloud.ts",
+        "scripts/check-contract-compat.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/bp10_05_protocol_epoch_and_contract_gate.test.ts"
+      ],
+      "branch": "fix/bp12-b2-mp-upgrade-latch-and-contract-compat",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B2",
+      "acceptanceSummary": "Closes #160, Closes #159：在 packages/mp-weaver/utils/cloud.ts 与 packages/mp-buyer/utils/cloud.ts 跟踪 onUpdateReady 就绪态后再调 applyUpdate()、在 showModal.success 复位 upgradeModalShowing、避免回调内重复注册 onUpdateReady、分离可点击弹窗 CTA 与非交互 toast/error 文案并通过 check-weaver-ux；在 scripts/check-contract-compat.mjs 处理 SpreadElement、解析 *ContractMap 具名类型别名并在浅克隆缺失 SemVer tag 时显式告警/Fail-Closed；在 bp10_05_protocol_epoch_and_contract_gate.test.ts 按 CI 分档 < 3000ms 断言（严禁修改 Territory S 下的 packages/mp-*/__tests__/*；#159 第 4 项 Gate #13 已在 PR #182 合入）。"
+    },
+    {
+      "id": "BP12-C2",
+      "title": "结款流程与招新编排解耦收口（PR-18b + PR-19a）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP12-C1"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/supplyAndPayout.ts",
+        "packages/cloud/src/services/funnel.ts"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/services/systemOpsService.ts"
+      ],
+      "formalModels": [
+        "payout-settlement"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/wave8_settle_drain_and_statewatch.test.ts",
+        "packages/cloud/src/__tests__/wave9_cron_ledger_and_clients.test.ts",
+        "packages/cloud/src/__tests__/pr09_zero_attendance_recruit_gate_500slots.test.ts"
+      ],
+      "branch": "refactor/bp12-c2-payout-and-funnel-decoupling",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C2",
+      "acceptanceSummary": "实现 docs/08 PR-18b（supplyAndPayout.ts 分离/清理日计提、毛线 CSV 导出与 14 天银行核销重复样板并复用 kit/ledger.ts，核验同批次重跑一致、跨日边界与退票不重计、脱敏样本逐列一致）与 PR-19a（funnel.ts 收敛试样取消恢复与招新编排，保持旧阶段可读、权限/状态/审计一致）；严守 netProdLines <= 0，严禁修改 systemOpsService.ts 与 docs/08（由 BP12-B3 统一勾选）；实跑 formal:payout-settlement 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+    },
+    {
+      "id": "BP12-D2",
+      "title": "商品与织女 Lock-1、别名守卫与动态 buyer 键检查（PR-19b）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP12-D1"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/catalogAdmin.ts"
+      ],
+      "formalModels": [
+        "order-split-stock"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/transaction_races.test.ts",
+        "packages/cloud/src/__tests__/unifiedCatalog.test.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/cloud/src/__tests__/bp10_03_tx_invariant_cage.test.ts"
+      ],
+      "branch": "fix/bp12-d2-catalog-lock1-and-guard-hardening",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-D2",
+      "acceptanceSummary": "Closes #98, Closes #96, Closes #112, Closes #156 及 docs/08 PR-19b：在 catalogAdmin.ts 对切店/降级强检 Lock-1、markSynced 清 doudianAddressDeletedAt、拒绝 exiting/exited 织女入 live 池并在事务内查重手机号；为非 active customStyle 补 else offSkus.add(custSku)；在 architecture-guards.test.ts 强化 CATALOG_OWNER 别名写检测、动态提取 buyer.* 路由键并刷新 txInvariantCage.ts 豁免信息；在 bp10_03_tx_invariant_cage.test.ts 按 CI 分档 < 3ms 断言；在 unifiedCatalog.test.ts 覆盖发布/下架/重试一致性（严禁改 docs/08）；实跑 formal:order-split-stock 确认零漂移。"
+    },
+    {
+      "id": "BP12-A3",
+      "title": "Tier-1 形式化守卫裸 @wxtz/shared barrel 导入审计",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP12-A2",
+        "BP12-D2"
+      ],
+      "touchPaths": [
+        "scripts/formal/check-order-split-stock.mjs",
+        "scripts/formal/check-dispatch-reship.mjs"
+      ],
+      "formalModels": [
+        "dispatch-reship",
+        "order-split-stock"
+      ],
+      "localTests": [
+        "packages/shared/src/__tests__/wave4b_formal_and_bypass_fidelity.test.ts"
+      ],
+      "branch": "chore/bp12-a3-tier1-shared-barrel-import-audit",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A3",
+      "acceptanceSummary": "Closes #58：加固 check-order-split-stock.mjs 与 check-dispatch-reship.mjs 的 checkTier1RelativeSidecars，将 Tier-1 文件的裸 @wxtz/shared 导入经 packages/shared/src/index.ts 重导出表词法解析至源模块并对照 COVERED_FILES / TIER1_ALLOWED_SUPPORT_IMPORTS 审计（无法解析或未登记则 Fail-Closed），在 wave4b_formal_and_bypass_fidelity.test.ts 补正负向篡改测试并实跑 formal:order-split-stock 与 formal:dispatch-reship。"
+    },
+    {
+      "id": "BP12-B3",
+      "title": "工作站非 WAL 状态减负与 docs/08 四尾卡集中勾选（PR-22b）",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP12-B2",
+        "BP12-C2",
+        "BP12-D2"
+      ],
+      "touchPaths": [
+        "packages/workstation/src/stateStore.ts",
+        "packages/workstation/src/server.ts",
+        "packages/workstation/src/server/httpRouteHandlers.ts",
+        "packages/workstation/src/wsServer.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/wave2b_t12b_ws_cloud_contract.test.ts",
+        "packages/workstation/src/__tests__/workstation_resilience_regression.test.ts"
+      ],
+      "branch": "refactor/bp12-b3-workstation-state-split-and-bp08-sync",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-B3",
+      "acceptanceSummary": "实现 docs/08 PR-22b（在 stateStore.ts/server.ts/httpRouteHandlers.ts/wsServer.ts 隔离无需跨文件原子提交的非 WAL 瞬态状态或消除冗余快照写放大，保留原 HTTP/WS 快照格式、同代恢复、环境切换与 ENOSPC 拒写语义，严守 netProdLines <= 0），并在 docs/08-模块解耦与局部开发长期蓝图.md 集中勾选 PR-18b、PR-19a、PR-19b、PR-22b 附已合入 PR/SHA 证据。"
+    },
+    {
+      "id": "BP12-C3",
+      "title": "cronJob_* 租约 running 不变量与 5 项稀疏唯一字段并发重拒测试",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP12-C2"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/kit/db.ts",
+        "scripts/ensure-indexes.mjs"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "cron-lease-watchdog"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/p0_cron_and_alert_chain.test.ts",
+        "packages/cloud/src/__tests__/wave9_cron_ledger_and_clients.test.ts",
+        "packages/cloud/src/__tests__/transaction_races.test.ts"
+      ],
+      "branch": "fix/bp12-c3-cron-lease-invariant-and-sparse-uniqueness",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-C3",
+      "acceptanceSummary": "Closes #63, Closes #207：在 packages/cloud/src/kit/db.ts acquireConfigLease buildChecked 对 cronJob_* 键强校验 readLeaseField(next, 'status') === 'running' 并补 p0_cron_and_alert_chain.test.ts 回归；在 transaction_races.test.ts 补齐 5 项降级可空稀疏唯一字段（payments.wxTransactionId、users.buyerOpenid、users.weaverOpenid、users.weaverNo、weaverAccounts.userId）并发应用层重拒测试并在 ensure-indexes.mjs 厘清 includeSparseUnique/UpdateTable 语义（保持 wave9_cron_ledger_and_clients.test.ts 绿）；实跑 formal:blind-qc-sla 与 formal:cron-lease-watchdog 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+    },
+    {
+      "id": "BP12-D3",
+      "title": "快递100 回调、微信退款并发窗口、cancelled_full 指针与抖店售后诊断总收口",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [
+        "BP12-A3",
+        "BP12-C3",
+        "BP12-D2"
+      ],
+      "touchPaths": [
+        "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+        "packages/cloud/src/services/fulfillment/pickupOps.ts",
+        "packages/cloud/src/services/fulfillment/sweeps.ts",
+        "packages/cloud/src/services/buyerMall.ts",
+        "packages/cloud/src/services/buyerMall/helpers.ts",
+        "packages/cloud/src/kit/orderLifecycle.ts",
+        "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
+        "packages/cloud/src/services/douyinCsv/shared.ts",
+        "scripts/sync-shared-browser.mjs",
+        "packages/mp-buyer/utils/sharedPrimitives.ts"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "dispatch-reship",
+        "order-split-stock",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/kuaidi100_stale_generation.test.ts",
+        "packages/cloud/src/__tests__/wave4_mp_healing_and_qc.test.ts",
+        "packages/cloud/src/__tests__/correct_aftersale_reversal_invariants.test.ts",
+        "packages/cloud/src/__tests__/wave2_merge_and_aftersales.test.ts",
+        "packages/shared/src/__tests__/wave0_t02_contracts_ssot.test.ts"
+      ],
+      "branch": "fix/bp12-d3-webhook-refund-and-aftersale-edges",
+      "requiresHumanGate": false,
+      "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-D3",
+      "acceptanceSummary": "Closes #204, Closes #89, Closes #93, Closes #80：#204 拦揽收后 settled_fee 覆盖/作废已上传 trackingNo 并处理 shippingCostFen=0、默认元数据分支强校验 mp_wechat + kuaidi100_pickup 及重封 pickupGenerationOffset 防穿透、解除 sweepOverdueMpPickups limit=50 饥饿、listBuyerOrders 过滤 r.channel==='mp_wechat' 与异常 orderIds、阻止重封取消后旧 _r0 picked_up 误拉回及 skipRetryIncrementOnError 重复 _rN；#89 requestMpBuyerRefund 返回/告警事务内 txRefDoc 与复核 settleEligibleAt、外部撤件前预检触发器兼容、同步 BUYER_REFUND_TRIGGERS 至 mp-buyer/utils/sharedPrimitives.ts（严禁修改 Territory S 下 packages/mp-buyer/pages/order/index.ts）；#93 reversePackageInTx/splitPackageForPartialReturnTx 目标 cancelled_full 且持有预占指针时 Fail-Closed；#80 logisticsSync CAS 用 effPkgId、douyinCsv/shared ambiguous Map 同时按父单号 P 索引。实跑全部 4 套 TLA+ 模型并 2 提交推进 SYNC_COMMIT，控云包 <= 1,022,000 B，Merge commit 合入。"
+    }
+  ]
+}
