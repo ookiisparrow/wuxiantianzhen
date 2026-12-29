@@ -469,7 +469,7 @@
       "id": "BP12-A4",
       "title": "check-cron-lease-watchdog.mjs 接入公共形式化引擎减熵",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
       "dependsOn": [
@@ -491,7 +491,10 @@
       "branch": "refactor/bp12-a4-cron-formal-runner-dedup",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-A4",
-      "acceptanceSummary": "降熵专项：将 scripts/formal/check-cron-lease-watchdog.mjs（1,140 -> <= 750 行，netProdLines <= -350）迁移至 BP12-A3 建立的 formal-runner-common.mjs 并启用 #58 裸 @wxtz/shared barrel 审计；保留顶层 SYNC_COMMIT/SYNC_COVERED_SHA256/COVERED_FILES/TIER1_ALLOWED_SUPPORT_IMPORTS/tier2Shell/scanJsTsModuleSpecifiers 与全部具名导出；实跑 npm run formal:cron-lease-watchdog 全绿。"
+      "acceptanceSummary": "降熵专项：将 scripts/formal/check-cron-lease-watchdog.mjs（1,140 -> <= 750 行，netProdLines <= -350）迁移至 BP12-A3 建立的 formal-runner-common.mjs 并启用 #58 裸 @wxtz/shared barrel 审计；保留顶层 SYNC_COMMIT/SYNC_COVERED_SHA256/COVERED_FILES/TIER1_ALLOWED_SUPPORT_IMPORTS/tier2Shell/scanJsTsModuleSpecifiers 与全部具名导出；实跑 npm run formal:cron-lease-watchdog 全绿。",
+      "netProdLines": -734,
+      "cloudBundleBytes": 999662,
+      "note": "check-cron-lease-watchdog.mjs 1140->406 (+76/-810 = -734 net; formal-runner-common.mjs untouched; scripts/formal/ total 4680->3946). Registered 9 audited bare @wxtz/shared origin modules in TIER1_ALLOWED_SUPPORT_IMPORTS (15->24) and added negative bare @wxtz/shared test in formal_cron_lease_watchdog.test.mjs. Cloud source untouched (999,662 B / 976.23 KiB, smoke:cloud coldStartMs=0.42ms). formal:cron-lease-watchdog TLC green (10,655 generated / 3,744 distinct, 7/7 invariants, 0 deadlocks, 5/5 mutants caught); SYNC_COMMIT=7ac60bf and SYNC_COVERED_SHA256 unchanged."
     }
   ]
 }
