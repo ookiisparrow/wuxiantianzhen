@@ -705,3 +705,183 @@ test("PR-03 #13 end-to-end with real cloud InMemoryDb: WAL crash + concurrent pe
     assert.equal(queue[0]!.packages[0]!.packageId, pkgId);
   });
 });
+
+test("BP14-D1 (D3B-03): recordAutoReshipCancelOnly keeps WAL on 500/version-CAS without importing cancelled T2, forwards previousTrackingNo, and clears on mismatch/NOT_FOUND", async () => {
+  await withTempDir("wxtz-bp14-d1-cancelonly-", async (tmpDir) => {
+    // (1) 500 & DB-version CAS_CONFLICT keep WAL and throw DispatchWalStuckError without calling importDouyinLogistics
+    for (const [label, errMsg] of [
+      ["http_500", "[INTERNAL_SERVER_ERROR] 500 数据库暂不可用"],
+      ["db_version_cas", "[CAS_CONFLICT] 释放换发运单发生并发冲突"],
+    ] as const) {
+      const walPath = path.join(tmpDir, `${label}.json`);
+      upsertDispatchCheckpoint(walPath, {
+        checkpointKey: `reship:pkg_${label}`,
+        packageId: `pkg_${label}`,
+        weaverId: "usr_w_1",
+        weaverNo: "ZJ001",
+        targetOrderIds: ["695300000101"],
+        status: "pending_waybill_upload",
+        previousTrackingNo: "T1_OLD_LIVE",
+        trackingNos: ["T2_CANCELLED"],
+        waybills: [{ externalOrderId: "695300000101", trackingNo: "T2_CANCELLED", carrierCode: "zto" }],
+        failedCarrierCode: "yunda",
+        updatedAt: T0,
+      });
+      const cancelOnlyPayloads: Array<Record<string, unknown>> = [];
+      let importCalls = 0;
+      const cloud = makeMockCloud({
+        "admin.recordAutoReship": () => {
+          throw new Error("[INVALID_STATE_TRANSITION] 该包裹存在进行中的售后或退单");
+        },
+        "admin.recordAutoReshipCancelOnly": (p) => {
+          cancelOnlyPayloads.push(p);
+          throw new Error(errMsg);
+        },
+        "admin.importDouyinLogistics": () => {
+          importCalls++;
+          return { pickupScheduledUpdated: 1 };
+        },
+      });
+      await assert.rejects(
+        () =>
+          reconcilePendingDispatchWalCore({
+            walPath,
+            forceReconcile: false,
+            nowFn: () => T0 + 5_000,
+            cloud,
+            captureParcelCenter: async () => makeParcelCapture([]),
+            assertMatchedParcelJson: (cap) => cap.responses,
+            cancelScheduledPickup: async () => ({ outcome: "cancelled", detail: "已取消 T2" }),
+          }),
+        DispatchWalStuckError,
+        `${label}: must throw DispatchWalStuckError and keep WAL`,
+      );
+      assert.equal(importCalls, 0, `${label}: must NEVER import cancelled T2 into cloud`);
+      assert.equal(loadDispatchCheckpoints(walPath).length, 1, `${label}: WAL must stay persisted`);
+      assert.equal(cancelOnlyPayloads[0]?.expectedTrackingNo, "T1_OLD_LIVE", `${label}: must forward previousTrackingNo, never T2`);
+    }
+
+    // (2) TrackingNo mismatch CAS_CONFLICT & NOT_FOUND clear WAL cleanly without wiping newer track T3
+    for (const [label, errMsg] of [
+      ["track_mismatch", "[CAS_CONFLICT] 当前绑定运单 T3_NEWER 与待释放原运单 T1_OLD_LIVE 不一致，禁止释放新运单"],
+      ["not_found", "[NOT_FOUND] 未找到对应包裹或运单"],
+    ] as const) {
+      const walPath = path.join(tmpDir, `${label}.json`);
+      upsertDispatchCheckpoint(walPath, {
+        checkpointKey: `reship:pkg_${label}`,
+        packageId: `pkg_${label}`,
+        weaverId: "usr_w_1",
+        weaverNo: "ZJ001",
+        targetOrderIds: ["695300000102"],
+        status: "pending_waybill_upload",
+        previousTrackingNo: "T1_OLD_LIVE",
+        trackingNos: ["T2_CANCELLED"],
+        waybills: [{ externalOrderId: "695300000102", trackingNo: "T2_CANCELLED", carrierCode: "zto" }],
+        updatedAt: T0,
+      });
+      let seenExpected: unknown;
+      let importCalls = 0;
+      const cloud = makeMockCloud({
+        "admin.recordAutoReship": () => {
+          throw new Error("[INVALID_STATE_TRANSITION] 该包裹存在进行中的售后或退单");
+        },
+        "admin.recordAutoReshipCancelOnly": (p) => {
+          seenExpected = p.expectedTrackingNo;
+          throw new Error(errMsg);
+        },
+        "admin.importDouyinLogistics": () => {
+          importCalls++;
+          return { pickupScheduledUpdated: 1 };
+        },
+      });
+      await reconcilePendingDispatchWalCore({
+        walPath,
+        forceReconcile: false,
+        nowFn: () => T0 + 5_000,
+        cloud,
+        captureParcelCenter: async () => makeParcelCapture([]),
+        assertMatchedParcelJson: (cap) => cap.responses,
+        cancelScheduledPickup: async () => ({ outcome: "cancelled", detail: "已取消 T2" }),
+      });
+      assert.equal(seenExpected, "T1_OLD_LIVE");
+      assert.equal(importCalls, 0);
+      assert.equal(loadDispatchCheckpoints(walPath).length, 0, `${label}: WAL must clear after T2 cancelled`);
+    }
+
+    // (3) Concurrently appended pending WAL checkpoints survive in both reconcilePendingDispatchWalCore and reconcileWalAfterParcelsImport
+    const concurrentCoreWal = path.join(tmpDir, "concurrent-core.json");
+    upsertDispatchCheckpoint(concurrentCoreWal, {
+      checkpointKey: "reship:pkg_core_a",
+      packageId: "pkg_core_a",
+      weaverId: "usr_w_a",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["ORD_CORE_A"],
+      status: "pending_waybill_upload",
+      trackingNos: ["T2_CORE_A"],
+      waybills: [{ externalOrderId: "ORD_CORE_A", trackingNo: "T2_CORE_A", carrierCode: "zto" }],
+      updatedAt: T0,
+    });
+    const coreCloud = makeMockCloud({
+      "admin.recordAutoReship": () => {
+        upsertDispatchCheckpoint(concurrentCoreWal, {
+          checkpointKey: "dispatch:usr_w_b:ORD_CORE_B",
+          weaverId: "usr_w_b",
+          weaverNo: "ZJ002",
+          targetOrderIds: ["ORD_CORE_B"],
+          status: "submitting",
+          updatedAt: T0 + 1_000,
+        });
+        return { ok: true };
+      },
+    });
+    await reconcilePendingDispatchWalCore({
+      walPath: concurrentCoreWal,
+      forceReconcile: false,
+      nowFn: () => T0 + 5_000,
+      cloud: coreCloud,
+      captureParcelCenter: async () => makeParcelCapture([]),
+      assertMatchedParcelJson: (cap) => cap.responses,
+    });
+    assert.deepEqual(
+      loadDispatchCheckpoints(concurrentCoreWal).map((c) => c.targetOrderIds[0]),
+      ["ORD_CORE_B"],
+    );
+
+    const concurrentImportWal = path.join(tmpDir, "concurrent-import.json");
+    upsertDispatchCheckpoint(concurrentImportWal, {
+      checkpointKey: "reship:pkg_imp_a",
+      packageId: "pkg_imp_a",
+      weaverId: "usr_w_a",
+      weaverNo: "ZJ001",
+      targetOrderIds: ["ORD_IMP_A"],
+      status: "submitting",
+      updatedAt: T0,
+    });
+    const impCloud = makeMockCloud({
+      "admin.recordAutoReship": () => {
+        upsertDispatchCheckpoint(concurrentImportWal, {
+          checkpointKey: "dispatch:usr_w_b:ORD_IMP_B",
+          weaverId: "usr_w_b",
+          weaverNo: "ZJ002",
+          targetOrderIds: ["ORD_IMP_B"],
+          status: "submitting",
+          updatedAt: T0 + 1_000,
+        });
+        return { ok: true };
+      },
+    });
+    await reconcileWalAfterParcelsImport({
+      walPath: concurrentImportWal,
+      logisticsRows: [
+        { externalOrderId: "ORD_IMP_A", trackingNo: "T2_IMP_A", carrierCode: "zto" },
+        { externalOrderId: "ORD_IMP_B", trackingNo: "T2_IMP_B", carrierCode: "zto" },
+      ],
+      failedLogisticsOrderIds: new Set(),
+      cloud: impCloud,
+    });
+    assert.deepEqual(
+      loadDispatchCheckpoints(concurrentImportWal).map((c) => c.targetOrderIds[0]),
+      ["ORD_IMP_B"],
+    );
+  });
+});

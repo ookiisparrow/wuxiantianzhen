@@ -141,6 +141,7 @@ export interface DispatchWeaverCheckpoint {
   waybills?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>;
   packageId?: string;
   failedCarrierCode?: string;
+  previousTrackingNo?: string;
   updatedAt: number;
 }
 
@@ -597,6 +598,82 @@ export function assertPersistentDispatchWalPath(
   return cleanPath;
 }
 
+const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const isUnsafeRecordKey = (k: string): boolean => k === "__proto__" || k === "constructor" || k === "prototype";
+
+export function parseDispatchCheckpoint(raw: unknown): DispatchWeaverCheckpoint | null {
+  if (!isRecord(raw)) return null;
+  if (!isNonEmptyStr(raw.weaverId) || !isNonEmptyStr(raw.weaverNo)) return null;
+  if (!Array.isArray(raw.targetOrderIds) || !raw.targetOrderIds.every(isNonEmptyStr)) return null;
+  if (raw.status !== "submitting" && raw.status !== "pending_waybill_upload" && raw.status !== "submitted") return null;
+  if ((raw.status === "submitting" || raw.status === "pending_waybill_upload") && raw.targetOrderIds.length === 0) {
+    return null;
+  }
+  if (typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt) || raw.updatedAt <= 0) return null;
+
+  const out: DispatchWeaverCheckpoint = {
+    weaverId: raw.weaverId,
+    weaverNo: raw.weaverNo,
+    targetOrderIds: [...raw.targetOrderIds],
+    status: raw.status,
+    updatedAt: raw.updatedAt,
+  };
+  if (raw.checkpointKey !== undefined) {
+    const cleanKey = optTrimmed(raw.checkpointKey, 256);
+    if (!cleanKey) return null;
+    out.checkpointKey = cleanKey;
+  }
+  if (raw.doudianShopId !== undefined) {
+    if (!isNonEmptyStr(raw.doudianShopId)) return null;
+    out.doudianShopId = normalizeDoudianShopId(raw.doudianShopId);
+  }
+  if (raw.cloudEnvStage !== undefined) {
+    const cleanStage = parseEnvStage(raw.cloudEnvStage);
+    if (!cleanStage) return null;
+    out.cloudEnvStage = cleanStage;
+  }
+  if (raw.parentOrderIdByTarget !== undefined) {
+    if (!isRecord(raw.parentOrderIdByTarget)) return null;
+    const parentEntries: Array<[string, string]> = [];
+    for (const [k, v] of Object.entries(raw.parentOrderIdByTarget)) {
+      if (k.trim().length === 0 || isUnsafeRecordKey(k) || !isNonEmptyStr(v)) return null;
+      parentEntries.push([k, v]);
+    }
+    out.parentOrderIdByTarget = Object.fromEntries(parentEntries);
+  }
+  if (raw.trackingNos !== undefined) {
+    if (!Array.isArray(raw.trackingNos) || !raw.trackingNos.every(isNonEmptyStr)) return null;
+    out.trackingNos = [...raw.trackingNos];
+  }
+  if (raw.waybills !== undefined) {
+    if (!Array.isArray(raw.waybills)) return null;
+    const parsedWaybills: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }> = [];
+    for (const w of raw.waybills) {
+      if (!isRecord(w) || !isNonEmptyStr(w.externalOrderId) || !isNonEmptyStr(w.trackingNo)) return null;
+      if (w.carrierCode !== undefined && !isNonEmptyStr(w.carrierCode)) return null;
+      parsedWaybills.push({
+        externalOrderId: w.externalOrderId,
+        trackingNo: w.trackingNo,
+        ...(w.carrierCode !== undefined ? { carrierCode: w.carrierCode } : {}),
+      });
+    }
+    out.waybills = parsedWaybills;
+  }
+  if (raw.packageId !== undefined) {
+    if (!isNonEmptyStr(raw.packageId)) return null;
+    out.packageId = raw.packageId;
+  }
+  if (raw.failedCarrierCode !== undefined) {
+    if (!isNonEmptyStr(raw.failedCarrierCode)) return null;
+    out.failedCarrierCode = raw.failedCarrierCode;
+  }
+  if (raw.previousTrackingNo !== undefined) {
+    if (!isNonEmptyStr(raw.previousTrackingNo)) return null;
+    out.previousTrackingNo = raw.previousTrackingNo;
+  }
+  return out;
+}
+
 export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaverCheckpoint[] {
   const cleanWalPath = normalizeDispatchWalPath(walPath);
   if (!cleanWalPath) return [];
@@ -625,39 +702,18 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
       "发件 WAL 检查点文件结构损坏（非数组），按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销",
     );
   }
-  const valid = parsed.filter((item): item is DispatchWeaverCheckpoint => {
-    if (!isRecord(item)) return false;
-    if (typeof item.weaverId !== "string" || !item.weaverId.trim()) return false;
-    if (!Array.isArray(item.targetOrderIds)) return false;
-    if (!item.targetOrderIds.every((id) => typeof id === "string" && id.trim().length > 0)) return false;
-    if (item.status !== "submitting" && item.status !== "pending_waybill_upload" && item.status !== "submitted") {
-      return false;
-    }
-    if ((item.status === "submitting" || item.status === "pending_waybill_upload") && item.targetOrderIds.length === 0) {
-      return false;
-    }
-    if (item.doudianShopId !== undefined && (typeof item.doudianShopId !== "string" || !item.doudianShopId.trim())) {
-      return false;
-    }
-    if (item.cloudEnvStage !== undefined && !parseEnvStage(item.cloudEnvStage)) {
-      return false;
-    }
-    return true;
-  });
+  const valid: DispatchWeaverCheckpoint[] = [];
+  for (const item of parsed) {
+    const cp = parseDispatchCheckpoint(item);
+    if (cp) valid.push(cp);
+  }
   if (valid.length !== parsed.length) {
     throw new DispatchWalStuckError(
       [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
       `发件 WAL 检查点含 ${parsed.length - valid.length} 条格式损坏记录，按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销`,
     );
   }
-  return valid.map((item) => {
-    const cleanShop = item.doudianShopId !== undefined ? normalizeDoudianShopId(item.doudianShopId) : undefined;
-    const cleanStage = item.cloudEnvStage !== undefined ? parseEnvStage(item.cloudEnvStage) : undefined;
-    let next = normalizeCheckpointEntryKey(item);
-    if (cleanShop && next.doudianShopId !== cleanShop) next = { ...next, doudianShopId: cleanShop };
-    if (cleanStage && next.cloudEnvStage !== cleanStage) next = { ...next, cloudEnvStage: cleanStage };
-    return next;
-  });
+  return valid;
 }
 
 function normalizeOrderIdsKey(ids: readonly string[]): string {

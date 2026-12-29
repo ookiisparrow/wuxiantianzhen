@@ -214,6 +214,64 @@ void test("dispatchReship kernel: post-parcels-import WAL planner respects faile
   });
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0]?.weaverId, "usr_fail");
+
+  // BP14-D1: previousTrackingNo propagates across plan/match/post-import, and initialPendingKeys preserves concurrent appends
+  const reshipWithPrev = makeCp({
+    checkpointKey: "reship:pkg_prev",
+    packageId: "pkg_prev",
+    previousTrackingNo: " T1_PREV_01 ",
+    targetOrderIds: ["6948000000000000511"],
+    status: "pending_waybill_upload",
+    waybills: [{ externalOrderId: "6948000000000000511", trackingNo: "T2_NEW_01", carrierCode: "zto" }],
+  });
+  const prevPlan = buildWalReconciliationPlan({
+    allCheckpoints: [reshipWithPrev],
+    forceReconcile: false,
+    nowUtcMs: NOW_PICKUP_OPEN_UTC_MS,
+  });
+  assert.equal(prevPlan.kind, "reconcile");
+  assert.equal(prevPlan.reshipReplays[0]?.previousTrackingNo, "T1_PREV_01");
+
+  const prevMatch = matchParcelRowsForWalReconciliation({
+    logisticsRows: [{ externalOrderId: "6948000000000000511", trackingNo: "T2_NEW_01", carrierCode: "zto" }],
+    unresolvedOrderIds: new Set(["6948000000000000511"]),
+    walParentByTarget: {},
+    reshipCheckpointsByOrderId: { "6948000000000000511": reshipWithPrev },
+    forceReconcile: false,
+  });
+  assert.equal(prevMatch.reshipMatches[0]?.previousTrackingNo, "T1_PREV_01");
+
+  const prevPostPlan = planPostParcelsImportWalUpdate({
+    existingCheckpoints: [reshipWithPrev],
+    logisticsRows: [{ externalOrderId: "6948000000000000511", trackingNo: "T2_NEW_01", carrierCode: "zto" }],
+    failedLogisticsOrderIds: new Set(),
+  });
+  assert.equal(prevPostPlan.reshipReplays[0]?.previousTrackingNo, "T1_PREV_01");
+
+  const cpA = makeCp({ weaverId: "usr_a", targetOrderIds: ["ORD_A"] });
+  const cpB = makeCp({ weaverId: "usr_b", targetOrderIds: ["ORD_B"] });
+  const postWithConcurrent = decidePostReconcileWalState({
+    allCheckpoints: [cpA, cpB],
+    pendingCheckpoints: [cpA],
+    unresolvedOrderIds: new Set(),
+    initialPendingKeys: new Set([deriveWalCheckpointKey(cpA)]),
+  });
+  assert.equal(postWithConcurrent.kind, "clear");
+  assert.deepEqual(
+    postWithConcurrent.remainingCheckpoints.map((c) => c.targetOrderIds[0]),
+    ["ORD_B"],
+  );
+
+  const importRemaining = filterRemainingWalAfterParcelsImport({
+    existingCheckpoints: [cpA, cpB],
+    confirmedOrderIds: new Set(["ORD_A", "ORD_B"]),
+    replayedReshipKeys: new Set(),
+    initialPendingKeys: new Set([deriveWalCheckpointKey(cpA)]),
+  });
+  assert.deepEqual(
+    importRemaining.map((c) => c.targetOrderIds[0]),
+    ["ORD_B"],
+  );
 });
 
 void test("dispatchReship kernel: auto-reship eligibility, pre-cancel gate, post-cancel step, and post-book outcome", () => {

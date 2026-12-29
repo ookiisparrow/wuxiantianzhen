@@ -1039,3 +1039,55 @@ test("PR-22a.5 (Matrix #5): legacy WAL format restarts twice identically, and sc
     assert.equal(scopedImports, 1, "second D1/prod restart is idempotent no-op");
   });
 });
+
+test("BP14-D1 (D3A-02): loadDispatchCheckpoints rejects corrupt fields strictly via parseDispatchCheckpoint", async () => {
+  await withTempDir("wxtz-bp14-d1-parse-", async (dir) => {
+    const base = {
+      weaverId: "usr_w1",
+      weaverNo: "ZJ26101",
+      targetOrderIds: ["6948220000000000060"],
+      status: "submitted",
+      updatedAt: 1_764_200_000_000,
+    };
+    const badRecords: Array<[string, Record<string, unknown>]> = [
+      ["missing_weaverNo", { ...base, weaverNo: undefined }],
+      ["empty_weaverNo", { ...base, weaverNo: "   " }],
+      ["missing_updatedAt", { ...base, updatedAt: undefined }],
+      ["zero_updatedAt", { ...base, updatedAt: 0 }],
+      ["negative_updatedAt", { ...base, updatedAt: -1 }],
+      ["string_updatedAt", { ...base, updatedAt: "123" }],
+      ["bad_waybills_type", { ...base, waybills: "NOT_AN_ARRAY" }],
+      ["bad_waybill_item", { ...base, waybills: [{ externalOrderId: "6948", trackingNo: "" }] }],
+      ["bad_waybill_carrier", { ...base, waybills: [{ externalOrderId: "6948", trackingNo: "YD1", carrierCode: "" }] }],
+      ["bad_trackingNos_type", { ...base, trackingNos: "YD1" }],
+      ["bad_trackingNos_item", { ...base, trackingNos: [""] }],
+      ["bad_parent_map", { ...base, parentOrderIdByTarget: { "6948": "" } }],
+      ["bad_parent_map_proto", JSON.parse('{"weaverId":"usr_w1","weaverNo":"ZJ26101","targetOrderIds":["6948"],"status":"submitted","updatedAt":1,"parentOrderIdByTarget":{"__proto__":"6948"}}') as Record<string, unknown>],
+      ["bad_packageId", { ...base, packageId: "" }],
+      ["bad_failedCarrierCode", { ...base, failedCarrierCode: 123 }],
+      ["empty_previousTrackingNo", { ...base, previousTrackingNo: "  " }],
+      ["nonstring_previousTrackingNo", { ...base, previousTrackingNo: 42 }],
+      ["empty_checkpointKey", { ...base, checkpointKey: "" }],
+      ["oversized_checkpointKey", { ...base, checkpointKey: "x".repeat(257) }],
+    ];
+    for (const [label, record] of badRecords) {
+      const walPath = path.join(dir, `${label}.json`);
+      fs.writeFileSync(walPath, JSON.stringify([record]), "utf8");
+      assert.throws(() => loadDispatchCheckpoints(walPath), DispatchWalStuckError, `${label} must fail closed`);
+    }
+
+    const goodPath = path.join(dir, "good.json");
+    const goodRecord = {
+      ...base,
+      checkpointKey: "reship:pkg_good",
+      packageId: "pkg_good",
+      failedCarrierCode: "yunda",
+      previousTrackingNo: "T1_OLD_GOOD",
+      trackingNos: ["T2_NEW_GOOD"],
+      waybills: [{ externalOrderId: "6948220000000000060", trackingNo: "T2_NEW_GOOD", carrierCode: "zto" }],
+      parentOrderIdByTarget: { "6948220000000000060_1": "6948220000000000060" },
+    };
+    fs.writeFileSync(goodPath, JSON.stringify([goodRecord]), "utf8");
+    assert.deepEqual(loadDispatchCheckpoints(goodPath), [goodRecord]);
+  });
+});

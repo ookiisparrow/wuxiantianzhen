@@ -142,6 +142,20 @@ export type WalReshipCancelPickupFn = (params: {
   weaverNo?: string;
 }) => Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; detail?: string }>;
 
+function isIgnorableReshipCancelOnlyError(err: unknown): boolean {
+  if (isReshipInvalidStateTransitionError(err)) return true;
+  const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (code === "NOT_FOUND" || /\[NOT_FOUND\]/.test(msg)) return true;
+  if (
+    (code === "CAS_CONFLICT" || /\[CAS_CONFLICT\]/.test(msg)) &&
+    (msg.includes("与待释放原运单") || msg.includes("不一致，禁止释放新运单"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function resolveReshipInvalidStateViaCancelOrPlanFallback(params: {
   replay: ReshipReplayAction;
   weaverNo?: string;
@@ -149,8 +163,13 @@ async function resolveReshipInvalidStateViaCancelOrPlanFallback(params: {
   nowFn: () => number;
   cloud: WorkstationCloudClient;
   cancelScheduledPickup?: WalReshipCancelPickupFn;
-}): Promise<{ kind: "cancelled" } | { kind: "import_fallback"; rows: ReshipFallbackLogisticsRow[] }> {
+}): Promise<
+  | { kind: "cancelled" }
+  | { kind: "cancel_only_failed" }
+  | { kind: "import_fallback"; rows: ReshipFallbackLogisticsRow[] }
+> {
   let alreadyPickedUp = false;
+  let cancelOutcome: "cancelled" | "already_picked_up" | "cancel_failed" | "skipped" = "skipped";
   if (params.cancelScheduledPickup) {
     const cancelTargetOrderId = resolveReshipCancelTargetOrderId(params.replay, params.walParentByTarget);
     if (cancelTargetOrderId) {
@@ -161,24 +180,38 @@ async function resolveReshipInvalidStateViaCancelOrPlanFallback(params: {
           trackingNo: params.replay.trackingNo,
           ...(cleanWeaverNo ? { weaverNo: cleanWeaverNo } : {}),
         });
-        if (cancelRes.outcome === "cancelled") {
-          try {
-            await params.cloud.invoke("admin.recordAutoReshipCancelOnly", {
-              packageId: params.replay.packageId,
-              ...(params.replay.failedCarrierCode ? { failedCarrierCode: params.replay.failedCarrierCode } : {}),
-              reason: "发件 WAL 恢复期间遇并发售后/状态变更，已回滚取消换发新运单",
-            });
-          } catch (cancelOnlyErr) {
-            if (isFatalAuthOrRiskFault(cancelOnlyErr)) throw cancelOnlyErr;
-          }
-          return { kind: "cancelled" };
-        }
+        cancelOutcome = cancelRes.outcome;
         if (cancelRes.outcome === "already_picked_up") {
           alreadyPickedUp = true;
         }
       } catch (cancelErr) {
         if (isFatalAuthOrRiskFault(cancelErr)) throw cancelErr;
       }
+    }
+  }
+  if (cancelOutcome === "cancelled") {
+    const expectedTrackingNo = params.replay.previousTrackingNo?.trim() || undefined;
+    try {
+      await params.cloud.invoke("admin.recordAutoReshipCancelOnly", {
+        packageId: params.replay.packageId,
+        ...(params.replay.failedCarrierCode ? { failedCarrierCode: params.replay.failedCarrierCode } : {}),
+        ...(expectedTrackingNo ? { expectedTrackingNo } : {}),
+        reason: "发件 WAL 恢复期间遇并发售后/状态变更，已回滚取消换发新运单",
+      });
+      return { kind: "cancelled" };
+    } catch (cancelOnlyErr) {
+      if (isFatalAuthOrRiskFault(cancelOnlyErr)) throw cancelOnlyErr;
+      const errDetail = cancelOnlyErr instanceof Error ? cancelOnlyErr.message : String(cancelOnlyErr);
+      if (isIgnorableReshipCancelOnlyError(cancelOnlyErr)) {
+        console.warn(
+          `[wal] recordAutoReshipCancelOnly 忽略终态/运单不匹配错误（pkg=${params.replay.packageId}，新单 ${params.replay.trackingNo} 已取消）：${errDetail}`,
+        );
+        return { kind: "cancelled" };
+      }
+      console.warn(
+        `[wal] recordAutoReshipCancelOnly 失败，保留 WAL Fail-Closed（pkg=${params.replay.packageId}，新单 ${params.replay.trackingNo} 已取消）：${errDetail}`,
+      );
+      return { kind: "cancel_only_failed" };
     }
   }
   return {
@@ -222,6 +255,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
   if (!forceReconcile && !hasSubmittingDispatchCheckpoint(walPath)) return;
   const loadedCps = walPath ? loadDispatchCheckpoints(walPath) : [];
   const pendingCps = loadedCps.filter(isPendingDispatchCheckpoint);
+  const initialPendingKeys = new Set(pendingCps.map(deriveDispatchCheckpointKey));
   const scopeMismatched = pendingCps.filter((cp) => isWalScopeMismatched(cp, deps.currentShopId, deps.currentEnvStage));
   if (scopeMismatched.length > 0) {
     const scopeLabels = [...new Set(scopeMismatched.map((cp) => `${cp.doudianShopId ?? "*"}/${cp.cloudEnvStage ?? "*"}`))].join("、");
@@ -270,7 +304,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
         });
         if (healed.kind === "cancelled") {
           for (const oid of replay.targetOrderIds) replayedOrderIds.add(oid);
-        } else if (healed.rows.length > 0) {
+        } else if (healed.kind === "import_fallback" && healed.rows.length > 0) {
           phaseA1ReshipFallbacks.push({ targetOrderIds: replay.targetOrderIds, rows: healed.rows });
         }
       }
@@ -341,7 +375,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
               });
               if (healed.kind === "cancelled") {
                 for (const oid of match.targetOrderIds) unresolved.delete(oid);
-              } else if (healed.rows.length > 0) {
+              } else if (healed.kind === "import_fallback" && healed.rows.length > 0) {
                 phaseBReshipFallbacks.push({ targetOrderIds: match.targetOrderIds, rows: healed.rows });
               }
             }
@@ -378,6 +412,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
     allCheckpoints: latestCps,
     pendingCheckpoints: pendingCps,
     unresolvedOrderIds: unresolved,
+    initialPendingKeys,
   });
   if (walPath) {
     saveDispatchCheckpoints(walPath, postDecision.remainingCheckpoints);
@@ -413,9 +448,7 @@ export async function reconcileWalAfterParcelsImport(params: {
   const scopedExistingCps = existingCps.filter(
     (cp) => !isPendingDispatchCheckpoint(cp) || !isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
   );
-  const mismatchedPendingCps = existingCps.filter(
-    (cp) => isPendingDispatchCheckpoint(cp) && isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
-  );
+  const initialPendingKeys = new Set(scopedExistingCps.filter(isPendingDispatchCheckpoint).map(deriveDispatchCheckpointKey));
   const walPlan = planPostParcelsImportWalUpdate({
     existingCheckpoints: scopedExistingCps,
     logisticsRows,
@@ -459,7 +492,7 @@ export async function reconcileWalAfterParcelsImport(params: {
         });
         if (healed.kind === "cancelled") {
           replayedReshipKeys.add(replay.checkpointKey);
-        } else if (healed.rows.length > 0) {
+        } else if (healed.kind === "import_fallback" && healed.rows.length > 0) {
           try {
             const r = await cloud.invoke("admin.importDouyinLogistics", { rows: healed.rows });
             const parsed = extractFailedLogisticsImportIds(r, healed.rows.map((row) => row.externalOrderId));
@@ -474,13 +507,22 @@ export async function reconcileWalAfterParcelsImport(params: {
     }
   }
 
+  const latestCps = loadDispatchCheckpoints(cleanWalPath);
+  const latestScopedCps = latestCps.filter(
+    (cp) => !isPendingDispatchCheckpoint(cp) || !isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
+  );
+  const latestMismatchedPendingCps = latestCps.filter(
+    (cp) => isPendingDispatchCheckpoint(cp) && isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
+  );
   const remainingScopedCps = filterRemainingWalAfterParcelsImport({
-    existingCheckpoints: scopedExistingCps,
+    existingCheckpoints: latestScopedCps,
     confirmedOrderIds: walPlan.confirmedOrderIds,
     replayedReshipKeys,
+    initialPendingKeys,
   });
-  const remainingCps = mismatchedPendingCps.length > 0 ? [...remainingScopedCps, ...mismatchedPendingCps] : remainingScopedCps;
-  if (remainingCps.length !== existingCps.length) {
+  const remainingCps =
+    latestMismatchedPendingCps.length > 0 ? [...remainingScopedCps, ...latestMismatchedPendingCps] : remainingScopedCps;
+  if (remainingCps.length !== latestCps.length) {
     saveDispatchCheckpoints(walPath, remainingCps);
   }
 }
