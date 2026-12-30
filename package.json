@@ -72,6 +72,7 @@
     "verify:mp": "node scripts/verify-mp-devtools.mjs",
     "verify:e2e": "node scripts/link-workspaces.mjs && node scripts/verify-four-end-e2e.ts",
     "stitch:intake-insights": "node scripts/stitch-intake-insights.mjs",
+    "review:quota": "node scripts/ai-review-quota.mjs",
     "review:ai": "node scripts/ai-review.mjs"
   },
   "engines": {

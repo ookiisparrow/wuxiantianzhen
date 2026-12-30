@@ -184,7 +184,7 @@ export function evaluateDevPlatformChecks({
   out.push({
     ok: true,
     label: "PR 合入策略",
-    detail: "统一模式：远端 Verify (3/3) + 远端 DeepSeek 0 blocker（npm run pr:merge）；本地 Claude（npm run review:ai）按需加跑（--require-claude 强检）",
+    detail: "统一入口 npm run pr:merge：远端 Verify (3/3) + 远端 DeepSeek 0 blocker；本机 macOS 远端全绿后按 agy Claude 额度三档自动加跑 claude-sonnet-5-5（充裕全代码/省流仅高危分片/<15% 保底跳过，--require-claude 强检全分片），云端 Devbox 单 DeepSeek",
   });
 
   return out;

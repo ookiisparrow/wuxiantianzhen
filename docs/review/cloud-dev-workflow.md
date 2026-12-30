@@ -59,9 +59,9 @@ git push -u origin <type>/<short-kebab>
 ./scripts/with-node.sh npm run check:remote-ci
 ```
 
-## 3. PR 审查与合入（统一走远端 Verify + DeepSeek）
+## 3. PR 审查与合入（远端 Verify + DeepSeek，本机按额度三档加跑 Claude）
 
-本机 macOS 与云端 Devbox 规则已统一：默认仅强制要求远端 `Verify`（3 项）与远端 DeepSeek（`AI PR 自动审查（Advisory）`）零 blocker 门禁；本地 Claude（`npm run review:ai`）改为高危变更按需加跑（额度紧张时不会卡住正常 PR 与蓝图自动流水线）：
+远端默认强制要求 `Verify`（3 项）与远端 DeepSeek（`AI PR 自动审查（Advisory）`）零 blocker 门禁；本机 macOS 会在远端全绿后通过 `agy usage --json`（0 token）自动分档加跑 1 次本地 `claude-sonnet-5-5`（`effort=medium`），云端 Devbox 保持单 DeepSeek：
 
 1. 按 [PULL_REQUEST_TEMPLATE.md](../../.github/PULL_REQUEST_TEMPLATE.md) 填写 PR 正文并用 `node scripts/check-pr-metadata.mjs` 校验后创建 PR。
 2. 等待 GitHub Actions 全部通过：
@@ -70,11 +70,17 @@ git push -u origin <type>/<short-kebab>
 3. 逐条核实 DeepSeek 非阻断 `warning`（真实遗留查重后建 Issue，误报/纯风格 Nit 不建单），然后统一预检并合入：
 
 ```bash
+./scripts/with-node.sh npm run review:quota          # 0 token 查看本机 Claude/Gemini 额度档位
 ./scripts/with-node.sh npm run pr:merge -- <pr> --dry-run
 ./scripts/with-node.sh npm run pr:merge -- <pr>
 ```
 
-> 如需对高危改动强制校验本地 Claude 回执，请在远端全绿后加跑 `npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`，再传入 `--require-claude`。`npm run pr:merge:cloud`（`--cloud-deepseek-only`）继续保留为兼容别名。禁止使用裸 `gh pr merge` 或 `--admin`。
+本机三档规则（同时看 `3p-weekly` 与 `3p-5h` 较紧项）：
+- **充裕档**（周 `>= 40%` 且 5h `>= 30%`）：全部代码/配置/门禁 PR 合入前跑 1 次 `claude-sonnet-5-5`（跳过纯 `docs/`/`design/`/`README.md`/`CHANGELOG.md` 改动）。
+- **省流档**（周/5h 均 `>= 15%` 但未达充裕档）：仅高危 PR 触发，且只把高危分片送给 Claude（回执写入防篡改 `quotaScope: "high-risk-chunks"`）。
+- **保底档 / 不可用**（任一 `< 15%` 或无比例桶）：自动跳过本地 Claude，保留额度应急，按远端 `Verify` + DeepSeek 合入。
+
+> 如需手动按配额跑一次范围审查，可运行 `npm run review:ai -- --quota-auto --base origin/main`；如需临时跳过本机自动加跑，传 `--skip-auto-claude`。如需强制校验完整全分片本地 Claude 回执，请在远端全绿后加跑 `npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`，再传入 `--require-claude`（拒绝 `high-risk-chunks` 部分回执）。`npm run pr:merge:cloud`（`--cloud-deepseek-only`）继续保留为兼容别名。禁止使用裸 `gh pr merge` 或 `--admin`。
 
 ## 4. 云端与本地 macOS 能力边界
 
@@ -83,7 +89,7 @@ git push -u origin <type>/<short-kebab>
 | 12 道 `verify`、`test:fuzz`、`sim:soak`、6 套 TLA+ | 支持 | 支持 | 完全对齐 GitHub Actions `verify` 与 `formal` 任务 |
 | 蓝图队列自动推进（`/run-blueprint`） | 支持（`cli.py` + `git worktree` + `invoke_subagent`） | 支持（`run_workflow` + `share`） | 均复用 `scripts/blueprint/planner.py` 7 条硬刹车线与 SQLite/TSV；云端无单卡 token 硬熔断，多卡托管推荐配合 `/goal` |
 | 云函数 `Node 20.19` 产物冒烟 | 远端 CI 兜底 | 远端 CI / 本地 nvm | 云端 VM 用 Node 22 快速预检，精确 20.19 由 GitHub Actions `cloud-node20` 把关 |
-| PR 审查与直合 | 远端 `Verify` + DeepSeek（`pr:merge`） | 远端 `Verify` + DeepSeek（`pr:merge`，可选 `--require-claude`） | 均禁 `--admin`、禁裸 `gh pr merge`、均自动强制 `SYNC_COMMIT` 用 `--merge` |
+| PR 审查与直合 | 远端 `Verify` + DeepSeek（`pr:merge`） | 远端 `Verify` + DeepSeek + 按 `agy usage --json` 三档自动加跑 1 次本地 `claude-sonnet-5-5`（`--skip-auto-claude` 可跳过，`--require-claude` 强检全分片） | 均禁 `--admin`、禁裸 `gh pr merge`、均自动强制 `SYNC_COMMIT` 用 `--merge` |
 | 微信开发者工具（`verify:mp` / 真机提审） | 不支持 | 支持 | 仅 macOS 客户端可用 |
 | 本机工作站 CDP（`ego-browser`）与 `daemon:*` | 不支持 | 支持 | LaunchAgent 与本机抖店工作站归属本地 Mac |
 | 生产 CloudBase 部署密钥（`.env.cloud.local`） | 不托管 | 本地保管 | 严格遵循 `guard:env` 不入库红线 |

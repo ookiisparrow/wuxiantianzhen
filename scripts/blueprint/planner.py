@@ -1520,7 +1520,7 @@ def render_card_prompt(
         else "形式化模型：默认无；全仓 `check:formal-drift`（SANY + AST 侧车漂移守卫）仍须全绿。"
     )
     review_line = (
-        "统一审查路径：等待远端 3 项 Verify + 远端 DeepSeek 0 introduced blocker 后直接用下方 pr:merge 命令合入；本地 Claude（`./scripts/with-node.sh npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`）仅在高危变更且额度充足时于远端全绿后按需加跑。"
+        "统一审查路径：等待远端 3 项 Verify + 远端 DeepSeek 0 introduced blocker 后直接用下方 pr:merge 命令合入（本机 macOS 的 `pr:merge` 会在远端全绿后自动探测 `agy usage --json` 三档 Claude 配额并按档位跑 1 次 `claude-sonnet-5-5` `medium` 复核，修代码迭代期勿提前手跑 `review:ai` 以免消耗配额；云端 Devbox 自动保持单 DeepSeek）。"
     )
     tests_str = "\n".join(f"  - {t}" for t in card["localTests"])
     tests_cli = " ".join(card["localTests"])

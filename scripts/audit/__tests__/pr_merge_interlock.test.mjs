@@ -1326,3 +1326,191 @@ test("evaluateDeepseekPrComment and runPrMerge validate PASS_WITH_ARBITRATION ag
   }
 });
 
+test("runPrMerge autoClaudeQuota runs after CI+DeepSeek, enforces 3 tiers, blocks on blocker, reuses receipt, and stays dry on --dry-run", () => {
+  const { dir, base1, featSha } = initTempRepo();
+  const requiredChecks = ["check-a", "check-b"];
+  try {
+    const makeGh = ({ checkRuns = makeGreenCheckRuns(requiredChecks), comments = [makeDeepseekComment(featSha, { verdict: "PASS", warnings: 0 })] } = {}) => (args) => {
+      if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/88") {
+        return JSON.stringify({
+          number: 88,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          title: "feat(cloud): quota auto-review test",
+          body: makeValidPrBody(),
+          head: { sha: featSha, ref: "feat/sample" },
+          base: { sha: base1, ref: "main" },
+        });
+      }
+      if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+        return JSON.stringify({ check_runs: checkRuns });
+      }
+      if (args[0] === "api" && args[1] === "--paginate") {
+        return JSON.stringify([comments]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        return "Merged PR #88";
+      }
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    };
+
+    let probes = 0;
+    let runnerCalls = 0;
+    const baseOpts = {
+      prNumber: 88,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      platform: "darwin",
+      fsExists: () => false,
+      autoClaudeQuota: true,
+    };
+
+    const failCi = runPrMerge(dir, {
+      ...baseOpts,
+      execGh: makeGh({ checkRuns: [{ id: 1, name: "check-a", status: "completed", conclusion: "failure" }] }),
+      quotaProbe: () => { probes += 1; return { ok: true, tier: "abundant", weeklyRemaining: 0.9, fiveHourRemaining: 0.9 }; },
+      autoClaudeRunner: () => { runnerCalls += 1; return { kind: "reviewed", status: "pass", blockers: [], warnings: [], meta: { reviewerVendor: "anthropic", reviewerModel: "claude-sonnet-5-5", effort: "medium", chunkCount: 1, truncatedBytes: 0 } }; },
+    });
+    assert.equal(failCi.ok, false);
+    assert.equal(failCi.stage, "remote-ci");
+    assert.equal(probes, 0);
+    assert.equal(runnerCalls, 0);
+
+    const failDs = runPrMerge(dir, {
+      ...baseOpts,
+      execGh: makeGh({ comments: [makeDeepseekComment(featSha, { verdict: "BLOCK", blockers: 1 })] }),
+      quotaProbe: () => { probes += 1; return { ok: true, tier: "abundant", weeklyRemaining: 0.9, fiveHourRemaining: 0.9 }; },
+      autoClaudeRunner: () => { runnerCalls += 1; return { kind: "reviewed", status: "pass", blockers: [], warnings: [], meta: { reviewerVendor: "anthropic", reviewerModel: "claude-sonnet-5-5", effort: "medium", chunkCount: 1, truncatedBytes: 0 } }; },
+    });
+    assert.equal(failDs.ok, false);
+    assert.equal(failDs.stage, "deepseek-review");
+    assert.equal(probes, 0);
+    assert.equal(runnerCalls, 0);
+
+    const dryRunRes = runPrMerge(dir, {
+      ...baseOpts,
+      dryRun: true,
+      execGh: makeGh(),
+      quotaProbe: () => { probes += 1; return { ok: true, tier: "abundant", weeklyRemaining: 0.9, fiveHourRemaining: 0.9 }; },
+      autoClaudeRunner: () => { runnerCalls += 1; throw new Error("must not run in dry-run"); },
+    });
+    assert.equal(dryRunRes.ok, true, JSON.stringify(dryRunRes));
+    assert.equal(dryRunRes.claude.pendingAutoRunOnMerge, true);
+    assert.equal(probes, 1);
+    assert.equal(runnerCalls, 0);
+
+    const reserveRes = runPrMerge(dir, {
+      ...baseOpts,
+      dryRun: true,
+      execGh: makeGh(),
+      quotaProbe: () => ({ ok: true, tier: "reserve", weeklyRemaining: 0.1, fiveHourRemaining: 0.8 }),
+      autoClaudeRunner: () => { runnerCalls += 1; throw new Error("must not run in reserve"); },
+    });
+    assert.equal(reserveRes.ok, true, JSON.stringify(reserveRes));
+    assert.equal(reserveRes.reviewPolicy, "deepseek-only");
+    assert.equal(reserveRes.claude.skipped, true);
+    assert.equal(reserveRes.claude.reason, "quota_reserve_floor_reached");
+    assert.equal(runnerCalls, 0);
+
+    const conserveLowRes = runPrMerge(dir, {
+      ...baseOpts,
+      dryRun: true,
+      execGh: makeGh(),
+      quotaProbe: () => ({ ok: true, tier: "conserve", weeklyRemaining: 0.25, fiveHourRemaining: 0.5 }),
+      autoClaudeRunner: () => { runnerCalls += 1; throw new Error("must not run on low-risk conserve"); },
+    });
+    assert.equal(conserveLowRes.ok, true, JSON.stringify(conserveLowRes));
+    assert.equal(conserveLowRes.claude.skipped, true);
+    assert.equal(conserveLowRes.claude.reason, "quota_conserve_low_risk_skipped");
+    assert.equal(runnerCalls, 0);
+
+    const blockRes = runPrMerge(dir, {
+      ...baseOpts,
+      execGh: makeGh(),
+      quotaProbe: () => ({ ok: true, tier: "abundant", weeklyRemaining: 0.9, fiveHourRemaining: 0.9 }),
+      autoClaudeRunner: () => ({
+        kind: "reviewed",
+        status: "block",
+        summary: "Found race condition",
+        blockers: [{ file: "feature.ts", line: 1, title: "bad invariant" }],
+        warnings: [],
+        meta: { reviewerVendor: "anthropic", reviewerModel: "claude-sonnet-5-5", effort: "medium", chunkCount: 1, truncatedBytes: 0 },
+      }),
+    });
+    assert.equal(blockRes.ok, false);
+    assert.equal(blockRes.stage, "claude-review");
+    assert.equal(blockRes.claude.status, "block");
+    assert.equal(blockRes.claude.blockers, 1);
+
+    const cleanDirObj = initTempRepo();
+    try {
+      const cleanBase = cleanDirObj.base1;
+      const cleanFeat = cleanDirObj.featSha;
+      let cleanRunnerCalls = 0;
+      const cleanGh = (args) => {
+        if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/89") {
+          return JSON.stringify({
+            number: 89,
+            state: "open",
+            draft: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            title: "feat(cloud): clean auto-claude merge",
+            body: makeValidPrBody(),
+            head: { sha: cleanFeat, ref: "feat/sample" },
+            base: { sha: cleanBase, ref: "main" },
+          });
+        }
+        if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+          return JSON.stringify({ check_runs: makeGreenCheckRuns(requiredChecks) });
+        }
+        if (args[0] === "api" && args[1] === "--paginate") {
+          return JSON.stringify([[makeDeepseekComment(cleanFeat, { verdict: "PASS", warnings: 0 })]]);
+        }
+        if (args[0] === "pr" && args[1] === "merge") {
+          return "Merged PR #89";
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+      const cleanOpts = {
+        prNumber: 89,
+        ownerRepo: "ookiisparrow/wuxiantianzhen",
+        requiredChecks,
+        platform: "darwin",
+        fsExists: () => false,
+        autoClaudeQuota: true,
+        execGh: cleanGh,
+        quotaProbe: () => ({ ok: true, tier: "abundant", weeklyRemaining: 0.9, fiveHourRemaining: 0.9 }),
+        autoClaudeRunner: () => {
+          cleanRunnerCalls += 1;
+          return {
+            kind: "reviewed",
+            status: "pass",
+            summary: "Looks good",
+            blockers: [],
+            warnings: [],
+            meta: { reviewerVendor: "anthropic", reviewerModel: "claude-sonnet-5-5", effort: "medium", chunkCount: 1, truncatedBytes: 0 },
+          };
+        },
+      };
+
+      const mergedFirst = runPrMerge(cleanDirObj.dir, cleanOpts);
+      assert.equal(mergedFirst.ok, true, JSON.stringify(mergedFirst));
+      assert.equal(mergedFirst.reviewPolicy, "dual-llm");
+      assert.equal(mergedFirst.claude.quotaTier, "abundant");
+      assert.equal(cleanRunnerCalls, 1);
+
+      const mergedSecond = runPrMerge(cleanDirObj.dir, cleanOpts);
+      assert.equal(mergedSecond.ok, true, JSON.stringify(mergedSecond));
+      assert.equal(mergedSecond.reviewPolicy, "dual-llm");
+      assert.equal(cleanRunnerCalls, 1);
+    } finally {
+      fs.rmSync(cleanDirObj.dir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

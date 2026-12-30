@@ -13,6 +13,7 @@ export const VALID_REVIEW_STATUSES = new Set(["pass", "warn", "block"]);
 
 const HEX_HASH_RE = /^[0-9a-f]{40,64}$/;
 const PATCH_ID_RE = /^sha256:[0-9a-f]{64}$/;
+const VALID_QUOTA_SCOPES = new Set(["full", "high-risk-chunks"]);
 const CLAUDE_MODEL_TOKEN_RE = /^(?:claude-|opus$|sonnet$)/i;
 const RECEIPT_ARCHIVE_DIR_NAME = "wxtz-ai-review-receipts";
 const DIFF_CANONICAL_FLAGS = Object.freeze([
@@ -283,6 +284,7 @@ export function computeAiReviewReceiptDigest(receipt) {
     chunkCount: Number(receipt.chunkCount),
     truncatedBytes: Number(receipt.truncatedBytes),
     finishedAt: receipt.finishedAt,
+    ...(receipt.quotaScope && receipt.quotaScope !== "full" ? { quotaScope: receipt.quotaScope } : {}),
   });
   return crypto.createHash("sha256").update(canonical).digest("hex");
 }
@@ -380,6 +382,15 @@ export function writeAiReviewReceipt(rootDir, verdict, opts = {}) {
   if (opts.authorVendor ?? meta.authorVendor) {
     receipt.authorVendor = String(opts.authorVendor ?? meta.authorVendor).trim();
   }
+  const quotaScope = opts.quotaScope ?? meta.quotaScope;
+  if (quotaScope !== undefined && quotaScope !== null) {
+    if (!VALID_QUOTA_SCOPES.has(quotaScope)) {
+      throw new Error(`Invalid AI review receipt quotaScope: ${String(quotaScope)}`);
+    }
+    if (quotaScope === "high-risk-chunks") {
+      receipt.quotaScope = "high-risk-chunks";
+    }
+  }
   receipt.digest = computeAiReviewReceiptDigest(receipt);
 
   const serialized = `${JSON.stringify(receipt, null, 2)}\n`;
@@ -392,6 +403,103 @@ export function writeAiReviewReceipt(rootDir, verdict, opts = {}) {
   } catch {
   }
   return receipt;
+}
+
+export function writeArchivedCommitAiReviewReceipt(rootDir, verdict, opts = {}) {
+  const resolvedHead = resolveCommitSha(rootDir, opts.headCommit);
+  const resolvedBase = resolveCommitSha(rootDir, opts.baseCommit);
+  const headTreeHash = resolvedHead ? resolveCommitTreeHash(rootDir, resolvedHead) : null;
+  if (!resolvedHead || !resolvedBase || !headTreeHash) {
+    throw new Error("Unable to resolve headCommit or baseCommit for archived AI review receipt");
+  }
+  const status = verdict?.status;
+  if (!VALID_REVIEW_STATUSES.has(status)) {
+    throw new Error(`Invalid AI review verdict status: ${String(status)}`);
+  }
+
+  const resolveCount = (list, num) =>
+    Array.isArray(list) ? list.length : Number.isInteger(num) && num >= 0 ? num : 0;
+  const blockerCount = resolveCount(verdict?.blockers, verdict?.blockerCount);
+  const warningCount = resolveCount(verdict?.warnings, verdict?.warningCount);
+  if (!isConsistentVerdictCounts(status, blockerCount, warningCount)) {
+    throw new Error(
+      `Inconsistent AI review receipt counts for status=${status}: blockerCount=${blockerCount}, warningCount=${warningCount}`,
+    );
+  }
+
+  const meta = verdict?.meta ?? {};
+  const reviewerVendor = String(opts.reviewerVendor ?? meta.reviewerVendor ?? "auto").trim();
+  const reviewerModel = String(opts.reviewerModel ?? meta.reviewerModel ?? "default").trim();
+  const effort = String(opts.effort ?? meta.effort ?? DEFAULT_EFFORT).trim();
+  const chunkCount = opts.chunkCount ?? meta.chunkCount ?? 1;
+  const truncatedBytes = opts.truncatedBytes ?? meta.truncatedBytes ?? 0;
+  if (!reviewerVendor || !reviewerModel || !effort) {
+    throw new Error("AI review receipt requires non-empty reviewerVendor, reviewerModel, and effort");
+  }
+  if (!Number.isInteger(chunkCount) || chunkCount < 1) {
+    throw new Error(`Invalid AI review receipt chunkCount: ${String(chunkCount)}`);
+  }
+  if (!Number.isInteger(truncatedBytes) || truncatedBytes < 0) {
+    throw new Error(`Invalid AI review receipt truncatedBytes: ${String(truncatedBytes)}`);
+  }
+
+  const rawBaseRef = String(opts.baseRef ?? resolvedBase).trim();
+  if (!rawBaseRef || rawBaseRef.startsWith("-")) {
+    throw new Error(`Invalid AI review receipt baseRef: ${String(opts.baseRef)}`);
+  }
+  const patchId = computeCommitRangePatchId(rootDir, resolvedBase, resolvedHead);
+  if (!isValidPatchId(patchId)) {
+    throw new Error(`Invalid AI review receipt patchId: ${String(patchId)}`);
+  }
+
+  const receipt = {
+    schemaVersion: AI_REVIEW_RECEIPT_SCHEMA_VERSION,
+    commit: resolvedHead,
+    reviewedTreeHash: headTreeHash,
+    worktreeFingerprint: headTreeHash,
+    diffScope: "base",
+    baseRef: rawBaseRef,
+    baseCommit: resolvedBase,
+    patchId,
+    status,
+    blockerCount,
+    warningCount,
+    reviewerVendor,
+    reviewerModel,
+    effort,
+    chunkCount,
+    truncatedBytes,
+    finishedAt: new Date().toISOString(),
+    digest: "",
+  };
+  if (opts.authorVendor ?? meta.authorVendor) {
+    receipt.authorVendor = String(opts.authorVendor ?? meta.authorVendor).trim();
+  }
+  const quotaScope = opts.quotaScope ?? meta.quotaScope;
+  if (quotaScope !== undefined && quotaScope !== null) {
+    if (!VALID_QUOTA_SCOPES.has(quotaScope)) {
+      throw new Error(`Invalid AI review receipt quotaScope: ${String(quotaScope)}`);
+    }
+    if (quotaScope === "high-risk-chunks") {
+      receipt.quotaScope = "high-risk-chunks";
+    }
+  }
+  receipt.digest = computeAiReviewReceiptDigest(receipt);
+
+  const archivePath = getArchivedAiReviewReceiptPath(rootDir, headTreeHash);
+  if (!archivePath) {
+    throw new Error("Unable to resolve git common dir for archived AI review receipt");
+  }
+  const serialized = `${JSON.stringify(receipt, null, 2)}\n`;
+  writeFileAtomically(archivePath, serialized);
+  try {
+    const wtState = computeWorktreeState(rootDir);
+    if (wtState.ok && wtState.worktreeClean && (wtState.worktreeTreeHash ?? wtState.worktreeFingerprint) === headTreeHash) {
+      writeFileAtomically(getAiReviewReceiptPath(rootDir), serialized);
+    }
+  } catch {
+  }
+  return { receipt, archivePath };
 }
 
 function validateParsedReceiptIntegrity(parsed) {
@@ -408,6 +516,7 @@ function validateParsedReceiptIntegrity(parsed) {
     return false;
   }
   if (!isValidPatchId(parsed.patchId)) return false;
+  if (parsed.quotaScope !== undefined && !VALID_QUOTA_SCOPES.has(parsed.quotaScope)) return false;
 
   const hasValidStrings =
     typeof parsed.reviewerVendor === "string" &&
@@ -430,8 +539,9 @@ function validateParsedReceiptIntegrity(parsed) {
   return true;
 }
 
-export function isGenuineClaudePassReceipt(receipt) {
+export function isGenuineClaudePassReceipt(receipt, { allowHighRiskOnly = false } = {}) {
   if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+  if (receipt.quotaScope === "high-risk-chunks" && !allowHighRiskOnly) return false;
   if (receipt.status !== "pass" && receipt.status !== "warn") return false;
   if (receipt.blockerCount !== 0 || receipt.truncatedBytes !== 0) return false;
   if (typeof receipt.reviewerVendor !== "string" || typeof receipt.reviewerModel !== "string") return false;
