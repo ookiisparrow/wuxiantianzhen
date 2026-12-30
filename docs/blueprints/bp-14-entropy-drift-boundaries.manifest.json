@@ -904,9 +904,11 @@
       "id": "BP14-F3",
       "title": "stitch-intake-insights 与 planner.py 形式化覆盖映射单一真源",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": -64,
+      "cloudBundleBytes": 1000789,
       "dependsOn": [
         "BP14-E1"
       ],
@@ -923,7 +925,8 @@
       "branch": "refactor/bp14-f3-formal-coverage-ssot",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F3",
-      "acceptanceSummary": "对应 D2-03（BP13-02a 已合入并移除 TIER1_ALLOWED_SUPPORT_IMPORTS）：暴露 planner.py --dump-formal-coverage --json 作为唯一真源并让 stitch-intake-insights.mjs 委托调用，在 stitch_territory_hard_wall.test.mjs 补跨语言 6/6 模型零差异奇偶断言；并核查/收口 #245 默认 brakes.maxCardsPerRun 上限 5。"
+      "acceptanceSummary": "对应 D2-03（BP13-02a 已合入并移除 TIER1_ALLOWED_SUPPORT_IMPORTS）：暴露 planner.py --dump-formal-coverage --json 作为唯一真源并让 stitch-intake-insights.mjs 委托调用，在 stitch_territory_hard_wall.test.mjs 补跨语言 6/6 模型零差异奇偶断言；并核查/收口 #245 默认 brakes.maxCardsPerRun 上限 5。",
+      "note": "Closes #245. Added include_empty=False and --dump-formal-coverage --json [--repo-root] CLI entrypoint in scripts/blueprint/planner.py (+39/-2); deleted duplicated FORMAL_SCRIPT_RE/stripJsCommentsRough/resolveLocalJsTsModule and JS graph walker from scripts/stitch-intake-insights.mjs, delegating loadFormalModelFileMap to planner.py with fail-closed JSON validation, and capped default brakes.maxCardsPerRun at DEFAULT_BRAKES.maxCardsPerRun (5) (+20/-121). Added 6/6 cross-language parity and #245 tests in stitch_territory_hard_wall.test.mjs and CLI/include_empty test in test_planner.py (47/47 pass). netProdLines=-64; cloud code untouched, dist/cloud/wxtz-api=1,000,789 B (smoke:cloud ok, coldStartMs=1.15)."
     },
     {
       "id": "BP14-F4",
