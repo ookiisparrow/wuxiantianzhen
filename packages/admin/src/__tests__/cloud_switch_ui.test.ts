@@ -1087,3 +1087,118 @@ test("Web one-click FLEVER console: #envShopSwitchGroup, #shopProfilesCard, save
     resetEnvTestState();
   }
 });
+
+test("BP14-E1 (#238): defers lastWsOnline advance during #shopProfilesCard edit, renders once after blur, and avoids oscillation", () => {
+  const dom = installDom();
+  const prevLoc = (globalThis as any).location;
+  let innerHtmlWrites = 0;
+  let rawInnerHtml = "";
+  Object.defineProperty(dom.appRoot, "innerHTML", {
+    configurable: true,
+    get() { return rawInnerHtml; },
+    set(v: string) { innerHtmlWrites += 1; rawInnerHtml = v; },
+  });
+
+  try {
+    (globalThis as any).location = {
+      origin: "http://127.0.0.1:3880",
+      hostname: "127.0.0.1",
+      protocol: "http:",
+      href: "http://127.0.0.1:3880/",
+      search: "",
+    };
+    resetEnvTestState();
+    resetWsUpdateTracking();
+    STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
+    STATE.adminToken = FAKE_LOCAL_JWT;
+    STATE.tab = "settings";
+    STATE.settingsSection = "device";
+    STATE.wsOnline = false;
+    STATE.wsSnapshot = {
+      running: false,
+      cloudEnvStage: "local",
+      runtimeMode: "dev_sim",
+      shopProfiles: {},
+      config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianShopId: "D1", prodEndpointLocked: true },
+      exceptions: [],
+    };
+    // Initial sync establishes lastWsOnline = false and identical dualSig/cfgSig baselines.
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 1);
+    assert.match(dom.appRoot.innerHTML, /助手未连接/);
+    assert.match(dom.appRoot.innerHTML, /data-ws-action="scan-hotfolder" disabled/);
+
+    const testInp = dom.makeEl("inpShopTestPlatformId", { tagName: "INPUT", type: "text", value: "9000123" });
+    testInp.closest = (sel: string) => (sel === "#shopProfilesCard" ? { id: "shopProfilesCard" } : null);
+    dom.appRoot.contains = (el: unknown) => el === testInp;
+    (globalThis as any).document.activeElement = testInp;
+
+    const beforeEditHtml = dom.appRoot.innerHTML;
+    innerHtmlWrites = 0;
+    STATE.wsOnline = true;
+    handleWorkstationWsUpdate();
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 0);
+    assert.equal(dom.appRoot.innerHTML, beforeEditHtml);
+    assert.equal(testInp.value, "9000123");
+
+    // Once editing ends, the deferred online transition renders exactly once with zero oscillation.
+    (globalThis as any).document.activeElement = null;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 1);
+    assert.match(dom.appRoot.innerHTML, /助手在线 · 建议开启 30 天免登录/);
+    assert.doesNotMatch(dom.appRoot.innerHTML, /data-ws-action="scan-hotfolder" disabled/);
+
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 1);
+
+    // Transient online -> offline -> online during edit leaves net state unchanged after blur.
+    (globalThis as any).document.activeElement = testInp;
+    innerHtmlWrites = 0;
+    STATE.wsOnline = false;
+    handleWorkstationWsUpdate();
+    STATE.wsOnline = true;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 0);
+    (globalThis as any).document.activeElement = null;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 0);
+
+    // Initial null -> true transition during edit is also deferred until blur.
+    resetWsUpdateTracking();
+    STATE.wsOnline = false;
+    handleWorkstationWsUpdate();
+    assert.match(dom.appRoot.innerHTML, /助手未连接/);
+    resetWsUpdateTracking();
+    (globalThis as any).document.activeElement = testInp;
+    innerHtmlWrites = 0;
+    STATE.wsOnline = true;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 0);
+    (globalThis as any).document.activeElement = null;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 1);
+    assert.match(dom.appRoot.innerHTML, /助手在线 · 建议开启 30 天免登录/);
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 1);
+
+    // Off watch tab, lastWsOnline advances even while editing #shopProfilesCard.
+    STATE.wsOnline = false;
+    handleWorkstationWsUpdate();
+    STATE.tab = "orders";
+    (globalThis as any).document.activeElement = testInp;
+    innerHtmlWrites = 0;
+    STATE.wsOnline = true;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 0);
+    STATE.tab = "settings";
+    (globalThis as any).document.activeElement = null;
+    handleWorkstationWsUpdate();
+    assert.equal(innerHtmlWrites, 0);
+  } finally {
+    if (prevLoc === undefined) delete (globalThis as any).location;
+    else (globalThis as any).location = prevLoc;
+    dom.restore();
+    resetEnvTestState();
+  }
+});

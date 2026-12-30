@@ -441,9 +441,12 @@
       "id": "BP14-E1",
       "title": "编辑 #shopProfilesCard 时延迟推进 lastWsOnline（Closes #238）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
+      "netProdLines": 0,
+      "cloudBundleBytes": 998695,
+      "note": "Closes #238. Gated lastWsOnline = onlineNow in packages/admin/src/controllers/workstationBridgeController.js:932 with (needFullRender || !onWatchTab || !editingShopCard) (+1/-1, netProdLines=0). Added RED->GREEN regression test in packages/admin/src/__tests__/cloud_switch_ui.test.ts covering deferred online transition after #shopProfilesCard blur with zero oscillation, transient flicker during edit, initial null->true defer, and off-watchTab immediate advance. Cloud code untouched; dist/cloud/wxtz-api measured 998,695 B (975.29 KiB); smoke:cloud ok.",
       "dependsOn": [],
       "touchPaths": [
         "packages/admin/src/controllers/workstationBridgeController.js"
