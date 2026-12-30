@@ -22,7 +22,7 @@ const POST_PICKUP_SHIPMENT_STATUSES: ReadonlySet<ShipmentStatus> = new Set([
   "signed",
 ]);
 
-const POST_PICKUP_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
+export const POST_PICKUP_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
   "shipped",
   "signed",
   "settled_ready",
@@ -36,7 +36,7 @@ const PRE_PICKUP_OR_CANCELLED_SHIPMENT_STATUSES: ReadonlySet<ShipmentStatus> = n
   "cancelled",
 ]);
 
-const TERMINAL_CANCELLED_OR_RETURNED_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
+export const TERMINAL_CANCELLED_OR_RETURNED_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
   "cancelled_full",
   "cancelled_made",
   "returned",
@@ -44,17 +44,55 @@ const TERMINAL_CANCELLED_OR_RETURNED_STATUSES: ReadonlySet<OrderPackageStatus> =
 ]);
 
 export function checkOrderPackageDisjointAftersaleSets(
-  pkg: Pick<OrderPackageDoc, "_id" | "confirmedRefundOrderIds" | "pendingAftersaleOrderIds">,
+  pkg: Pick<OrderPackageDoc, "_id" | "confirmedRefundOrderIds" | "pendingAftersaleOrderIds" | "orderAftersaleMap">,
 ): string[] {
   const confirmed = pkg.confirmedRefundOrderIds;
   const pending = pkg.pendingAftersaleOrderIds;
-  if (!confirmed?.length || !pending?.length) return [];
-  const confirmedSet = new Set(confirmed.map((id) => id.trim()).filter(Boolean));
-  const overlap = [...new Set(pending.map((id) => id.trim()).filter((id) => id.length > 0 && confirmedSet.has(id)))];
-  if (overlap.length === 0) return [];
-  return [
-    `Law6: package ${pkg._id} confirmedRefundOrderIds and pendingAftersaleOrderIds overlap on order ID(s): ${overlap.join(", ")}`,
-  ];
+  const map = pkg.orderAftersaleMap;
+  if (!confirmed?.length && !pending?.length && map === undefined) return [];
+  const confirmedSet = new Set((confirmed ?? []).map((id) => id.trim()).filter(Boolean));
+  const pendingSet = new Set((pending ?? []).map((id) => id.trim()).filter(Boolean));
+  const violations: string[] = [];
+  const overlap = [...pendingSet].filter((id) => confirmedSet.has(id));
+  if (overlap.length > 0) {
+    violations.push(
+      `Law6: package ${pkg._id} confirmedRefundOrderIds and pendingAftersaleOrderIds overlap on order ID(s): ${overlap.join(", ")}`,
+    );
+  }
+  if (map !== undefined) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) {
+      violations.push(`Law6: package ${pkg._id} orderAftersaleMap must be a plain object`);
+    } else {
+      const mapConflicts: string[] = [];
+      const seenByTrimmed = new Map<string, string>();
+      for (const [rawKey, stage] of Object.entries(map)) {
+        const id = rawKey.trim();
+        if (stage !== "pending_review" && stage !== "confirmed") {
+          mapConflicts.push(`${id || "<empty>"}=${String(stage)}`);
+          continue;
+        }
+        if (!id) {
+          mapConflicts.push(`<empty>=${stage}`);
+          continue;
+        }
+        const prev = seenByTrimmed.get(id);
+        if (prev && prev !== stage) {
+          mapConflicts.push(`${id}(${prev}/${stage})`);
+          continue;
+        }
+        seenByTrimmed.set(id, stage);
+        if ((stage === "pending_review" && confirmedSet.has(id)) || (stage === "confirmed" && pendingSet.has(id))) {
+          mapConflicts.push(`${id}(map=${stage})`);
+        }
+      }
+      if (mapConflicts.length > 0) {
+        violations.push(
+          `Law6: package ${pkg._id} orderAftersaleMap contradicts aftersale sets on order ID(s): ${[...new Set(mapConflicts)].join(", ")}`,
+        );
+      }
+    }
+  }
+  return violations;
 }
 
 export function checkPackageShipmentInvariant(

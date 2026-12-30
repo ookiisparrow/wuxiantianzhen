@@ -175,16 +175,19 @@ export function parseCsvText(text        )             {
 function shouldReplaceRefundCsvRow(prev                                      , next                          )          {
   return !prev || (prev.stage === "pending_review" && next.stage === "confirmed") || (prev.refundStatus === "refunding" && next.refundStatus === "refunded");
 }
+const msgsOf = (items                                  )           => items.map((f) => f.message);
+const missingFatals = (missing                   )                          => missing.map((message) => ({ code: "missing_columns", message }));
+const singleFatal = (code                           , message        )                          => [{ code, message }];
 function collectOrderRows(
   table                                ,
   headerRowIdx        ,
   headers                   ,
   missingPrefix        ,
   failWholeOnAftersaleUnknown         ,
-)                                                                                                  {
+)                                                                                                                 {
   const { idx, missing } = resolveColumns(headers, ORDER_COLUMNS, ["externalOrderId", "skuCode", "qty", "paid", "province", "city", "maskedName", "maskedPhone"], missingPrefix);
   if (missing.length > 0) return { rows: [], rowIssues: [], warnings: [], missing };
-  const rows                            = [], rowIssues           = [], warnings           = [], nonPendingSamples           = [];
+  const rows                            = [], rowIssues                          = [], warnings           = [], nonPendingSamples           = [];
   let skippedNonPendingCount = 0, missingSkuCount = 0;
   for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i] ;
@@ -199,7 +202,7 @@ function collectOrderRows(
     }
     if (!AFTERSALE_CLOSED_SUCCESS_RE.test(aftersaleStatus) && ORDER_ROW_AFTERSALE_REFUNDED_RE.test(aftersaleStatus)) continue;
     const line = i + 1, externalOrderId = colAt(cells, idx, "externalOrderId"), parentRaw = colAt(cells, idx, "parentExternalOrderId");
-    const rowErrs           = [];
+    const rowErrs                          = [];
     let aftersaleHoldStage                              ;
     if (aftersaleStatus && !ORDER_AFTERSALE_EMPTY_RE.test(aftersaleStatus)) {
       const asCls = classifyDoudianAftersaleStage(undefined, aftersaleStatus);
@@ -207,17 +210,17 @@ function collectOrderRows(
         if (asCls.refundStatus === "refunded") continue;
         aftersaleHoldStage = "pending_review";
       } else if (asCls.kind === "unknown") {
-        if (failWholeOnAftersaleUnknown) rowErrs.push(`订单表第 ${line} 行售后状态无法识别（Fail-Closed）：${aftersaleStatus}`);
-        else { rowIssues.push(`订单表第 ${line} 行售后状态无法识别：${cells[idx.aftersaleStatus ] ?? ""}`); continue; }
+        if (failWholeOnAftersaleUnknown) rowErrs.push({ code: "unknown_aftersale_status", message: `订单表第 ${line} 行售后状态无法识别（Fail-Closed）：${aftersaleStatus}` });
+        else { rowIssues.push({ code: "unknown_aftersale_status", message: `订单表第 ${line} 行售后状态无法识别：${cells[idx.aftersaleStatus ] ?? ""}` }); continue; }
       }
     }
     const skuCode = colAt(cells, idx, "skuCode"), qty = Number(colAt(cells, idx, "qty")), paidFen = parseYuanToFen(cells[idx.paid ], false);
-    if (isCorruptedExcelOrderId(externalOrderId)) rowErrs.push(`订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId ] ?? ""}`);
-    if (parentRaw && isCorruptedExcelOrderId(parentRaw)) rowErrs.push(`订单表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}`);
-    if (!Number.isSafeInteger(qty) || qty <= 0) rowErrs.push(`订单表第 ${line} 行数量非法：${cells[idx.qty ] ?? ""}`);
-    if (!Number.isSafeInteger(paidFen) || paidFen < 0) rowErrs.push(`订单表第 ${line} 行金额非法：${cells[idx.paid ] ?? ""}`);
+    if (isCorruptedExcelOrderId(externalOrderId)) rowErrs.push({ code: "corrupted_order_id", message: `订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId ] ?? ""}` });
+    if (parentRaw && isCorruptedExcelOrderId(parentRaw)) rowErrs.push({ code: "corrupted_parent_order_id", message: `订单表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}` });
+    if (!Number.isSafeInteger(qty) || qty <= 0) rowErrs.push({ code: "invalid_qty", message: `订单表第 ${line} 行数量非法：${cells[idx.qty ] ?? ""}` });
+    if (!Number.isSafeInteger(paidFen) || paidFen < 0) rowErrs.push({ code: "invalid_amount", message: `订单表第 ${line} 行金额非法：${cells[idx.paid ] ?? ""}` });
     const promisedRaw = idx.promisedShipDeadlineAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.promisedShipDeadlineAt]) : undefined;
-    if (Number.isNaN(promisedRaw)) rowErrs.push(`订单表第 ${line} 行承诺发货时间格式非法：${cells[idx.promisedShipDeadlineAt ] ?? ""}`);
+    if (Number.isNaN(promisedRaw)) rowErrs.push({ code: "invalid_datetime", message: `订单表第 ${line} 行承诺发货时间格式非法：${cells[idx.promisedShipDeadlineAt ] ?? ""}` });
     if (rowErrs.length > 0) { rowIssues.push(...rowErrs); continue; }
     if (!skuCode) missingSkuCount++;
     const trackingNo = colAt(cells, idx, "trackingNo"), buyerNote = colAt(cells, idx, "buyerNote"), rawTags = colAt(cells, idx, "doudianRiskTags");
@@ -265,19 +268,19 @@ function collectRefundRows(
   const { idx, missing } = resolveColumns(headers, REFUND_COLUMNS, ["externalOrderId", "refundStatus"], missingPrefix);
   if (missing.length > 0) return { refundRows: [], closedRefundExternalIds: [], closedRefundEntries: [], rowIssues: [], missing, skippedClosedCount: 0 };
   const byOrder = new Map                                  (), closedEntries                                            = [];
-  const activeOrderIds = new Set        (), activeAllIds = new Set        (), rowIssues           = [];
+  const activeOrderIds = new Set        (), activeAllIds = new Set        (), rowIssues                          = [];
   let skippedClosedCount = 0;
   for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i] ;
     if (isSummaryRow(cells)) continue;
     const line = i + 1, externalOrderId = colAt(cells, idx, "externalOrderId");
-    if (isCorruptedExcelOrderId(externalOrderId)) { rowIssues.push(`售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId ] ?? ""}`); continue; }
+    if (isCorruptedExcelOrderId(externalOrderId)) { rowIssues.push({ code: "corrupted_order_id", message: `售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId ] ?? ""}` }); continue; }
     const rawParent = colAt(cells, idx, "parentExternalOrderId");
-    if (rawParent && isCorruptedExcelOrderId(rawParent)) { rowIssues.push(`售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}`); continue; }
+    if (rawParent && isCorruptedExcelOrderId(rawParent)) { rowIssues.push({ code: "corrupted_parent_order_id", message: `售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}` }); continue; }
     const classified = classifyDoudianAftersaleStage(undefined, colAt(cells, idx, "refundStatus"));
     const parent = rawParent && rawParent !== externalOrderId ? rawParent : undefined;
     if (classified.kind === "closed") { skippedClosedCount++; closedEntries.push({ extId: externalOrderId, ...(parent ? { parent } : {}) }); continue; }
-    if (classified.kind !== "active") { rowIssues.push(`售后表第 ${line} 行售后状态无法识别：${cells[idx.refundStatus ] ?? ""}`); continue; }
+    if (classified.kind !== "active") { rowIssues.push({ code: "unknown_aftersale_status", message: `售后表第 ${line} 行售后状态无法识别：${cells[idx.refundStatus ] ?? ""}` }); continue; }
     activeOrderIds.add(externalOrderId); activeAllIds.add(externalOrderId);
     if (parent) activeAllIds.add(parent);
     const returnTrackingNo = colAt(cells, idx, "returnTrackingNo"), reason = colAt(cells, idx, "reason");
@@ -304,10 +307,10 @@ function collectParcelCenterRows(
   headerRowIdx        ,
   headers                   ,
   missingPrefix        ,
-)                                                                                                                          {
+)                                                                                                                                         {
   const { idx, missing } = resolveColumns(headers, PARCEL_CENTER_COLUMNS, ["externalOrderId", "trackingNo"], missingPrefix);
   if (missing.length > 0) return { logisticsRows: [], mergedDuplicatesCount: 0, rowIssues: [], missing };
-  const byKey = new Map                                     (), rowIssues           = [];
+  const byKey = new Map                                     (), rowIssues                          = [];
   let mergedDuplicatesCount = 0;
   for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i] ;
@@ -315,14 +318,14 @@ function collectParcelCenterRows(
     const parcelStatus = colAt(cells, idx, "parcelStatus");
     if (parcelStatus && CANCELLED_PARCEL_STATUS_RE.test(parcelStatus)) continue;
     const line = i + 1, externalOrderId = colAt(cells, idx, "externalOrderId"), trackingNo = colAt(cells, idx, "trackingNo");
-    if (isCorruptedExcelOrderId(externalOrderId)) { rowIssues.push(`包裹中心表第 ${line} 行订单号为空或疑似科学计数法：${cells[idx.externalOrderId ] ?? ""}`); continue; }
+    if (isCorruptedExcelOrderId(externalOrderId)) { rowIssues.push({ code: "corrupted_order_id", message: `包裹中心表第 ${line} 行订单号为空或疑似科学计数法：${cells[idx.externalOrderId ] ?? ""}` }); continue; }
     const rawParent = colAt(cells, idx, "parentExternalOrderId");
-    if (rawParent && isCorruptedExcelOrderId(rawParent)) { rowIssues.push(`包裹中心表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}`); continue; }
-    if (!trackingNo) { rowIssues.push(`包裹中心表第 ${line} 行运单号为空`); continue; }
+    if (rawParent && isCorruptedExcelOrderId(rawParent)) { rowIssues.push({ code: "corrupted_parent_order_id", message: `包裹中心表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}` }); continue; }
+    if (!trackingNo) { rowIssues.push({ code: "missing_tracking_no", message: `包裹中心表第 ${line} 行运单号为空` }); continue; }
     const pickedUpAtMs = idx.pickedUpAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.pickedUpAt]) : undefined;
     const signedAtMs = idx.signedAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.signedAt]) : undefined;
-    if (Number.isNaN(pickedUpAtMs)) { rowIssues.push(`包裹中心表第 ${line} 行揽件时间格式非法：${cells[idx.pickedUpAt ] ?? ""}`); continue; }
-    if (Number.isNaN(signedAtMs)) { rowIssues.push(`包裹中心表第 ${line} 行签收时间格式非法：${cells[idx.signedAt ] ?? ""}`); continue; }
+    if (Number.isNaN(pickedUpAtMs)) { rowIssues.push({ code: "invalid_datetime", message: `包裹中心表第 ${line} 行揽件时间格式非法：${cells[idx.pickedUpAt ] ?? ""}` }); continue; }
+    if (Number.isNaN(signedAtMs)) { rowIssues.push({ code: "invalid_datetime", message: `包裹中心表第 ${line} 行签收时间格式非法：${cells[idx.signedAt ] ?? ""}` }); continue; }
     const parent = parentOfRow(cells, idx, externalOrderId), rawCarrier = idx.carrierCode !== undefined ? colAt(cells, idx, "carrierCode") : "";
     const carrierCode = normalizeCarrierCodeForCsv(rawCarrier), anomaly = colAt(cells, idx, "anomalyType");
     if (mergeLogisticsIntoMap(byKey, {
@@ -339,23 +342,23 @@ function collectShippingBillRows(
   headers                   ,
   missingPrefix        ,
   withLineCount         ,
-)                                                                                                                                             {
+)                                                                                                                                                            {
   const { idx, missing } = resolveColumns(headers, SHIPPING_BILL_COLUMNS, ["trackingNo", "amountYuan"], missingPrefix);
   if (missing.length > 0) return { shippingBillRows: [], strictBills: [], rowIssues: [], missing };
-  const shippingBillRows                                   = [], strictBills                                = [], rowIssues           = [], occ = new Map                ();
+  const shippingBillRows                                   = [], strictBills                                = [], rowIssues                          = [], occ = new Map                ();
   for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i] ;
     if (isSummaryRow(cells)) continue;
     const line = i + 1, trackingNo = colAt(cells, idx, "trackingNo");
-    if (!trackingNo) { rowIssues.push(`账单表第 ${line} 行运单号为空`); continue; }
+    if (!trackingNo) { rowIssues.push({ code: "missing_tracking_no", message: `账单表第 ${line} 行运单号为空` }); continue; }
     const fen = parseYuanToFen(cells[idx.amountYuan ], true);
-    if (Number.isNaN(fen)) { rowIssues.push(`账单表第 ${line} 行结算金额非法：${cells[idx.amountYuan ] ?? ""}`); continue; }
+    if (Number.isNaN(fen)) { rowIssues.push({ code: "invalid_amount", message: `账单表第 ${line} 行结算金额非法：${cells[idx.amountYuan ] ?? ""}` }); continue; }
     const billId = colAt(cells, idx, "billId"), rawBillTime = colAt(cells, idx, "billTime");
     const normBillTime = normalizeCstBillTimeText(rawBillTime);
     const parsedBillTimeMs = VALID_CANONICAL_BILL_TIME_RE.test(normBillTime) ? parseCsvCstDateTimeMs(normBillTime) : Number.NaN;
     const hasValidBillTime = typeof parsedBillTimeMs === "number" && Number.isFinite(parsedBillTimeMs);
     if (!billId && !hasValidBillTime) {
-      rowIssues.push(`账单表第 ${line} 行缺少账单流水号且无有效动账/计费时间，拒绝生成空时间幂等键（Fail-Closed）`);
+      rowIssues.push({ code: "missing_bill_idempotency_key", message: `账单表第 ${line} 行缺少账单流水号且无有效动账/计费时间，拒绝生成空时间幂等键（Fail-Closed）` });
       continue;
     }
     const sig = `${trackingNo}|${colAt(cells, idx, "feeType")}|${hasValidBillTime ? normBillTime : ""}|${fen}`;
@@ -370,7 +373,7 @@ export function mapDouyinOrderRows(table                                )       
   if (table.length < 2) return { rows: [], errors: ["订单表为空或只有表头"] };
   const res = collectOrderRows(table, 0, table[0] .map(cleanCell), "订单表缺少列：", true);
   if (res.missing.length > 0) return { rows: [], errors: res.missing };
-  const errors = [...res.rowIssues];
+  const errors = msgsOf(res.rowIssues);
   if (res.rows.length === 0 && res.warnings.length > 0 && errors.length === 0) errors.push(res.warnings[0] );
   return errors.length > 0
     ? { rows: [], errors, ...(res.warnings.length > 0 ? { warnings: res.warnings } : {}) }
@@ -382,7 +385,7 @@ export function mapDouyinRefundRows(table                                )      
   const res = collectRefundRows(table, 0, table[0] .map(cleanCell), "售后表缺少列：", true);
   if (res.missing.length > 0) return { rows: [], closedRefundExternalIds: [], closedRefundEntries: [], errors: res.missing, skippedClosedCount: 0 };
   return res.rowIssues.length > 0
-    ? { rows: [], closedRefundExternalIds: [], closedRefundEntries: [], errors: res.rowIssues, skippedClosedCount: res.skippedClosedCount }
+    ? { rows: [], closedRefundExternalIds: [], closedRefundEntries: [], errors: msgsOf(res.rowIssues), skippedClosedCount: res.skippedClosedCount }
     : { rows: res.refundRows, closedRefundExternalIds: res.closedRefundExternalIds, closedRefundEntries: res.closedRefundEntries, errors: [], skippedClosedCount: res.skippedClosedCount };
 }
 
@@ -391,7 +394,7 @@ export function mapDouyinParcelCenterRows(table                                )
   const res = collectParcelCenterRows(table, 0, table[0] .map(cleanCell), "包裹中心表缺少必需列：");
   if (res.missing.length > 0) return { rows: [], mergedDuplicatesCount: 0, errors: res.missing };
   return res.rowIssues.length > 0
-    ? { rows: [], mergedDuplicatesCount: 0, errors: res.rowIssues }
+    ? { rows: [], mergedDuplicatesCount: 0, errors: msgsOf(res.rowIssues) }
     : { rows: res.logisticsRows, mergedDuplicatesCount: res.mergedDuplicatesCount, errors: [] };
 }
 
@@ -399,43 +402,52 @@ export function mapDouyinShippingBillRows(table                                )
   if (table.length < 2) return { bills: [], errors: ["在线寄件账单表为空或只有表头"] };
   const res = collectShippingBillRows(table, 0, table[0] .map(cleanCell), "账单表缺少必需列：", true);
   if (res.missing.length > 0) return { bills: [], errors: res.missing };
-  return res.rowIssues.length > 0 ? { bills: [], errors: res.rowIssues } : { bills: res.strictBills, errors: [] };
+  return res.rowIssues.length > 0 ? { bills: [], errors: msgsOf(res.rowIssues) } : { bills: res.strictBills, errors: [] };
 }
 
 function parseDouyinTable(table                                , fileName         )                        {
-  if (table.length === 0) return { kind: "unknown", headers: [], rowCount: 0, warnings: [fileName ? `文件「${fileName}」内容为空` : "表格内容为空"] };
+  if (table.length === 0) {
+    const msg = fileName ? `文件「${fileName}」内容为空` : "表格内容为空";
+    return { kind: "unknown", headers: [], rowCount: 0, warnings: [msg], fatalWarnings: singleFatal("empty_file", msg) };
+  }
   let headerRowIdx = 0, headers = table[0] .map(cleanCell), kind = detectDouyinCsvKind(headers);
   for (let r = 1; kind === "unknown" && r < Math.min(table.length, 20); r++) {
     const cand = table[r] .map(cleanCell), ck = detectDouyinCsvKind(cand);
     if (ck !== "unknown") { headerRowIdx = r; headers = cand; kind = ck; }
   }
-  if (kind === "unknown") return { kind: "unknown", headers, rowCount: Math.max(0, table.length - 1), warnings: [fileName ? `未能识别文件「${fileName}」的抖店表头类型` : "未能识别抖店 CSV/XLSX 表头类型"] };
+  if (kind === "unknown") {
+    const msg = fileName ? `未能识别文件「${fileName}」的抖店表头类型` : "未能识别抖店 CSV/XLSX 表头类型";
+    return { kind: "unknown", headers, rowCount: Math.max(0, table.length - 1), warnings: [msg], fatalWarnings: singleFatal("unrecognized_header", msg) };
+  }
   if (kind === "orders") {
     const r = collectOrderRows(table, headerRowIdx, headers, "订单表缺少列：", false);
-    if (r.missing.length > 0) return { kind, headers, rowCount: 0, orderRows: [], warnings: r.missing };
-    return { kind, headers, rowCount: r.rows.length, orderRows: r.rows, warnings: [...r.rowIssues, ...r.warnings] };
+    if (r.missing.length > 0) return { kind, headers, rowCount: 0, orderRows: [], warnings: r.missing, fatalWarnings: missingFatals(r.missing) };
+    return { kind, headers, rowCount: r.rows.length, orderRows: r.rows, warnings: [...msgsOf(r.rowIssues), ...r.warnings], ...(r.rowIssues.length > 0 ? { fatalWarnings: r.rowIssues } : {}) };
   }
   if (kind === "refunds") {
     const r = collectRefundRows(table, headerRowIdx, headers, "售后表缺少列：", false);
-    if (r.missing.length > 0) return { kind, headers, rowCount: 0, refundRows: [], closedRefundExternalIds: [], warnings: r.missing };
+    if (r.missing.length > 0) return { kind, headers, rowCount: 0, refundRows: [], closedRefundExternalIds: [], warnings: r.missing, fatalWarnings: missingFatals(r.missing) };
     return {
       kind, headers, rowCount: r.refundRows.length, refundRows: r.refundRows,
       ...(r.closedRefundExternalIds.length > 0 ? { closedRefundExternalIds: r.closedRefundExternalIds, closedRefundEntries: r.closedRefundEntries } : {}),
-      warnings: r.rowIssues,
+      warnings: msgsOf(r.rowIssues), ...(r.rowIssues.length > 0 ? { fatalWarnings: r.rowIssues } : {}),
     };
   }
   if (kind === "logistics") {
     const r = collectParcelCenterRows(table, headerRowIdx, headers, "包裹中心表缺少必需列：");
-    if (r.missing.length > 0) return { kind, headers, rowCount: 0, logisticsRows: [], warnings: r.missing };
-    return { kind, headers, rowCount: r.logisticsRows.length, logisticsRows: r.logisticsRows, warnings: r.rowIssues };
+    if (r.missing.length > 0) return { kind, headers, rowCount: 0, logisticsRows: [], warnings: r.missing, fatalWarnings: missingFatals(r.missing) };
+    return { kind, headers, rowCount: r.logisticsRows.length, logisticsRows: r.logisticsRows, warnings: msgsOf(r.rowIssues), ...(r.rowIssues.length > 0 ? { fatalWarnings: r.rowIssues } : {}) };
   }
   const r = collectShippingBillRows(table, headerRowIdx, headers, "账单表缺少必需列：", false);
-  if (r.missing.length > 0) return { kind, headers, rowCount: 0, shippingBillRows: [], warnings: r.missing };
-  return { kind, headers, rowCount: r.shippingBillRows.length, shippingBillRows: r.shippingBillRows, warnings: r.rowIssues };
+  if (r.missing.length > 0) return { kind, headers, rowCount: 0, shippingBillRows: [], warnings: r.missing, fatalWarnings: missingFatals(r.missing) };
+  return { kind, headers, rowCount: r.shippingBillRows.length, shippingBillRows: r.shippingBillRows, warnings: msgsOf(r.rowIssues), ...(r.rowIssues.length > 0 ? { fatalWarnings: r.rowIssues } : {}) };
 }
 export function parseDouyinCsvText(text        , fileName         )                        {
   try { return parseDouyinTable(parseCsvText(text), fileName); }
-  catch (err) { return { kind: "unknown", headers: [], rowCount: 0, warnings: [err instanceof Error ? err.message : String(err)] }; }
+  catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { kind: "unknown", headers: [], rowCount: 0, warnings: [msg], fatalWarnings: singleFatal("parse_error", msg) };
+  }
 }
 const CODE_LEN_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]         ;
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]         ;
@@ -800,7 +812,11 @@ function parseDecodedCsvBytes(bytes            , fileName         )             
       || (parsed.logisticsRows ?? []).some((r) => r.trackingNo.includes("\uFFFD") || r.externalOrderId.includes("\uFFFD"))
       || (parsed.shippingBillRows ?? []).some((r) => r.trackingNo.includes("\uFFFD"));
     if (corruptedHeader || corruptedKey) {
-      return { kind: "unknown", headers: parsed.headers, rowCount: 0, warnings: [...parsed.warnings, "文件解码后在表头或关键编号列出现乱码字符（U+FFFD），按 Fail-Closed 拦截"] };
+      const msg = "文件解码后在表头或关键编号列出现乱码字符（U+FFFD），按 Fail-Closed 拦截";
+      return {
+        kind: "unknown", headers: parsed.headers, rowCount: 0, warnings: [...parsed.warnings, msg],
+        fatalWarnings: [...(parsed.fatalWarnings ?? []), { code: "corrupted_encoding", message: msg }],
+      };
     }
     parsed.warnings.push("文件含少量异常字节，已按 GB18030 容错解码，请核对备注/姓名生僻字");
   }
@@ -828,16 +844,24 @@ function parseDouyinSpreadsheetBufferInternal(
       const badIdx = bundles.findIndex((b) => b.kind === "unknown");
       if (badIdx >= 0) {
         const badName = labels[badIdx] ;
-        return { kind: "unknown", headers: [], rowCount: 0, warnings: [`${scopeLabel}「${badName}」无法识别（按 Fail-Closed 拦截）：${bundles[badIdx] .warnings.join("；") || "表头未匹配"}`] };
+        const badBundle = bundles[badIdx] ;
+        const msg = `${scopeLabel}「${badName}」无法识别（按 Fail-Closed 拦截）：${badBundle.warnings.join("；") || "表头未匹配"}`;
+        const badFatals = badBundle.fatalWarnings?.length
+          ? badBundle.fatalWarnings.map((f, i) => ({ code: f.code, message: i === 0 ? msg : `[${badName}] ${f.message}` }))
+          : singleFatal("unrecognized_header", msg);
+        return { kind: "unknown", headers: [], rowCount: 0, warnings: [msg], fatalWarnings: badFatals };
       }
       const kinds = new Set(bundles.map((b) => b.kind));
       if (kinds.size > 1) {
-        return { kind: "unknown", headers: [], rowCount: 0, warnings: [`${scopeLabel}混杂多种报表类型（${[...kinds].join(" / ")}），按 Fail-Closed 拦截，请分别整理后导入`] };
+        const msg = `${scopeLabel}混杂多种报表类型（${[...kinds].join(" / ")}），按 Fail-Closed 拦截，请分别整理后导入`;
+        return { kind: "unknown", headers: [], rowCount: 0, warnings: [msg], fatalWarnings: singleFatal("mixed_report_kinds", msg) };
       }
       const kind = bundles[0] .kind;
       const warnings = bundles.flatMap((b, i) => b.warnings.map((w) => `[${labels[i]}] ${w}`));
+      const fatalWarnings = bundles.flatMap((b, i) => (b.fatalWarnings ?? []).map((f) => ({ code: f.code, message: `[${labels[i]}] ${f.message}` })));
+      const fatalOpt = fatalWarnings.length > 0 ? { fatalWarnings } : {};
       const rowCount = bundles.reduce((s, b) => s + b.rowCount, 0);
-      if (kind === "orders") return { kind, headers: bundles[0] .headers, rowCount, orderRows: bundles.flatMap((b) => b.orderRows ?? []), warnings };
+      if (kind === "orders") return { kind, headers: bundles[0] .headers, rowCount, orderRows: bundles.flatMap((b) => b.orderRows ?? []), warnings, ...fatalOpt };
       if (kind === "refunds") {
         const refundRows = bundles.flatMap((b) => b.refundRows ?? []);
         const activeDirect = new Set(refundRows.map((r) => r.externalOrderId));
@@ -856,14 +880,14 @@ function parseDouyinSpreadsheetBufferInternal(
         }
         const closedRefundEntries = [...closedEntryByKey.values()];
         const closedIds = [...new Set(closedRefundEntries.map((e) => e.externalOrderId))];
-        return { kind, headers: bundles[0] .headers, rowCount, refundRows, ...(closedIds.length ? { closedRefundExternalIds: closedIds, closedRefundEntries } : {}), warnings };
+        return { kind, headers: bundles[0] .headers, rowCount, refundRows, ...(closedIds.length ? { closedRefundExternalIds: closedIds, closedRefundEntries } : {}), warnings, ...fatalOpt };
       }
       if (kind === "logistics") {
         const byKey = new Map                                     ();
         for (const row of bundles.flatMap((b) => b.logisticsRows ?? [])) mergeLogisticsIntoMap(byKey, row);
-        return { kind, headers: bundles[0] .headers, rowCount, logisticsRows: [...byKey.values()], warnings };
+        return { kind, headers: bundles[0] .headers, rowCount, logisticsRows: [...byKey.values()], warnings, ...fatalOpt };
       }
-      return { kind, headers: bundles[0] .headers, rowCount, shippingBillRows: bundles.flatMap((b) => b.shippingBillRows ?? []), warnings };
+      return { kind, headers: bundles[0] .headers, rowCount, shippingBillRows: bundles.flatMap((b) => b.shippingBillRows ?? []), warnings, ...fatalOpt };
     };
     if (sheetKeys.length > 0) {
       const dec = new TextDecoder("utf-8"), ssBytes = files.get("xl/sharedStrings.xml");
@@ -884,7 +908,8 @@ function parseDouyinSpreadsheetBufferInternal(
       })
       .sort((a, b) => a.localeCompare(b));
     if (nestedKeys.length === 0) {
-      return { kind: "unknown", headers: [], rowCount: 0, warnings: ["未在 .xlsx 压缩包中找到工作表 xl/worksheets/sheet1.xml 或 CSV/XLSX 文件"] };
+      const msg = "未在 .xlsx 压缩包中找到工作表 xl/worksheets/sheet1.xml 或 CSV/XLSX 文件";
+      return { kind: "unknown", headers: [], rowCount: 0, warnings: [msg], fatalWarnings: singleFatal("missing_worksheet", msg) };
     }
     const bundles                          = nestedKeys.map((k) => {
       const bytes = files.get(k) ;
@@ -893,7 +918,10 @@ function parseDouyinSpreadsheetBufferInternal(
         : parseDecodedCsvBytes(bytes, nestedKeys.length === 1 ? (fileName ?? k) : k);
     });
     return mergeParsedBundles(bundles, nestedKeys, "压缩包内文件");
-  } catch (err) { return { kind: "unknown", headers: [], rowCount: 0, warnings: [err instanceof Error ? err.message : String(err)] }; }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { kind: "unknown", headers: [], rowCount: 0, warnings: [msg], fatalWarnings: singleFatal("parse_error", msg) };
+  }
 }
 export function parseDouyinSpreadsheetBuffer(
   input            ,

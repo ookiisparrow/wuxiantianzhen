@@ -57,6 +57,7 @@ export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
     "packages/shared/src/ids.ts",
     "packages/shared/src/money.ts",
     "packages/shared/src/outcome.ts",
+    "packages/shared/src/packageInvariants.ts",
     "packages/shared/src/regions.ts",
     "packages/shared/src/schemas.ts",
     "packages/shared/src/stateWatch.ts",

@@ -15,7 +15,7 @@ import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, type Db
 import { buildDoudianAddressDeletionTodos, buildDoudianAddressTodosDetailed, countOccupiedSlotsFromWeavers } from "../kit/doudian.ts";
 import { resolvePortfolioReviewId } from "../kit/funnelTransition.ts";
 import {
-  classifyExternalOrderIndex, formatPackageItemsSummary, getExternalOrderIndex, getExternalOrderIndices,
+  CLEAR_AFTERSALE_PATCH, classifyExternalOrderIndex, formatPackageItemsSummary, getExternalOrderIndex, getExternalOrderIndices,
   hasActiveAftersaleFreeze, insertFulfillmentExternalOrderIndex, isFulfillmentExternalOrderIndex,
 } from "../kit/orderLifecycle.ts";
 import { compactObject, optionalBoolean, optionalBoundedInt, optionalString, optionalStringArray, requireArray, requireFiniteNumber, requirePlainObject, requireRecordArray, requireString } from "../kit/parse.ts";
@@ -278,7 +278,7 @@ export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter,
     if (isAmbigSynth) {
       const surv = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
       if (surv && surv.aftersaleState === "pending_review" && surv.externalOrderIds.length > 0 && extIds.every((id) => !surv.externalOrderIds.includes(id))) {
-        const clearPatch = { aftersaleState: undefined, orderAftersaleMap: undefined, aftersaleOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: undefined };
+        const clearPatch = { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: undefined, aftersaleReturnTrackingNo: undefined };
         const shouldReleaseHold = surv.status === "manual_hold" && !surv.assignedWeaverId && !surv.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: surv.buyerNote, doudianRiskTags: surv.doudianRiskTags }) !== "hold_for_review";
         const ok = shouldReleaseHold
           ? (await transitionDoc(db, C.ORDER_PACKAGES, surv, "waiting_dispatch", clearPatch, opts.now)).moved

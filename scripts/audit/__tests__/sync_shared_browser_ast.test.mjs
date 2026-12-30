@@ -13,7 +13,7 @@ import {
   stripAllowedImports,
 } from "../../sync-shared-browser.mjs";
 
-test("sync-shared-browser derives csv imports via AST across cst/extractors/rulesCore and preserves 19-key in-page _mod", () => {
+test("sync-shared-browser derives csv imports via AST across cst/extractors/rulesCore and preserves 20-key in-page _mod", () => {
   const art = buildSharedBrowserArtifacts();
   const match = art.inPageTs.match(/= (".*");\n$/s);
   assert.ok(match, "sharedRulesSnippet.ts must serialize the IIFE body string");
@@ -22,8 +22,10 @@ test("sync-shared-browser derives csv imports via AST across cst/extractors/rule
   const sandbox = { globalThis: {}, Symbol, Object, RegExp, Set, Map, Date, Math, Number, String, Array, Boolean };
   vm.runInNewContext(body, sandbox);
   const mod = sandbox.globalThis[Symbol.for("app.rules.v1")];
-  assert.equal(Object.keys(mod).length, 19);
+  assert.equal(Object.keys(mod).length, 20);
   assert.ok("__version" in mod);
+  assert.ok("VALID_PROVINCE_SHORT_CODES" in mod);
+  assert.equal(mod.VALID_PROVINCE_SHORT_CODES.has("ZJ"), true);
   assert.equal(mod.stripSyntheticOrderSlot("691234_2"), "691234");
   assert.equal(mod.inferCarrierCodeFromTrackingNo("SF1234567890"), "shunfeng");
 

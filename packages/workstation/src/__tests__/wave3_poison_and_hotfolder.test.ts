@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
+import { VALID_PROVINCE_SHORT_CODES } from "@wxtz/shared";
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
 import { scanAndIngestCsvHotFolder } from "../csvHotFolder.ts";
 import { commitDouyinBatchToCloud } from "../domainHelpers.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
+import { DOM_HELPERS_JS } from "../ego/inPageSnippets.ts";
+import { SHARED_DOUDIAN_RULES_JS } from "../ego/sharedRulesSnippet.ts";
 import { parseDoudianOrderSearchListJson } from "../jsonParsers.ts";
 import { SalesChannelAdapter } from "../channelRouter.ts";
 import { makeMockCloud, makeOkCap, makeTransport, withTempDir } from "./_helpers.ts";
@@ -176,4 +180,56 @@ test("Wave 3 [M1-04 / M2-06]: commitDouyinBatchToCloud propagates skipCoolingOff
   assert.equal(payloads[1]!.autoDispatchNow, true);
   assert.equal(payloads[0]!.skipCoolingOff, true, "skipCoolingOff must be applied consistently to chunk 0");
   assert.equal(payloads[1]!.skipCoolingOff, true, "skipCoolingOff must be applied consistently to chunk 1");
+});
+
+test("BP14-D4: csvHotFolder uses structured fatalWarnings (no FATAL_WARN_RE) and domHelpers reads VALID_PROVINCE_SHORT_CODES from app.rules.v1", async () => {
+  const hotFolderSrc = fs.readFileSync(path.resolve(import.meta.dirname, "../csvHotFolder.ts"), "utf8");
+  assert.equal(/\bFATAL_WARN_RE\b/.test(hotFolderSrc), false, "csvHotFolder.ts must not couple to Chinese warning regex FATAL_WARN_RE");
+
+  await withTempDir("wxtz-d4-hf-", async (dir) => {
+    const badBillFile = path.join(dir, "bad_bill.csv");
+    fs.writeFileSync(badBillFile, "运单号,结算金额(元),账单编号\n,3.50,BILL_1\n", "utf8");
+    const cloud = makeMockCloud({});
+    const res = await scanAndIngestCsvHotFolder({ hotFolderDir: dir, cloud, archiveProcessed: true });
+    assert.equal(res.quarantinedFiles?.length, 1);
+    assert.equal(fs.existsSync(badBillFile), false);
+    assert.equal(res.committedBills, 0);
+  });
+
+  const rk = Symbol.for("app.rules.v1");
+  const ctxObj: Record<PropertyKey, unknown> = {
+    document: { querySelector: () => null, querySelectorAll: () => [] },
+    window: {},
+    location: { href: "https://fxg.jinritemai.com/ffa/morder/order/list" },
+    setTimeout,
+  };
+  ctxObj.globalThis = ctxObj;
+  const ctx = vm.createContext(ctxObj);
+  vm.runInContext(
+    `${SHARED_DOUDIAN_RULES_JS}\n${DOM_HELPERS_JS}\nglobalThis.__extract = extractWeaverShortCode;`,
+    ctx,
+  );
+  const installed = ctxObj[rk] as { VALID_PROVINCE_SHORT_CODES?: ReadonlySet<string> };
+  assert.equal(vm.runInContext(`globalThis[Symbol.for("app.rules.v1")].VALID_PROVINCE_SHORT_CODES instanceof Set`, ctx), true, "app.rules.v1 must expose VALID_PROVINCE_SHORT_CODES Set");
+  assert.deepEqual([...(installed.VALID_PROVINCE_SHORT_CODES ?? [])].sort(), [...VALID_PROVINCE_SHORT_CODES].sort());
+  const extract = ctxObj.__extract as (text: string) => string | undefined;
+  assert.equal(extract("D1-ZJ26101-林阿姨"), "ZJ26101");
+  assert.equal(extract("D1-XX26101-林阿姨"), undefined);
+
+  const missingCtxObj: Record<PropertyKey, unknown> = {
+    document: { querySelector: () => null, querySelectorAll: () => [] },
+    window: {},
+    location: { href: "https://fxg.jinritemai.com/ffa/morder/order/list" },
+    setTimeout,
+  };
+  missingCtxObj.globalThis = missingCtxObj;
+  const missingCtx = vm.createContext(missingCtxObj);
+  vm.runInContext(
+    `${DOM_HELPERS_JS}\ndelete globalThis[Symbol.for("app.rules.v1")];\nglobalThis.__extract = extractWeaverShortCode;`,
+    missingCtx,
+  );
+  assert.throws(
+    () => (missingCtxObj.__extract as (text: string) => string | undefined)("D1-12345-林阿姨"),
+    /VALID_PROVINCE_SHORT_CODES/,
+  );
 });

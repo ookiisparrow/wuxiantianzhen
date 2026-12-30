@@ -534,9 +534,12 @@
       "id": "BP14-D4",
       "title": "共享包裹状态集导出、Law6 紧缩、CLEAR_AFTERSALE_PATCH 扩充与 FATAL_WARN 结构化",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 105,
+      "cloudBundleBytes": 1000789,
+      "note": "Exported POST_PICKUP_PACKAGE_STATUSES and TERMINAL_CANCELLED_OR_RETURNED_STATUSES from packages/shared/src/packageInvariants.ts, removed duplicates in txInvariantCage.ts and douyinCsv.ts, allowlisted packageInvariants.ts in check-dispatch-reship.mjs and check-order-split-stock.mjs; replaced FATAL_WARN_RE in csvHotFolder.ts with structured DouyinCsvFatalWarning ({code, message}) fatalWarnings from csvParsers.ts (regenerating sharedDoudianCsvParse.{js,d.ts}); exposed VALID_PROVINCE_SHORT_CODES Set on app.rules.v1 via sync-shared-browser.mjs and switched domHelpers.ts extractWeaverShortCode to fail-closed lookup; expanded CLEAR_AFTERSALE_PATCH at adminConsoleService.ts:281 (+ aftersaleReturnTrackingNo: undefined); hardened douyinAftersaleOps.ts:277-290 after /interrogate to union confirmedRefundOrderIds/pendingAftersaleOrderIds/orderAftersaleMap without backfilling extra aftersaleOrderIds as confirmed; tightened Law6 checkOrderPackageDisjointAftersaleSets against orderAftersaleMap contradictions, blank/whitespace keys, bogus stages, and non-object/array values (kept OrderPackageDoc 5 optional fields intact); preserved secondary fatal warning codes in mergeParsedBundles. Pre-existing findings tracked in #287. Hand-written prod/script netProdLines=+105 (+30 generated artifacts = +135 total); dist/cloud/wxtz-api 999,940 B -> 1,000,789 B (+849 B, headroom vs 990 KiB = 12,971 B / 12.67 KiB); formal:dispatch-reship (52,848 gen / 12,965 distinct / 5/5 mutants), formal:order-split-stock (842 gen / 252 distinct / 4/4 mutants), and formal:blind-qc-sla (6,975 gen / 1,877 distinct / 4/4 mutants) all PASS; smoke:cloud ok.",
       "dependsOn": [
         "BP14-B2",
         "BP14-D2",
