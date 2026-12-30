@@ -92,15 +92,6 @@ export function applyPayloadUpcast(
   return next;
 }
 
-export function upcastPayload(
-  action: SharedCloudActionName,
-  raw: Record<string, unknown>,
-  clientEpoch: number = CONTRACT_EPOCH,
-): Record<string, unknown> {
-  if (!Object.hasOwn(ACTION_PAYLOAD_SPECS, action)) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
-  return applyPayloadUpcast(raw, clientEpoch, ACTION_PAYLOAD_SPECS[action] as Pick<ActionPayloadSpec, "deprecatedFields" | "upcast">, action);
-}
-
 export function validateCloudActionPayload(
   action: SharedCloudActionName,
   payload: Record<string, unknown>,

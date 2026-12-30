@@ -573,9 +573,11 @@
       "id": "BP14-C5",
       "title": "删除零调用死导出 upcastPayload（payloadValidator.ts:95-102）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": -9,
+      "cloudBundleBytes": 999940,
       "dependsOn": [
         "BP14-C6"
       ],
@@ -590,7 +592,8 @@
       "branch": "chore/bp14-c5-drop-dead-upcast-payload",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C5",
-      "acceptanceSummary": "对应 D1-08：删除 packages/cloud/src/runtime/payloadValidator.ts:95-102 零调用导出 upcastPayload（调用方统一走 validateCloudActionPayload/applyPayloadUpcast）；不拆分 shared/cloud 公共根桶，Spike 实测 -9 净行、云包 0 B 变化、tsc 0 错。"
+      "acceptanceSummary": "对应 D1-08：删除 packages/cloud/src/runtime/payloadValidator.ts:95-102 零调用导出 upcastPayload（调用方统一走 validateCloudActionPayload/applyPayloadUpcast）；不拆分 shared/cloud 公共根桶，Spike 实测 -9 净行、云包 0 B 变化、tsc 0 错。",
+      "note": "Removed unused upcastPayload export and trailing blank line from packages/cloud/src/runtime/payloadValidator.ts (+0/-9); callers use validateCloudActionPayload/applyPayloadUpcast. Shared/cloud root barrels and cleanupLegacyConfigAlertOutbox untouched. Net -9 prod lines; dist/cloud/wxtz-api measured 999,940 B (0 B delta vs baseline 999,940 B)."
     },
     {
       "id": "BP14-B4",
