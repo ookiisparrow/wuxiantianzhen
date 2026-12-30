@@ -16,8 +16,7 @@ import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
-import type { LogisticsPort } from "../ports/index.ts";
-import { KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS } from "../ports/kuaidi100.ts";
+import { KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS, type LogisticsPort } from "../ports/index.ts";
 
 const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_D1_AUTO_SLOTS = 495, MAX_D1_PHYSICAL_SLOTS = 499, SOLE_PROP_EVICT_MIN_REST_MS = 30 * DAY_MS;
 const SAMPLE_COD_ALLOWED_CARRIERS: ReadonlySet<string> = new Set(KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS);

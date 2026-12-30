@@ -580,6 +580,24 @@ test("ENV-02: precision shop firewall allows verified test_shop on local, blocks
     evaluateShopIdentityGuard({ logicalShopId: "D1", observedShopId: "900012345", bindings: {}, contextLabel: "测试", envStage: "prod", shopProfiles: FLEVER_PROFILES }).ok,
     false,
   );
+  const emptyLabelSlot = evaluateShopIdentityGuard({
+    logicalShopId: "FLEVER", bindings: {}, contextLabel: "", envStage: "prod", shopProfiles: FLEVER_PROFILES,
+  });
+  assert.equal(emptyLabelSlot.ok, false);
+  if (!emptyLabelSlot.ok) {
+    assert.equal(emptyLabelSlot.code, "SHOP_MISMATCH");
+    assert.match(emptyLabelSlot.message, /^SHOP_MISMATCH: 检测到线上正式库（prod）配置了测试备店 FLEVER/);
+    assert.doesNotMatch(emptyLabelSlot.message, /undefined/);
+  }
+  const emptyLabelObserved = evaluateShopIdentityGuard({
+    logicalShopId: "D1", observedShopId: "900012345", bindings: {}, contextLabel: "", envStage: "prod", shopProfiles: FLEVER_PROFILES,
+  });
+  assert.equal(emptyLabelObserved.ok, false);
+  if (!emptyLabelObserved.ok) {
+    assert.equal(emptyLabelObserved.code, "SHOP_MISMATCH");
+    assert.match(emptyLabelObserved.message, /^SHOP_MISMATCH: 检测到线上正式库（prod）连接的浏览器页面 shop_id=900012345 属于已登记测试备店 FLEVER/);
+    assert.doesNotMatch(emptyLabelObserved.message, /undefined/);
+  }
   const unboundTest = evaluateShopIdentityGuard({
     logicalShopId: "FLEVER", observedShopId: "900012345", bindings: {}, contextLabel: "测试", envStage: "local",
     shopProfiles: { FLEVER: { logicalShopId: "FLEVER", role: "test_shop" } },

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   CST_OFFSET_MS, DOUDIAN_API_ENDPOINTS, DOUDIAN_ORIGIN, formatCstYmd, inferEnvStageFromUrl,
-  isVerifiedTestShopTarget, loadDoudianShopProfilesFromEnv, normalizeDoudianPlatformShopId,
+  isLoopbackHostname, isVerifiedTestShopTarget, loadDoudianShopProfilesFromEnv, normalizeDoudianPlatformShopId,
   normalizeDoudianShopSlot, parseDoudianShopRole, redactSensitiveText as sharedRedactSensitiveText,
   resolveDoudianGoldenTemplate, resolveDoudianShopRole,
   type DoudianGoldenTemplateTarget, type DoudianShopProfile, type DoudianShopRole,
@@ -241,23 +241,10 @@ const JSON_COOKIE_RE = /(["'](?:set-)?cookie["']\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^
 const COOKIE_HEADER_RE = /(^|[\s,;])((?:set-)?cookie\s*[:=]\s*)([^;\r\n]+(?:\s*;\s*(?:Expires=[^;\r\n]+|[^=\s;\r\n]+=[^;\s\r\n]*|[A-Za-z0-9_-]+(?=\s*(?:;|$|\r|\n))))*)/gi;
 const KV_SECRET_RE =
   /((?:["']?[A-Za-z0-9_-]*(?:__token|token|secret|password|passcode|cookie|authorization|csrf|xsrf|session_?id|sid_tt|sid_guard|uid_tt|ttwid|a_bogus|x-bogus|x_bogus|verifyfp|_?signature|api_?key)["']?)(?:\s*[:=]\s*["']?|%3[dDaA](?:%22|%27)?))((?:(?!(?:%26|%23|%20|%22|%27))[^&\s"',;}{])+)/gi;
-const EXACT_LOOPBACK_HOSTS = new Set([
-  "localhost", "0.0.0.0", "::1", "::", "0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:0:0",
-]);
 
 const finNum = (v: unknown, fb = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : fb);
 const optNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const decodeSafe = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
-
-function isLoopbackOrUnspecifiedHostname(rawHostname: string): boolean {
-  const norm = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
-  if (!norm) return false;
-  const bare = norm.startsWith("[") && norm.endsWith("]") ? norm.slice(1, -1) : norm;
-  if (EXACT_LOOPBACK_HOSTS.has(bare) || bare.endsWith(".localhost")) return true;
-  const v4 = /^(?:::ffff:)?127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
-  if (v4 && [v4[1], v4[2], v4[3]].every((x) => Number(x) <= 255)) return true;
-  return /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(bare);
-}
 
 function parseHttpUrl(rawUrl: string): URL | null {
   const clean = String(rawUrl ?? "").trim();
@@ -268,7 +255,7 @@ function parseHttpUrl(rawUrl: string): URL | null {
 
 export function isLoopbackHttpUrl(url: string): boolean {
   const parsed = parseHttpUrl(url);
-  return Boolean(parsed && isLoopbackOrUnspecifiedHostname(parsed.hostname));
+  return Boolean(parsed && isLoopbackHostname(parsed.hostname));
 }
 
 export interface LiveDoudianWriteTarget { readonly productIds?: readonly string[]; readonly skuCodes?: readonly string[]; readonly weaverNos?: readonly string[]; }
@@ -356,7 +343,7 @@ export function buildActiveShopProfileSnapshot(input: {
 
 const isProdHttpsUrl = (rawUrl: string): boolean => {
   const parsed = parseHttpUrl(rawUrl);
-  return Boolean(parsed && parsed.protocol === "https:" && parsed.hostname && inferEnvStageFromUrl(rawUrl) === "prod" && !isLoopbackOrUnspecifiedHostname(parsed.hostname));
+  return Boolean(parsed && parsed.protocol === "https:" && parsed.hostname && inferEnvStageFromUrl(rawUrl) === "prod" && !isLoopbackHostname(parsed.hostname));
 };
 
 export function resolveEffectiveWriteStage(input: {
@@ -374,13 +361,13 @@ function prodTestShopError(
 ): string | null {
   if (rawSlot && resolveDoudianShopRole(rawSlot, profiles) === "test_shop") {
     const slot = normalizeDoudianShopSlot(rawSlot);
-    return guardContextLabel
+    return guardContextLabel !== undefined
       ? `SHOP_MISMATCH: ${guardContextLabel}检测到线上正式库（prod）配置了测试备店 ${slot}（role=test_shop），已立即阻断防止测试备店串入正式云库`
       : `SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），严禁操作测试备店 ${slot}（role=test_shop），请切回正式主店（如 D1）或改连本机测试库`;
   }
   const hitTest = observed ? findRegisteredTestShopByPlatformId(observed, profiles) : undefined;
   if (!hitTest) return null;
-  return guardContextLabel
+  return guardContextLabel !== undefined
     ? `SHOP_MISMATCH: ${guardContextLabel}检测到线上正式库（prod）连接的浏览器页面 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防止测试备店串入正式云库`
     : `SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），但浏览器实测 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防测试备店串入正式云库`;
 }

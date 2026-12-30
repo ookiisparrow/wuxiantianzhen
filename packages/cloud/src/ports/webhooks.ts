@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import { AppError, ERROR_CODES } from "@wxtz/shared";
-import { timingSafeHexEqual } from "../kit/crypto.ts";
-import { isPlainRecord, normalizePemEnv, pickNonEmptyString } from "./http.ts";
+import { isPlainRecord, normalizePemEnv, pickNonEmptyString, timingSafeHexEqual } from "./http.ts";
 
 export interface WxPayV3DecryptedTransaction {
   event_type?: string; out_trade_no: string; transaction_id: string; trade_state?: string;
