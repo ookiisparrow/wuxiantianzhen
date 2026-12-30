@@ -15,7 +15,7 @@ import {
   isVoidedTrackingNo, markPackageOrdersFulfilledTx, mustCasPatchDoc, reversePackageInTx, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
-import { recordDeadLetter } from "../kit/resilience.ts";
+import { BatchSystemicFaultTracker, isSystemicDbIoError, recordDeadLetter } from "../kit/resilience.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { insertPhotoReviewTx, mustTransitionDoc, replaceShipmentOnResealTx, transitionDoc } from "../kit/transition.ts";
@@ -298,14 +298,18 @@ export async function sweepUnscheduledMpPickups(db: DbAdapter, logisticsPort: Lo
   const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, pendingShips.map((s) => s.packageId));
   let retriedCount = 0, scheduledCount = 0, escalatedToManualHold = 0;
   const errors: Array<{ packageId: string; error: string }> = [];
+  const faultTracker = new BatchSystemicFaultTracker();
   for (const s of pendingShips) {
     const pkg = pkgMap.get(s.packageId);
     if (!pkg || pkg.channel !== "mp_wechat" || pkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) continue;
     retriedCount++;
     try {
       const res = await scheduleMpPickupForShipment(db, s.packageId, logisticsPort, nowUtcMs, { pkg, ship: s });
+      faultTracker.recordSuccess();
       if (res.scheduled) scheduledCount++; if (res.movedToManualHold) escalatedToManualHold++;
     } catch (err: unknown) {
+      if (isSystemicDbIoError(err)) faultTracker.recordDbIoFailure(err);
+      else if (!(err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT)) faultTracker.recordSuccess();
       const msg = err instanceof Error ? err.message : String(err);
       errors.push({ packageId: s.packageId, error: msg });
       await recordDeadLetter(db, {

@@ -854,44 +854,52 @@ export async function sweepOffersAndStalledPackages(
   for (const p of freshHeadMaking) stallCandidatesById.set(p._id, p);
   for (const p of earlyRefundMaking) stallCandidatesById.set(p._id, p);
   const stallCandidates = [...stallCandidatesById.values()];
+  const faultTracker = new BatchSystemicFaultTracker();
   for (const off of expiredOffers) {
-    try {
-      const timedOut = await db.transaction(async (tx) => {
-        const [curPkg, freshOff] = await Promise.all([
-          tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId),
-          tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id),
-        ]);
-        if (!freshOff || freshOff.status !== "pending" || freshOff.expireAt > nowUtcMs) return false;
-        if (isStaleOffer(curPkg, freshOff)) {
-          const { cancelled } = await cancelStalePendingOfferTx(tx, freshOff._id, nowUtcMs);
-          if (!cancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.txStaleCancelMissed", offerId: freshOff._id }));
-          return false;
-        }
-        const frozen = hasActiveAftersaleFreeze(curPkg!);
-        const weaverDoc = await tx.get<UserDoc>(COLLECTIONS.USERS, freshOff.weaverId);
-        const channelBlocked = Boolean(weaverDoc && !isChannelOfferEligible(weaverDoc, curPkg!));
-        const skipPenalty = frozen || channelBlocked;
-        if (!(await revertOfferedPackageToWaiting(tx, freshOff, curPkg!, skipPenalty ? "cancelled" : "timeout", nowUtcMs))) return false;
-        if (!skipPenalty) {
-          let hitTimeoutStreak = false;
-          const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, freshOff.weaverId, () => true, (u) => {
-            const nextTo = u.consecutiveTimeouts + 1;
-            if (nextTo >= 3) hitTimeoutStreak = true;
-            return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
-          });
-          if (userUpd.updated && hitTimeoutStreak) {
-            await emitAdminSystemAlert(tx, {
-              alertId: `alert_weaver_timeout_streak_${freshOff.weaverId}_${nowUtcMs}`,
-              scene: "weaver_consecutive_timeouts",
-              payload: { weaverId: freshOff.weaverId, packageId: freshOff.packageId },
-              nowUtcMs,
-            });
+    const step = await runQuarantinedEntityStep({
+      db, service: "dispatch", operation: "sweep_expired_offer", entityId: off._id, packageId: off.packageId, nowUtcMs, tracker: faultTracker,
+    }, async () => {
+      try {
+        return await db.transaction(async (tx) => {
+          const [curPkg, freshOff] = await Promise.all([
+            tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId),
+            tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id),
+          ]);
+          if (!freshOff || freshOff.status !== "pending" || freshOff.expireAt > nowUtcMs) return false;
+          if (isStaleOffer(curPkg, freshOff)) {
+            const { cancelled } = await cancelStalePendingOfferTx(tx, freshOff._id, nowUtcMs);
+            if (!cancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.txStaleCancelMissed", offerId: freshOff._id }));
+            return false;
           }
-        }
-        return true;
-      });
-      if (timedOut) timedOutOffers++;
-    } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
+          const frozen = hasActiveAftersaleFreeze(curPkg!);
+          const weaverDoc = await tx.get<UserDoc>(COLLECTIONS.USERS, freshOff.weaverId);
+          const channelBlocked = Boolean(weaverDoc && !isChannelOfferEligible(weaverDoc, curPkg!));
+          const skipPenalty = frozen || channelBlocked;
+          if (!(await revertOfferedPackageToWaiting(tx, freshOff, curPkg!, skipPenalty ? "cancelled" : "timeout", nowUtcMs))) return false;
+          if (!skipPenalty) {
+            let hitTimeoutStreak = false;
+            const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, freshOff.weaverId, () => true, (u) => {
+              const nextTo = u.consecutiveTimeouts + 1;
+              if (nextTo >= 3) hitTimeoutStreak = true;
+              return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
+            });
+            if (userUpd.updated && hitTimeoutStreak) {
+              await emitAdminSystemAlert(tx, {
+                alertId: `alert_weaver_timeout_streak_${freshOff.weaverId}_${nowUtcMs}`,
+                scene: "weaver_consecutive_timeouts",
+                payload: { weaverId: freshOff.weaverId, packageId: freshOff.packageId },
+                nowUtcMs,
+              });
+            }
+          }
+          return true;
+        });
+      } catch (err: unknown) {
+        if (err instanceof TxAbortSentinel) return false;
+        throw err;
+      }
+    });
+    if (step.status === "ok" && step.value) timedOutOffers++;
   }
   const stallWeaverMap = opts?.notifyPort && stallCandidates.length > 0
     ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, stallCandidates.map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))

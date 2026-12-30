@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { COLLECTIONS, ERROR_CODES, HOUR_MS, type DispatchOfferDoc, type OrderPackageDoc } from "@wxtz/shared";
-import { InMemoryDb, dispatchOfferId, respondDispatchOffer, sweepOffersAndStalledPackages, type DbAdapter, type TxDbAdapter } from "../index.ts";
+import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, dispatchOfferId, listOpenDeadLetters, respondDispatchOffer, sweepOffersAndStalledPackages, type DbAdapter, type TxDbAdapter } from "../index.ts";
 import { T0, mkOffer, mkOrder, mkPkg, mkWeaver, putMany } from "./_helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -241,11 +241,13 @@ test("PR-10b: accept vs sweep timeout race and mid-tx rollback leave zero half-c
     }),
   };
 
-  await assert.rejects(() => sweepOffersAndStalledPackages(failPkgUpdateDb, T0 + HOUR_MS), /SIMULATED_PKG_WRITE_CRASH/);
+  const failRes = await sweepOffersAndStalledPackages(failPkgUpdateDb, T0 + HOUR_MS);
+  assert.equal(failRes.timedOutOffers, 0);
   assert.deepEqual([
     (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status,
     (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id))?.status,
   ], ["offered", "pending"]);
+  assert.equal((await listOpenDeadLetters(db, 20)).some((d) => d.scene === DLQ_INVARIANT_QUARANTINE_SCENE && d.service === "dispatch" && d.operation === "sweep_expired_offer" && d.targetId === off._id && d.errorMessage.includes("SIMULATED_PKG_WRITE_CRASH")), true);
 
   const [acc, sw] = await Promise.allSettled([
     respondDispatchOffer(db, { packageId: pkg._id, weaverId: w._id, action: "accept", nowUtcMs: T0 + HOUR_MS }),
