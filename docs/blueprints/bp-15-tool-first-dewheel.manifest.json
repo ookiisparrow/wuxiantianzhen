@@ -49,7 +49,9 @@
       "id": "BP15-02",
       "title": "sync-shared-browser 退役手写作用域分析器并改用无 DOM 污染 oxlint no-undef",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
+      "netProdLines": -69,
+      "cloudBundleBytes": 954541,
       "profile": "light",
       "allowNetGrowth": false,
       "dependsOn": [

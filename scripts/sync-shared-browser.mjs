@@ -1,12 +1,15 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { stripTypeScriptTypes } from "node:module";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META } from "../packages/shared/src/contracts/cloudContracts.ts";
 import { VALID_PROVINCE_SHORT_CODES } from "../packages/shared/src/regions.ts";
-import { lineNumberAtOffset, parseJsTsAst, walkAst } from "./audit/js-lexer.mjs";
+import { parseJsTsAst, walkAst } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PRIM_FILE = path.join(ROOT, "packages/shared/src/clientPrimitives.ts");
@@ -290,174 +293,87 @@ function extractSynthChildSuffixRegex(source, program) {
   throw new Error("Could not extract SYNTH_CHILD_SUFFIX_RE from packages/shared/src/doudian/orderIdentity.ts");
 }
 
-function isVarScopeBoundary(node) {
-  return (
-    node.type === "FunctionDeclaration" || node.type === "FunctionExpression" ||
-    node.type === "ArrowFunctionExpression" || node.type === "ClassDeclaration" ||
-    node.type === "ClassExpression" || node.type === "StaticBlock"
-  );
-}
-
-function collectVarDecls(root, out, includeRoot = true) {
-  if (!root || (!includeRoot && isVarScopeBoundary(root))) return;
-  walkAst(root, (node) => {
-    if (node !== root && isVarScopeBoundary(node)) return false;
-    if (node.type === "VariableDeclaration" && node.kind === "var") {
-      for (const d of node.declarations) collectPatternNames(d.id, out);
-      return false;
-    }
-  });
-}
-
-function collectBlockBindings(stmts, out, includeImports = false) {
-  for (const stmt of stmts) {
-    const decl = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt;
-    if (decl?.type === "VariableDeclaration" && decl.kind !== "var") {
-      for (const d of decl.declarations) collectPatternNames(d.id, out);
-    } else if (decl?.type === "FunctionDeclaration" || decl?.type === "ClassDeclaration") {
-      if (decl.id?.name) out.add(decl.id.name);
-    } else if (includeImports && stmt.type === "ImportDeclaration") {
-      for (const spec of stmt.specifiers) out.add(spec.local.name);
-    }
+function resolveOxlintBin() {
+  const localBin = path.join(ROOT, "node_modules/.bin/oxlint");
+  if (fs.existsSync(localBin)) return localBin;
+  const realLexer = fs.realpathSync(path.join(ROOT, "scripts/audit/js-lexer.mjs"));
+  let dir = path.dirname(realLexer);
+  while (true) {
+    const candidate = path.join(dir, "node_modules/.bin/oxlint");
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
+  throw new Error(`Could not locate local oxlint binary from ${ROOT}`);
 }
 
-export function findUnboundIdentifiers(jsSource, label, allowedGlobals = BROWSER_GLOBALS) {
-  const program = parseModuleAst(jsSource, label);
-  const unbound = [];
-  const checkIdent = (node, scopes) => {
-    if (allowedGlobals.has(node.name)) return;
-    for (let i = scopes.length - 1; i >= 0; i--) if (scopes[i].has(node.name)) return;
-    unbound.push({ name: node.name, line: lineNumberAtOffset(jsSource, node.start) });
-  };
-  const visitChildren = (node, scopes) => {
-    for (const key of Object.keys(node)) {
-      if (key === "start" || key === "end" || key === "loc" || key === "parent") continue;
-      const val = node[key];
-      if (Array.isArray(val)) { for (const item of val) visit(item, scopes); }
-      else visit(val, scopes);
-    }
-  };
-  const visitPattern = (pat, scopes, isBinding) => {
-    if (!pat) return;
-    if (pat.type === "Identifier") { if (!isBinding) checkIdent(pat, scopes); }
-    else if (pat.type === "MemberExpression") visit(pat, scopes);
-    else if (pat.type === "AssignmentPattern") { visitPattern(pat.left, scopes, isBinding); visit(pat.right, scopes); }
-    else if (pat.type === "RestElement") visitPattern(pat.argument, scopes, isBinding);
-    else if (pat.type === "ArrayPattern") { for (const el of pat.elements) visitPattern(el, scopes, isBinding); }
-    else if (pat.type === "ObjectPattern") {
-      for (const prop of pat.properties) {
-        if (prop.type === "RestElement") visitPattern(prop.argument, scopes, isBinding);
-        else { if (prop.computed) visit(prop.key, scopes); visitPattern(prop.value, scopes, isBinding); }
-      }
-    }
-  };
-  const visitLexicalFor = (node, scopes) => {
-    const fScope = new Set();
-    const declNode = node.type === "ForStatement" ? node.init : node.left;
-    if (declNode?.type === "VariableDeclaration" && declNode.kind !== "var") {
-      for (const d of declNode.declarations) collectPatternNames(d.id, fScope);
-    }
-    const fScopes = fScope.size ? [...scopes, fScope] : scopes;
-    if (node.type === "ForStatement") {
-      visit(node.init, fScopes); visit(node.test, fScopes); visit(node.update, fScopes); visit(node.body, fScopes);
-    } else {
-      visit(node.right, scopes);
-      if (node.left.type === "VariableDeclaration") visit(node.left, fScopes);
-      else visitPattern(node.left, scopes, false);
-      visit(node.body, fScopes);
-    }
-  };
-  const visit = (node, scopes) => {
-    if (!node || typeof node !== "object" || typeof node.type !== "string") return;
-    if (node.type === "Identifier") return checkIdent(node, scopes);
-    if (
-      node.type === "MetaProperty" || node.type === "Literal" || node.type === "ThisExpression" ||
-      node.type === "Super" || node.type === "DebuggerStatement" || node.type === "EmptyStatement" ||
-      node.type === "ImportDeclaration" || node.type === "ExportAllDeclaration" ||
-      node.type === "BreakStatement" || node.type === "ContinueStatement"
-    ) return;
-    if (node.type === "MemberExpression") {
-      visit(node.object, scopes); if (node.computed) visit(node.property, scopes); return;
-    }
-    if (node.type === "Property" || node.type === "MethodDefinition" || node.type === "PropertyDefinition") {
-      if (node.computed) visit(node.key, scopes); if (node.value) visit(node.value, scopes); return;
-    }
-    if (node.type === "LabeledStatement") return visit(node.body, scopes);
-    if (node.type === "VariableDeclarator") {
-      visitPattern(node.id, scopes, true); visit(node.init, scopes); return;
-    }
-    if (node.type === "AssignmentExpression") {
-      visitPattern(node.left, scopes, false); visit(node.right, scopes); return;
-    }
-    if (node.type === "UpdateExpression") return visitPattern(node.argument, scopes, false);
-    if (node.type === "ExportNamedDeclaration") {
-      if (node.declaration) visit(node.declaration, scopes);
-      else if (!node.source) {
-        for (const spec of node.specifiers) if (spec.local?.type === "Identifier") checkIdent(spec.local, scopes);
-      }
-      return;
-    }
-    if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression") {
-      const fnScope = new Set();
-      if (node.type === "FunctionExpression" && node.id?.name) fnScope.add(node.id.name);
-      if (node.type !== "ArrowFunctionExpression") fnScope.add("arguments");
-      for (const p of node.params) collectPatternNames(p, fnScope);
-      const nextScopes = [...scopes, fnScope];
-      for (const p of node.params) visitPattern(p, nextScopes, true);
-      if (node.body?.type === "BlockStatement") {
-        collectVarDecls(node.body, fnScope, true);
-        collectBlockBindings(node.body.body, fnScope);
-        for (const s of node.body.body) visit(s, nextScopes);
-      } else visit(node.body, nextScopes);
-      return;
-    }
-    if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
-      visit(node.superClass, scopes);
-      const cScopes = node.type === "ClassExpression" && node.id?.name ? [...scopes, new Set([node.id.name])] : scopes;
-      for (const el of node.body.body) visit(el, cScopes);
-      return;
-    }
-    if (node.type === "StaticBlock" || node.type === "BlockStatement") {
-      const bScope = new Set();
-      if (node.type === "StaticBlock") collectVarDecls(node, bScope, true);
-      collectBlockBindings(node.body, bScope);
-      const nextScopes = bScope.size ? [...scopes, bScope] : scopes;
-      for (const s of node.body) visit(s, nextScopes);
-      return;
-    }
-    if (node.type === "SwitchStatement") {
-      visit(node.discriminant, scopes);
-      const sScope = new Set();
-      for (const c of node.cases) collectBlockBindings(c.consequent, sScope);
-      const sScopes = sScope.size ? [...scopes, sScope] : scopes;
-      for (const c of node.cases) { visit(c.test, sScopes); for (const s of c.consequent) visit(s, sScopes); }
-      return;
-    }
-    if (node.type === "ForStatement" || node.type === "ForInStatement" || node.type === "ForOfStatement") {
-      return visitLexicalFor(node, scopes);
-    }
-    if (node.type === "CatchClause") {
-      const cScope = new Set();
-      collectPatternNames(node.param, cScope);
-      const cScopes = cScope.size ? [...scopes, cScope] : scopes;
-      visitPattern(node.param, cScopes, true);
-      return visit(node.body, cScopes);
-    }
-    visitChildren(node, scopes);
-  };
-  const topScope = new Set();
-  for (const stmt of program.body) collectVarDecls(stmt, topScope, false);
-  collectBlockBindings(program.body, topScope, true);
-  for (const stmt of program.body) visit(stmt, [topScope]);
-  return unbound;
+function toReadonlyGlobals(names) {
+  return Object.fromEntries([...names].map((name) => [name, "readonly"]));
 }
 
-function assertNoUnboundIdentifiers(jsSource, label, allowedGlobals = BROWSER_GLOBALS) {
-  const unbound = findUnboundIdentifiers(jsSource, label, allowedGlobals);
-  if (unbound.length > 0) {
-    const details = unbound.map((u) => `${u.name} (line ${u.line})`).join(", ");
-    throw new Error(`Unbound identifier(s) detected in generated ${label}: ${details}`);
+function assertNoUnboundIdentifiersBatch(entries) {
+  const oxlintBin = resolveOxlintBin();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-oxlint-unbound-"));
+  try {
+    const labelByFile = new Map();
+    const browserFiles = [];
+    const mpFiles = [];
+    const allFiles = [];
+    for (let i = 0; i < entries.length; i++) {
+      const { code, label, profile } = entries[i];
+      const fileName = `${profile}-${i}.mjs`;
+      fs.writeFileSync(path.join(tmpDir, fileName), code, "utf8");
+      labelByFile.set(fileName, label);
+      allFiles.push(fileName);
+      if (profile === "mp") mpFiles.push(fileName);
+      else browserFiles.push(fileName);
+    }
+    const config = {
+      env: { builtin: false },
+      categories: {
+        correctness: "off", suspicious: "off", pedantic: "off",
+        perf: "off", style: "off", restriction: "off", nursery: "off",
+      },
+      rules: { "no-undef": "error" },
+      overrides: [
+        ...(browserFiles.length ? [{ files: browserFiles, globals: toReadonlyGlobals(BROWSER_GLOBALS) }] : []),
+        ...(mpFiles.length ? [{ files: mpFiles, globals: toReadonlyGlobals(MP_GLOBALS) }] : []),
+      ],
+    };
+    const cfgPath = path.join(tmpDir, "oxlint.json");
+    fs.writeFileSync(cfgPath, JSON.stringify(config), "utf8");
+    const res = spawnSync(oxlintBin, ["--no-ignore", "-c", cfgPath, "-f", "json", ...allFiles], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    });
+    if (res.error) throw new Error(`oxlint invocation failed: ${res.error.message}`);
+    let parsed;
+    try {
+      parsed = JSON.parse(res.stdout || "");
+    } catch {
+      const detail = (res.stderr || res.stdout || "").trim().slice(0, 400);
+      throw new Error(`oxlint returned invalid JSON (exit ${res.status}): ${detail}`);
+    }
+    const diagnostics = Array.isArray(parsed?.diagnostics) ? parsed.diagnostics : [];
+    if (diagnostics.length > 0) {
+      const byLabel = new Map();
+      for (const d of diagnostics) {
+        const label = labelByFile.get(path.basename(String(d.filename ?? ""))) ?? String(d.filename ?? "unknown");
+        const line = d.labels?.[0]?.span?.line;
+        const msg = line ? `${d.message} (line ${line})` : String(d.message ?? d.code ?? "error");
+        const list = byLabel.get(label) ?? [];
+        list.push(msg);
+        byLabel.set(label, list);
+      }
+      const summary = [...byLabel.entries()].map(([label, msgs]) => `${label}: ${msgs.join(", ")}`).join("; ");
+      throw new Error(`Unbound identifier(s) detected in generated ${summary}`);
+    }
+    if (res.status !== 0) {
+      throw new Error(`oxlint failed with exit code ${res.status}: ${(res.stderr || res.stdout || "").trim().slice(0, 400)}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -492,7 +408,6 @@ export function buildSharedBrowserArtifacts() {
   const combinedSource = `${cleanStripped(primSource)}\n${cleanStripped(rulesWithoutAllowedImport)}`;
   const strippedEsm = cleanStripped(stripTypeScriptTypes(combinedSource, { mode: "strip" }));
   const adminJs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${strippedEsm}`;
-  assertNoUnboundIdentifiers(adminJs, "packages/admin/src/sharedDoudianRules.js");
 
   const primExports = extractExportNamesFromAst(primAst, "packages/shared/src/clientPrimitives.ts");
   const rulesExports = extractExportNamesFromAst(rulesAst, "packages/shared/src/doudian/rulesCore.ts");
@@ -534,7 +449,6 @@ export function buildSharedBrowserArtifacts() {
     "};",
   ].join("\n");
   const adminCsvJs = `${csvHeader}\n\n${csvStripped}\n${csvAliases}\n`;
-  assertNoUnboundIdentifiers(adminCsvJs, "packages/admin/src/sharedDoudianCsvParse.js");
 
   const csvExports = extractExportNamesFromAst(csvAst, "packages/shared/src/doudian/csvParsers.ts");
   const adminCsvDts = buildReexportDts(
@@ -560,7 +474,6 @@ export function buildSharedBrowserArtifacts() {
   const inPageModuleBody = cleanStripped(`${strippedBody}\n${inPageOrderSlotHelper}`);
   const rulesVersion = crypto.createHash("sha256").update(inPageModuleBody).digest("hex").slice(0, 12);
   const inPageBody = `(() => {\n  const _rk = Symbol.for("app.rules.v1");\n  const _rv = ${JSON.stringify(rulesVersion)};\n  if (globalThis[_rk] && globalThis[_rk].__version === _rv) return;\n  const _mod = (() => {\n${inPageModuleBody}\nreturn {\n  __version: _rv,\n  CST_OFFSET_MS,\n  toCstDate,\n  excelSerialToCstUtcMs,\n  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,\n  CANCELLED_DOUDIAN_TRACK_STATUSES,\n  VALID_PROVINCE_SHORT_CODES,\n  AFTERSALE_CLOSED_TEXT_STRIP_RE,\n  matchKnownCarrierCode,\n  normalizeCarrierCodeRaw,\n  normalizeCarrierCode,\n  normalizeCarrierCodeForCsv,\n  inferCarrierCodeFromTrackingNo,\n  extractDoudianOrderTags,\n  isCorruptedExcelOrderId,\n  classifyDoudianAftersaleStage,\n  classifyAftersaleStatusText,\n  isClosedDoudianChildSkuItem,\n  hasActiveDoudianItemAftersale,\n  stripSyntheticOrderSlot,\n};\n  })();\n  try { Object.defineProperty(globalThis, _rk, { value: _mod, enumerable: false, configurable: true }); }\n  catch { globalThis[_rk] = _mod; }\n})();\n`;
-  assertNoUnboundIdentifiers(inPageBody, "packages/workstation/src/ego/sharedRulesSnippet.ts");
   const inPageTs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\nexport const SHARED_DOUDIAN_RULES_JS: string = ${JSON.stringify(inPageBody)};\n`;
   const readOnlyWeaverActions = Object.keys(CLOUD_ACTION_META)
     .filter((action) => CLOUD_ACTION_META[action].domain === "weaver" && CLOUD_ACTION_META[action].readOnly)
@@ -572,8 +485,15 @@ export function buildSharedBrowserArtifacts() {
   const mpWeaverSharedPrimitivesTs = `${mpHeader}${cleanStripped(primSource)}\n${readOnlyWeaverBlock}\n${mpRuntimeBlock}`;
   const buyerRefundTriggersBlock = `export const BUYER_REFUND_TRIGGERS = Object.freeze([\n${BUYER_REFUND_TRIGGERS.map((t) => `  ${JSON.stringify(t)},`).join("\n")}\n] as const);\n`;
   const mpBuyerSharedPrimitivesTs = `${mpHeader}${cleanStripped(primSource)}\n${buyerRefundTriggersBlock}\n${mpRuntimeBlock}`;
-  assertNoUnboundIdentifiers(cleanStripped(stripTypeScriptTypes(mpWeaverSharedPrimitivesTs, { mode: "strip" })), "packages/mp-weaver/utils/sharedPrimitives.ts", MP_GLOBALS);
-  assertNoUnboundIdentifiers(cleanStripped(stripTypeScriptTypes(mpBuyerSharedPrimitivesTs, { mode: "strip" })), "packages/mp-buyer/utils/sharedPrimitives.ts", MP_GLOBALS);
+  const mpWeaverJs = cleanStripped(stripTypeScriptTypes(mpWeaverSharedPrimitivesTs, { mode: "strip" }));
+  const mpBuyerJs = cleanStripped(stripTypeScriptTypes(mpBuyerSharedPrimitivesTs, { mode: "strip" }));
+  assertNoUnboundIdentifiersBatch([
+    { code: adminJs, label: "packages/admin/src/sharedDoudianRules.js", profile: "browser" },
+    { code: adminCsvJs, label: "packages/admin/src/sharedDoudianCsvParse.js", profile: "browser" },
+    { code: inPageBody, label: "packages/workstation/src/ego/sharedRulesSnippet.ts", profile: "browser" },
+    { code: mpWeaverJs, label: "packages/mp-weaver/utils/sharedPrimitives.ts", profile: "mp" },
+    { code: mpBuyerJs, label: "packages/mp-buyer/utils/sharedPrimitives.ts", profile: "mp" },
+  ]);
 
   return { adminJs, adminDts, adminCsvJs, adminCsvDts, inPageTs, mpWeaverSharedPrimitivesTs, mpBuyerSharedPrimitivesTs };
 }
@@ -610,9 +530,20 @@ export function syncSharedBrowser({ checkOnly = false } = {}) {
 }
 
 if (Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
-  const checkOnly = process.argv.includes("--check");
+  let parsedCli;
   try {
-    const res = syncSharedBrowser({ checkOnly });
+    parsedCli = parseArgs({
+      args: process.argv.slice(2),
+      options: { check: { type: "boolean", default: false } },
+      strict: true,
+      allowPositionals: false,
+    });
+  } catch (err) {
+    console.error(`[sync-shared-browser] Invalid CLI arguments: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  try {
+    const res = syncSharedBrowser({ checkOnly: Boolean(parsedCli.values.check) });
     console.log(JSON.stringify(res));
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
