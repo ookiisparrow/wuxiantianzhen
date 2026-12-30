@@ -252,9 +252,11 @@
       "id": "BP14-C3",
       "title": "云端 ports 桶解环（SCC-1）与 value 级依赖倒置/桶绕过收口（实测 -61 B）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 4,
+      "cloudBundleBytes": 1001604,
       "dependsOn": [
         "BP14-A1"
       ],
@@ -278,7 +280,8 @@
       "branch": "refactor/bp14-c3-cloud-ports-acyclic",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C3",
-      "acceptanceSummary": "对应 D3A-04（云端 4 节点 SCC-1 子集）与 D3A-05（云端值级反转子集）：新建纯叶类型文件 packages/cloud/src/ports/types.ts 消除 ports barrel 环，将 timingSafeHexEqual 迁入 ports/http.ts 并由 kit/crypto.ts 重导出以零破坏兼容，services/funnel.ts:20 改经 ports/index.ts 导入 KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS；Spike 实测 +5 行、dist/cloud/wxtz-api -61 B、tsc 0 错（严禁触碰 ports/http.ts:69 keepAlive）。"
+      "acceptanceSummary": "对应 D3A-04（云端 4 节点 SCC-1 子集）与 D3A-05（云端值级反转子集）：新建纯叶类型文件 packages/cloud/src/ports/types.ts 消除 ports barrel 环，将 timingSafeHexEqual 迁入 ports/http.ts 并由 kit/crypto.ts 重导出以零破坏兼容，services/funnel.ts:20 改经 ports/index.ts 导入 KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS；Spike 实测 +5 行、dist/cloud/wxtz-api -61 B、tsc 0 错（严禁触碰 ports/http.ts:69 keepAlive）。",
+      "note": "Extracted pure leaf packages/cloud/src/ports/types.ts (+43 lines, pruned by build:cloud), updated kuaidi100/wechat/wxpay/index to reference ./types.ts (cloud full graph including type-only imports: 0 cycles), moved timingSafeHexEqual into ports/http.ts with re-export from kit/crypto.ts (keepAlive timer untouched), and routed services/funnel.ts through ports/index.ts. Measured netProdLines=+4 (+57/-53), dist/cloud/wxtz-api 1,001,608 B -> 1,001,604 B (-4 B vs c983764; coldStartMs 41.22, smoke:cloud ok). check:formal-drift 6/6 clean."
     },
     {
       "id": "BP14-C4",
