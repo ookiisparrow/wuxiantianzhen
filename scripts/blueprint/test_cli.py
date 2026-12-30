@@ -327,7 +327,7 @@ class TestBlueprintCloudCli(unittest.TestCase):
   "prNumber": 55,
   "changedFiles": ["scripts/blueprint/c1.py"],
   "netProdLines": 10,
-  "cloudBundleBytes": 1000000,
+  "cloudBundleBytes": 921600,
   "summary": "Merged PR #55"
 }
 ```

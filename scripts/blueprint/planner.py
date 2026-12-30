@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-CLOUD_BUNDLE_HARD_CAP_BYTES = 1536 * 1024
+CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024
 DEFAULT_BRAKES: dict[str, int | float] = {
     "minCloudBundleHeadroomKiB": 15,
     "maxConsecutiveNetLineGrowth": 2,
@@ -1365,7 +1365,7 @@ def evaluate_brakes(
                 "code": "CLOUD_BUNDLE_HEADROOM_LOW",
                 "reason": (
                     f"云产物余量不足：{headroom_bytes / 1024:.2f} KiB < 警戒线 "
-                    f"{brakes['minCloudBundleHeadroomKiB']} KiB（当前 {bundle_bytes / 1024:.2f} KiB / 1536 KiB）。"
+                    f"{brakes['minCloudBundleHeadroomKiB']} KiB（当前 {bundle_bytes / 1024:.2f} KiB / {CLOUD_BUNDLE_HARD_CAP_BYTES // 1024} KiB）。"
                 ),
                 "details": {
                     "cloudBundleBytes": bundle_bytes,
