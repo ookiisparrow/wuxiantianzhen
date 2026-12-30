@@ -249,3 +249,167 @@ test("BP12-C1 (#84): concurrent exportSupplierCsvAndMarkDispatched atomically re
   assert.equal(weekRedl.exportBatchId, winner.exportBatchId);
   assert.equal(weekRedl.exportedClaimCount, 1);
 });
+
+test("BP14-D2 (#215): empty yarn exports allocate collision-free exportBatchId without leaving empty manifests or overwriting prior batches", async () => {
+  const weekTime = Date.UTC(2026, 11, 15, 2, 0, 0);
+  const weekKey = formatCstWeekKey(weekTime);
+  const h = createHarness({ now: weekTime });
+  await seedCatalog(h.db, { now: weekTime });
+  const w1 = mkWeaver("usr_w_bp14d2_1", { weaverNo: "ZJ26851" });
+  const addr1 = mkAddr("addr_bp14d2_1", w1._id, "weaver_send", { contactName: "织女丁", detail: "西湖区9号" });
+  const mkClaim = (id: string, sendAddrId: string): YarnClaimDoc => ({
+    _id: asYarnClaimId(id), weaverId: w1._id, weekKey, sendAddrId: asAddressId(sendAddrId),
+    items: [{ yarnCode: asYarnCode("YRN-WHITE"), supplierSkuCode: "SUP-WHITE-01", qty: 3, unitWeightG: 50, unitCostFen: asFen(510) }],
+    totalQty: 3, materialsCostFen: asFen(1530), shippingFeeFen: asFen(0), poolDebitFen: asFen(1530),
+    status: "confirmed", version: 1, createdAt: weekTime,
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w1],
+    [COLLECTIONS.ADDRESSES, addr1],
+    [COLLECTIONS.YARN_CLAIMS, mkClaim("yclaim_bp14d2_prior", addr1._id)],
+  ]);
+
+  const prior = await exportSupplierCsvAndMarkDispatched(h.db, { weekKey, nowUtcMs: weekTime + 1000 });
+  assert.equal(prior.exportedClaimCount, 1);
+
+  // Branch 1: claims.length === 0 on the same day must not reuse prior.exportBatchId
+  const emptyNoClaims = await exportSupplierCsvAndMarkDispatched(h.db, { weekKey, nowUtcMs: weekTime + 2000 });
+  assert.notEqual(emptyNoClaims.exportBatchId, prior.exportBatchId);
+  assert.equal(emptyNoClaims.exportedClaimCount, 0);
+  assert.deepEqual(emptyNoClaims.skippedMissingAddressClaimIds, []);
+  assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${emptyNoClaims.exportBatchId}`), null);
+
+  // Branch 2: claims.length > 0 but eligibleClaims.length === 0 (missing address)
+  const missingAddrClaim = mkClaim("yclaim_bp14d2_missing_addr", "addr_bp14d2_nonexistent");
+  await h.db.insert(COLLECTIONS.YARN_CLAIMS, missingAddrClaim);
+  const emptyMissingAddr = await exportSupplierCsvAndMarkDispatched(h.db, { weekKey, nowUtcMs: weekTime + 3000 });
+  assert.notEqual(emptyMissingAddr.exportBatchId, prior.exportBatchId);
+  assert.equal(emptyMissingAddr.exportedClaimCount, 0);
+  assert.deepEqual(emptyMissingAddr.skippedMissingAddressClaimIds, [missingAddrClaim._id]);
+  assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${emptyMissingAddr.exportBatchId}`), null);
+
+  // Prior manifest and redownload stay untouched; empty IDs are not downloadable
+  const priorRedl = await redownloadSupplierYarnCsv(h.db, prior.exportBatchId);
+  assert.equal(priorRedl.csvContent, prior.csvContent);
+  await assert.rejects(
+    () => redownloadSupplierYarnCsv(h.db, emptyMissingAddr.exportBatchId),
+    (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.NOT_FOUND),
+  );
+});
+
+test("BP14-D2: exportSupplierCsvAndMarkDispatched persists moved claimIds in finally on partial failure after in-flight transitions settle", async () => {
+  const weekTime = Date.UTC(2026, 11, 16, 2, 0, 0);
+  const weekKey = formatCstWeekKey(weekTime);
+  const h = createHarness({ now: weekTime });
+  await seedCatalog(h.db, { now: weekTime });
+  const w1 = mkWeaver("usr_w_bp14d2_pf1", { weaverNo: "ZJ26861" });
+  const w2 = mkWeaver("usr_w_bp14d2_pf2", { weaverNo: "ZJ26862" });
+  const w3 = mkWeaver("usr_w_bp14d2_pf3", { weaverNo: "ZJ26863" });
+  const addr1 = mkAddr("addr_bp14d2_pf1", w1._id, "weaver_send", { contactName: "甲", detail: "1号" });
+  const addr2 = mkAddr("addr_bp14d2_pf2", w2._id, "weaver_send", { contactName: "乙", detail: "2号" });
+  const addr3 = mkAddr("addr_bp14d2_pf3", w3._id, "weaver_send", { contactName: "丙", detail: "3号" });
+  const mkClaim = (id: string, weaverId: string, sendAddrId: string): YarnClaimDoc => ({
+    _id: asYarnClaimId(id), weaverId: asUserId(weaverId), weekKey, sendAddrId: asAddressId(sendAddrId),
+    items: [{ yarnCode: asYarnCode("YRN-WHITE"), supplierSkuCode: "SUP-WHITE-01", qty: 3, unitWeightG: 50, unitCostFen: asFen(510) }],
+    totalQty: 3, materialsCostFen: asFen(1530), shippingFeeFen: asFen(0), poolDebitFen: asFen(1530),
+    status: "confirmed", version: 1, createdAt: weekTime,
+  });
+  const c1 = mkClaim("yclaim_bp14d2_pf_1", w1._id, addr1._id);
+  const c2 = mkClaim("yclaim_bp14d2_pf_2", w2._id, addr2._id);
+  const c3 = mkClaim("yclaim_bp14d2_pf_3", w3._id, addr3._id);
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w1], [COLLECTIONS.USERS, w2], [COLLECTIONS.USERS, w3],
+    [COLLECTIONS.ADDRESSES, addr1], [COLLECTIONS.ADDRESSES, addr2], [COLLECTIONS.ADDRESSES, addr3],
+    [COLLECTIONS.YARN_CLAIMS, c1], [COLLECTIONS.YARN_CLAIMS, c2], [COLLECTIONS.YARN_CLAIMS, c3],
+  ]);
+
+  let releaseC3!: () => void;
+  const c3Gate = new Promise<void>((r) => { releaseC3 = r; });
+  let c2Failed!: () => void;
+  const waitC2Failed = new Promise<void>((r) => { c2Failed = r; });
+  let reservedBatchId = "";
+  const partialFailDb: DbAdapter = {
+    get: h.db.get.bind(h.db),
+    find: h.db.find.bind(h.db),
+    findWhere: h.db.findWhere.bind(h.db),
+    async insert(col, doc) {
+      if (col === COLLECTIONS.CONFIG && String(doc._id).startsWith("yarnExport_")) {
+        reservedBatchId = String(doc._id).slice("yarnExport_".length);
+      }
+      return h.db.insert(col, doc);
+    },
+    put: h.db.put.bind(h.db),
+    async atomicUpdate(col, id, guard, mutate) {
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === c2._id) {
+        c2Failed();
+        setTimeout(releaseC3, 20);
+        throw new Error("SIM_YARN_TRANSITION_BOOM");
+      }
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === c3._id) {
+        await waitC2Failed;
+        await c3Gate;
+      }
+      return h.db.atomicUpdate(col, id, guard, mutate);
+    },
+    remove: h.db.remove.bind(h.db),
+    transaction: h.db.transaction.bind(h.db),
+  };
+
+  await assert.rejects(
+    () => exportSupplierCsvAndMarkDispatched(partialFailDb, { weekKey, nowUtcMs: weekTime + 1000 }),
+    /SIM_YARN_TRANSITION_BOOM/,
+  );
+  assert.ok(reservedBatchId);
+  const manifest = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${reservedBatchId}`);
+  const claimIds = (manifest?.value as { claimIds?: string[] } | undefined)?.claimIds ?? [];
+  assert.deepEqual([...claimIds].sort(), [c1._id, c3._id].sort(), "manifest must record both c1 and in-flight c3 that moved before finally ran");
+  const redl = await redownloadSupplierYarnCsv(h.db, reservedBatchId);
+  assert.equal(redl.exportedClaimCount, 2);
+  assert.equal((await h.db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, c2._id))?.status, "confirmed");
+
+  // Isolated harness for 0-moved failure cleanup and primary error preservation
+  const h2 = createHarness({ now: weekTime });
+  await seedCatalog(h2.db, { now: weekTime });
+  const c4 = mkClaim("yclaim_bp14d2_pf_4", w2._id, addr2._id);
+  await putMany(h2.db, [
+    [COLLECTIONS.USERS, w2], [COLLECTIONS.ADDRESSES, addr2], [COLLECTIONS.YARN_CLAIMS, c4],
+  ]);
+  let zeroMovedBatchId = "";
+  const zeroFailDb: DbAdapter = {
+    get: h2.db.get.bind(h2.db),
+    find: h2.db.find.bind(h2.db),
+    findWhere: h2.db.findWhere.bind(h2.db),
+    async insert(col, doc) {
+      if (col === COLLECTIONS.CONFIG && String(doc._id).startsWith("yarnExport_")) {
+        zeroMovedBatchId = String(doc._id).slice("yarnExport_".length);
+      }
+      return h2.db.insert(col, doc);
+    },
+    put: h2.db.put.bind(h2.db),
+    async atomicUpdate(col, id, guard, mutate) {
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === c4._id) throw new Error("SIM_ZERO_MOVED_BOOM");
+      return h2.db.atomicUpdate(col, id, guard, mutate);
+    },
+    remove: h2.db.remove.bind(h2.db),
+    transaction: h2.db.transaction.bind(h2.db),
+  };
+  await assert.rejects(
+    () => exportSupplierCsvAndMarkDispatched(zeroFailDb, { weekKey, nowUtcMs: weekTime + 2000 }),
+    /SIM_ZERO_MOVED_BOOM/,
+  );
+  assert.ok(zeroMovedBatchId);
+  assert.equal(await h2.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${zeroMovedBatchId}`), null);
+
+  // Primary error must not be masked if manifest cleanup in finally also throws
+  const maskCheckDb: DbAdapter = {
+    ...zeroFailDb,
+    async remove() {
+      throw new Error("SIM_FINALIZE_REMOVE_BOOM");
+    },
+  };
+  await assert.rejects(
+    () => exportSupplierCsvAndMarkDispatched(maskCheckDb, { weekKey, nowUtcMs: weekTime + 3000 }),
+    /SIM_ZERO_MOVED_BOOM/,
+  );
+});
+
