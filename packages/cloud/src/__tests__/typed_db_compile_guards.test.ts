@@ -12,9 +12,11 @@ import {
   PACKAGE_STATUS_GROUPS,
   PHOTO_REVIEW_STATUS_SPEC,
   ZERO_FEN,
+  asExternalOrderIndexId,
   asFen,
   asLedgerEntryId,
   asPhotoReviewId,
+  asRefundId,
   asReviewerAccountId,
   asSettlementBatchId,
   asTicketId,
@@ -25,12 +27,16 @@ import {
   type CloudActionInput,
   type CollectionName,
   type DispatchOfferDoc,
+  type ExternalOrderIndexDoc,
+  type ExternalOrderIndexWriteDoc,
+  type FulfillmentExternalOrderIndex,
   type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
   type PaymentDoc,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
+  type ResaleDedupExternalOrderIndex,
   type ReviewDecisionDoc,
   type SettlementBatchDoc,
   type ShipmentDoc,
@@ -50,15 +56,19 @@ import {
   cancelPackageShipmentAndStickerTx,
   cancelStalePendingOfferTx,
   casPatchDoc,
+  claimResaleDedupExternalOrderIndexTx,
   claimStockLockCapability,
+  classifyExternalOrderIndex,
   dispatchOfferId,
   findFirst,
   findWhereChunked,
+  insertFulfillmentExternalOrderIndex,
   insertPhotoReviewTx,
   mergeSystemConfig,
   mustTransitionDoc,
   postLedgerEntry,
   postLedgerPair,
+  rebindFulfillmentExternalOrderIndexTx,
   requestMpBuyerRefund,
   reversePackageInTx,
   reviewDecisionId,
@@ -339,6 +349,38 @@ async function _compileTimeNegativeProofs(
   const _okReq: CloudActionInput<"buyer.requestRefund"> = { orderId: ord._id, trigger: _okBuyerTrigger };
   await requestMpBuyerRefund(db, { orderId: ord._id, buyerUserId: user._id, reason: "ok", trigger: _okBuyerTrigger });
   void [_badReqLoss, _badReqDeposit, _okReq];
+
+  // 15. ExternalOrderIndexWriteDoc rejects legacy/conflicting shapes while ExternalOrderIndexDoc preserves legacy reads (BP14-D8)
+  const extIdxId = asExternalOrderIndexId("douyin_online:DY_D8_1");
+  const resaleRefId = asRefundId("ref_d8_1");
+  const legacyExtIdx: ExternalOrderIndexDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, createdAt: T0 };
+  const okFulfillIdx: FulfillmentExternalOrderIndex = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, parentExternalOrderId: "DY_D8_P", indexPurpose: "fulfillment", createdAt: T0 };
+  const okResaleIdx: ResaleDedupExternalOrderIndex = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: resaleRefId, createdAt: T0 };
+  const okWriteUnion: ExternalOrderIndexWriteDoc[] = [okFulfillIdx, okResaleIdx];
+  const legacyAsRead: ExternalOrderIndexDoc[] = [legacyExtIdx, okFulfillIdx, okResaleIdx];
+  void [classifyExternalOrderIndex(legacyExtIdx), classifyExternalOrderIndex(okFulfillIdx), classifyExternalOrderIndex(okResaleIdx), okWriteUnion, legacyAsRead];
+  // @ts-expect-error BP14-D8: ExternalOrderIndexWriteDoc rejects legacy record omitting indexPurpose
+  await tx.insert<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, legacyExtIdx);
+  // @ts-expect-error BP14-D8: FulfillmentExternalOrderIndex forbids returnStationResale: true
+  const _badExt1: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "fulfillment", returnStationResale: true, createdAt: T0 };
+  // @ts-expect-error BP14-D8: FulfillmentExternalOrderIndex forbids returnStationResale: false
+  const _badExt2: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "fulfillment", returnStationResale: false, createdAt: T0 };
+  // @ts-expect-error BP14-D8: FulfillmentExternalOrderIndex forbids resaleRefundId
+  const _badExt3: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "fulfillment", resaleRefundId: resaleRefId, createdAt: T0 };
+  // @ts-expect-error BP14-D8: ResaleDedupExternalOrderIndex requires resaleRefundId
+  const _badExt4: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "resale_dedup", returnStationResale: true, createdAt: T0 };
+  // @ts-expect-error BP14-D8: ResaleDedupExternalOrderIndex requires returnStationResale: true
+  const _badExt5: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "resale_dedup", returnStationResale: false, resaleRefundId: resaleRefId, createdAt: T0 };
+  // @ts-expect-error BP14-D8: ResaleDedupExternalOrderIndex forbids parentExternalOrderId
+  const _badExt6: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, parentExternalOrderId: "DY_D8_P", indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: resaleRefId, createdAt: T0 };
+  // @ts-expect-error BP14-D8: tx.put<ExternalOrderIndexWriteDoc> rejects widened ExternalOrderIndexDoc
+  await tx.put<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, legacyExtIdx);
+  // @ts-expect-error BP14-D8: resale_dedup cannot omit returnStationResale
+  const _badExt7: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "resale_dedup", resaleRefundId: resaleRefId, createdAt: T0 };
+  const _insFulfillRet: Promise<{ inserted: boolean; doc?: FulfillmentExternalOrderIndex }> = insertFulfillmentExternalOrderIndex(tx, { externalOrderId: "DY_D8_1", orderId: ord._id, packageId: pkg._id, createdAt: T0 });
+  const _rebindRet: Promise<FulfillmentExternalOrderIndex | null> = rebindFulfillmentExternalOrderIndexTx(tx, { externalOrderId: "DY_D8_1", packageId: pkg._id });
+  const _claimResaleRet: Promise<ResaleDedupExternalOrderIndex> = claimResaleDedupExternalOrderIndexTx(tx, { externalOrderId: "DY_D8_1", orderId: ord._id, packageId: pkg._id, resaleRefundId: resaleRefId, createdAt: T0, onExistingFulfillment: async () => undefined });
+  void [_badExt1, _badExt2, _badExt3, _badExt4, _badExt5, _badExt6, _badExt7, _insFulfillRet, _rebindRet, _claimResaleRet];
 
   // Positive proofs: other legal ORDER_PACKAGES transitions remain allowed at compile time
   await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch");
@@ -802,4 +844,60 @@ test("Runtime PR-09b SETTLEMENT_BATCHES guard rejects direct put/remove/status a
   assert.equal(batch3After?.confirmLeaseExpiresAt, undefined);
   assert.equal(batch3After !== null && Object.hasOwn(batch3After, "confirmLeaseOwner"), false);
   assert.equal(batch3After !== null && Object.hasOwn(batch3After, "confirmLeaseExpiresAt"), false);
+});
+
+test("Runtime BP14-D8 ExternalOrderIndex writers emit canonical discriminated shapes while classifyExternalOrderIndex keeps legacy reads", async () => {
+  const mem = new InMemoryDb();
+  const ord = mkOrder("ord_rt_d8");
+  const pkg = mkPkg("pkg_rt_d8", { orderIds: [ord._id] });
+  const pkg2 = mkPkg("pkg_rt_d8_2", { orderIds: [ord._id], status: "cancelled_full" });
+  await mem.insert(COLLECTIONS.ORDERS, ord);
+  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg2);
+  const legacy: ExternalOrderIndexDoc = {
+    _id: asExternalOrderIndexId("douyin_online:DY_RT_D8_LEG"),
+    orderId: ord._id,
+    packageId: pkg._id,
+    parentExternalOrderId: "DY_RT_D8_P",
+    returnStationResale: false,
+    createdAt: T0,
+  };
+  await mem.insert(COLLECTIONS.EXTERNAL_ORDER_INDEX, legacy);
+  assert.equal(classifyExternalOrderIndex(legacy).kind, "fulfillment");
+
+  const ins = await insertFulfillmentExternalOrderIndex(mem, {
+    externalOrderId: "DY_RT_D8_NEW",
+    orderId: ord._id,
+    packageId: pkg._id,
+    parentExternalOrderId: "DY_RT_D8_P2",
+    createdAt: T0,
+  });
+  assert.equal(ins.inserted, true);
+  assert.equal(ins.doc?.indexPurpose, "fulfillment");
+  assert.equal(ins.doc !== undefined && Object.hasOwn(ins.doc, "returnStationResale"), false);
+  assert.equal(ins.doc !== undefined && Object.hasOwn(ins.doc, "resaleRefundId"), false);
+
+  const rebound = await mem.transaction((tx) =>
+    rebindFulfillmentExternalOrderIndexTx(tx, { externalOrderId: "DY_RT_D8_LEG", packageId: pkg2._id, expectedPackageId: pkg._id }),
+  );
+  assert.equal(rebound?.indexPurpose, "fulfillment");
+  assert.equal(rebound?.packageId, pkg2._id);
+  assert.equal(rebound !== null && Object.hasOwn(rebound, "returnStationResale"), false);
+  assert.equal(rebound !== null && Object.hasOwn(rebound, "resaleRefundId"), false);
+
+  const resold = await mem.transaction((tx) =>
+    claimResaleDedupExternalOrderIndexTx(tx, {
+      externalOrderId: "DY_RT_D8_LEG",
+      orderId: ord._id,
+      packageId: pkg2._id,
+      resaleRefundId: asRefundId("ref_rt_d8"),
+      createdAt: T0 + 100,
+      onExistingFulfillment: async () => undefined,
+    }),
+  );
+  assert.equal(resold.indexPurpose, "resale_dedup");
+  assert.equal(resold.returnStationResale, true);
+  assert.equal(resold.resaleRefundId, asRefundId("ref_rt_d8"));
+  assert.equal(Object.hasOwn(resold, "parentExternalOrderId"), false);
+  assert.equal(classifyExternalOrderIndex(resold).kind, "resale_dedup");
 });
