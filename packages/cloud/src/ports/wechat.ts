@@ -1,5 +1,5 @@
 import { AppError, ERROR_CODES, normalizeCarrierCode, toCstDate } from "@wxtz/shared";
-import type { ContentSecurityPort, NotificationPort, WeChatIdentityPort, WeChatShippingPort } from "./index.ts";
+import type { ContentSecurityPort, NotificationPort, WeChatIdentityPort, WeChatShippingPort } from "./types.ts";
 import { fetchJsonChecked, isPlainRecord, parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl } from "./http.ts";
 
 const CARRIER_TO_WECHAT_EXPRESS_COMPANY: Readonly<Record<string, string>> = {

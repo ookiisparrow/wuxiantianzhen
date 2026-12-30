@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { AppError, ERROR_CODES, asNonNegativeFen, toCstDate, type AddressDoc, type Fen } from "@wxtz/shared";
-import type { LogisticsPort } from "./index.ts";
+import type { LogisticsPort } from "./types.ts";
 import { assertRequiredEnvs, fetchJsonChecked, isPlainRecord, parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl } from "./http.ts";
 
 export const KUAIDI100_DEFAULT_BORDER_URL = "https://poll.kuaidi100.com/order/borderapi.do";
