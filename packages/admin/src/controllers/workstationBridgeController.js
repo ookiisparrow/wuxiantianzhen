@@ -929,7 +929,7 @@ export const handleWorkstationWsUpdate = () => {
     (onlineChanged && onWatchTab && !editingShopCard)
     || (!editing && onWatchTab && (cfgSig !== lastWsCfgSig || (excSig !== lastWsExcSig && STATE.tab === "inbox")))
   ));
-  lastWsOnline = onlineNow;
+  if (needFullRender || !onWatchTab || !editingShopCard) lastWsOnline = onlineNow;
   if (needFullRender || !editing || !onWatchTab) { lastWsCfgSig = cfgSig; lastWsExcSig = excSig; }
   if (needFullRender || !editing) lastWsDualSig = dualSig;
   if (needFullRender) {

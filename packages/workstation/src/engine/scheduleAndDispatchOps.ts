@@ -5,10 +5,9 @@ import {
   type WeaverAddressSyncAction, type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { filterDispatchGroups } from "../domainHelpers.ts";
-import { buildWalStuckExceptionPayloads } from "../drivers/dispatchWalReconciler.ts";
 import { errMsg } from "../fsUtils.ts";
 import {
-  DispatchWalStuckError, sanitizeCloudSettings,
+  DispatchWalStuckError, buildWalStuckExceptionPayloads, sanitizeCloudSettings,
   type PersistedDailySchedule, type PersistedDailySlotFailure, type PersistedEnvRuntimeSlot,
 } from "../stateStore.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";

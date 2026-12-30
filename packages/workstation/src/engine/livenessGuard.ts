@@ -8,7 +8,32 @@ import {
 } from "@wxtz/shared";
 import { redactSensitiveText } from "../ego/riskForensics.ts";
 import { NON_DOM_VERIFY_CHALLENGE_RE, READ_PATH_RATE_LIMIT_RE } from "../rules/doudianRiskRules.ts";
-import type { WorkstationExceptionCard } from "../autopilotEngine.ts";
+export type WorkstationPhase =
+  | "idle" | "self_check" | "readonly_sweep" | "sync_orders" | "sync_stock"
+  | "dispatching" | "reconciling" | "creating_product" | "address_sync";
+
+export interface WorkstationExceptionCard {
+  id: string;
+  kind:
+    | "auth_expired" | "captcha" | "making_refund_alert" | "dispatch_blocked" | "dispatch_ready"
+    | "awaiting_confirm" | "freight_over_limit" | "dispatch_wal_stuck" | "daily_slot_exhausted"
+    | "browser_disconnected" | "restart_storm" | "stock_mismatch" | "listing_fallback"
+    | "tax_redline" | "system_error";
+  severity: "critical" | "warn";
+  title: string;
+  detail: string;
+  createdAt: number;
+  sourcePhase?: WorkstationPhase | "auto_reship";
+  externalOrderId?: string;
+  evidenceCopy?: string;
+  fallbackXlsxAction?: "product" | "stock";
+  skuCode?: string;
+  weaverId?: string;
+  weaverNo?: string;
+  checkpointKey?: string;
+  suggestedFreightFen?: number;
+  orderIds?: string[];
+}
 
 export { NON_DOM_VERIFY_CHALLENGE_RE, READ_PATH_RATE_LIMIT_RE };
 
