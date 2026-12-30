@@ -160,7 +160,7 @@ function findUnparameterizedInterpolations(
 ): string[] {
   const violations: string[] = [];
   if (mode === "in-page") {
-    for (const m of codeNoComments.matchAll(/\bconst\s+__\w+\s*=\s*\$\{/g)) {
+    for (const m of codeNoComments.matchAll(/(?:\\[rn]|\b)const\s+__\w+\s*=\s*\$\{/g)) {
       const lineNo = offsetToLine(codeNoComments, m.index ?? 0);
       violations.push(`${fileName}:${lineNo}: dynamic preamble binding (\`const __... = \${...}\`) must pass structured arg via page.evaluate`);
     }
@@ -222,9 +222,13 @@ test("T11b.5 (PR-21b static guard): forbids unparameterized template interpolati
   );
 
   const badInPage = "export const bad = (h: string, re: string) => evalInPageWithPreamble(`${h}\\nconst __loginRe = ${JSON.stringify(re)};`, () => 1);";
-  assert.ok(
-    findUnparameterizedInterpolations("virtual-inpage.ts", lexJsTs(badInPage).codeNoComments, "in-page").length >= 1,
-    "static guard must reject dynamic preamble interpolation in in-page modules",
+  const badInPageViolations = findUnparameterizedInterpolations("virtual-inpage.ts", lexJsTs(badInPage).codeNoComments, "in-page");
+  assert.equal(badInPageViolations.length, 2, `expected both escaped-newline preamble and JSON.stringify violations, got: ${badInPageViolations.join("; ")}`);
+  const badInPageEscapedOnly = "export const bad = (h: string, v: string) => evalInPageWithPreamble(`${h}\\rconst __rules = ${serializeSafeEvalArg(v)};`, () => 1);";
+  assert.equal(
+    findUnparameterizedInterpolations("virtual-inpage-cr.ts", lexJsTs(badInPageEscapedOnly).codeNoComments, "in-page").length,
+    1,
+    "static guard must reject escaped \\r preamble interpolation even when serializeSafeEvalArg is used",
   );
   const badInPageMultiline = "export const bad = (h: string, re: string) =>\n  evalInPageWithPreamble(`${h}\nconst\n  __loginRe = ${\n    JSON\n      .stringify(re)\n  };`, () => 1);";
   const badInPageMlViolations = findUnparameterizedInterpolations("virtual-inpage-ml.ts", lexJsTs(badInPageMultiline).codeNoComments, "in-page");

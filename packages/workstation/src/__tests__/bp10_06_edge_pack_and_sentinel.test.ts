@@ -807,11 +807,51 @@ test("[BP12-B1 #163] drift-breaker active/modules invariant, async XLSX fallback
         assert.equal(typeof pending?.then, "function", "createProductFromTemplate must return a Promise instead of throwing synchronously");
         await assert.rejects(pending);
         const snap = engine.getSnapshot();
-        assert.ok(snap.recentLogs.some((l) => l.level === "error" && l.text.includes("兜底 .xlsx 生成/写入失败")));
-        assert.ok(snap.exceptions.some((e) => e.severity === "critical" && e.title.includes("兜底 .xlsx 写入失败")));
+        assert.ok(snap.recentLogs.some((l) => l.level === "error" && l.text.includes("兜底 .xlsx 生成/写入失败") && !l.text.includes("降级至官方 .xlsx 模板")));
+        assert.ok(snap.exceptions.some((e) => e.severity === "critical" && e.title.includes("兜底 .xlsx 写入失败") && !e.detail.includes("降级至官方 .xlsx 模板")));
         assert.ok(desktopAlerts.some((a) => a.kind === "doudian_drift_breaker" && a.title.includes("兜底建品写入失败")));
       } finally {
         engine.dispose();
+      }
+
+      let emitThrowsRemaining = 1;
+      const throwOnEmitEngine = new WorkstationAutopilotEngine({
+        adapter,
+        egoDriver,
+        doudianOrigin: "https://fxg.jinritemai.com",
+        deferAutostart: true,
+        onStateChange: () => {
+          if (emitThrowsRemaining > 0) {
+            emitThrowsRemaining -= 1;
+            throw new Error("STATE_EMIT_BOOM");
+          }
+        },
+        initialConfig: { doudianShopId: "D1", autopilotMode: "full_auto", cloudEndpointUrl: DEFAULT_PROD_API_URL, desktopNotifyEnabled: true },
+      });
+      try {
+        await assert.rejects(
+          () => throwOnEmitEngine.createProductFromTemplate({
+            skuCode: "TZ-XLSX-EMIT-ERR",
+            templateProductId: "3858030749064233873",
+            leafCategoryId: "1000005698",
+            title: "状态推送抛错隔离测试款",
+            mainImagePaths: [],
+            detailImagePaths: [],
+            shipMode: { kind: "presale", days: 14 },
+            skus: [{ skuCode: "TZ-XLSX-EMIT-ERR", priceFen: 5800, initialSafeStock: 4 }],
+            publishAction: "submit_publish",
+          }),
+          /STATE_EMIT_BOOM/,
+        );
+        const emitSnap = throwOnEmitEngine.getSnapshot();
+        assert.equal(
+          emitSnap.recentLogs.some((l) => l.level === "error" && l.text.includes("兜底 .xlsx 生成/写入失败")),
+          false,
+          "onStateChange throw after XLSX write must not be caught and misreported as XLSX failure",
+        );
+      } finally {
+        emitThrowsRemaining = 0;
+        throwOnEmitEngine.dispose();
       }
 
       // 3) dev-flever --write-breaker preserves modules from other shop slots on non-manual active breaker
@@ -840,8 +880,14 @@ test("[BP12-B1 #163] drift-breaker active/modules invariant, async XLSX fallback
       assert.equal(mergedOtherSlot?.shopSlot, "FLEVER");
       assert.equal(mergedOtherSlot?.modules.stockDrawer?.reason, "backup2 stock drift");
       assert.equal(mergedOtherSlot?.modules.onlinePost?.reason, "flever onlinePost drift");
+      const slotsPath = `${breakerPath}.slots.json`;
+      const slotsAfterMerge = JSON.parse(fs.readFileSync(slotsPath, "utf8")) as {
+        bySlot: Record<string, Record<string, { reason?: string }>>;
+      };
+      assert.equal(slotsAfterMerge.bySlot.BACKUP2?.stockDrawer?.reason, "backup2 stock drift");
+      assert.equal(slotsAfterMerge.bySlot.FLEVER?.onlinePost?.reason, "flever onlinePost drift");
 
-      // Same-slot non-manual update replaces recovered module instead of sticking forever
+      // Same-slot non-manual update replaces recovered FLEVER module while preserving BACKUP2 module
       await runCanaryPackCheck({
         env: TEST_ENV,
         breakerPath,
@@ -854,9 +900,34 @@ test("[BP12-B1 #163] drift-breaker active/modules invariant, async XLSX fallback
         }),
       });
       const replacedSameSlot = readDriftBreakerState(breakerPath);
-      assert.equal(replacedSameSlot?.modules.stockDrawer, undefined);
+      assert.equal(replacedSameSlot?.modules.stockDrawer?.reason, "backup2 stock drift");
       assert.equal(replacedSameSlot?.modules.onlinePost, undefined);
       assert.equal(replacedSameSlot?.modules.addressModal?.reason, "flever address drift");
+
+      // External overwrite of breakerPath invalidates stale sidecar so cleared BACKUP2 entry is not resurrected
+      writeDriftBreakerState(
+        createDriftBreakerState({
+          source: "canary_pack",
+          shopSlot: "FLEVER",
+          driftedModules: [{ module: "onlinePost", reason: "fresh flever drift" }],
+        }),
+        breakerPath,
+      );
+      await runCanaryPackCheck({
+        env: TEST_ENV,
+        breakerPath,
+        snapshotDir,
+        writeBreaker: true,
+        probeRunner: async () => ({
+          status: "drift_detected",
+          observedShopId: "999888777",
+          driftedModules: [{ module: "addressModal", reason: "second flever drift" }],
+        }),
+      });
+      const afterExternalOverwrite = readDriftBreakerState(breakerPath);
+      assert.equal(afterExternalOverwrite?.modules.stockDrawer, undefined);
+      assert.equal(afterExternalOverwrite?.modules.onlinePost, undefined);
+      assert.equal(afterExternalOverwrite?.modules.addressModal?.reason, "second flever drift");
     } finally {
       if (prevEnv === undefined) delete process.env.WXTZ_DRIFT_BREAKER_PATH;
       else process.env.WXTZ_DRIFT_BREAKER_PATH = prevEnv;

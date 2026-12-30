@@ -14,6 +14,7 @@ import {
   normalizeDoudianPlatformShopId,
   normalizeDoudianShopSlot,
   parseDoudianShopRole,
+  parseDriftBreakerState,
   validateDoudianEdgePack,
 } from "@wxtz/shared";
 import safeRegex from "safe-regex2";
@@ -22,6 +23,7 @@ import {
   getBaseEdgePackPath,
   loadValidatedEdgePack,
   readDriftBreakerState,
+  resolveDriftBreakerPath,
   writeDriftBreakerState,
 } from "../packages/workstation/src/edgePackLoader.ts";
 import { sanitizeAriaSnapshot } from "../packages/workstation/src/ariaHealer.ts";
@@ -423,6 +425,61 @@ export async function runDefaultEgoCanaryProbe(opts) {
   return JSON.parse(lastJson);
 }
 
+const DRIFT_BREAKER_SLOTS_SCHEMA_VERSION = 1;
+const FORBIDDEN_SLOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function resolveDriftBreakerSlotsPath(breakerPath) {
+  return `${resolveDriftBreakerPath(breakerPath)}.slots.json`;
+}
+
+function hashDriftModules(modules) {
+  const sorted = Object.keys(modules ?? {})
+    .sort()
+    .map((k) => [k, modules[k]]);
+  return crypto.createHash("sha256").update(JSON.stringify(sorted)).digest("hex").slice(0, 16);
+}
+
+function hasUnsafeObjKey(obj) {
+  for (const key of FORBIDDEN_SLOT_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) return true;
+  }
+  return false;
+}
+
+function readTrustedBreakerModulesBySlot(slotsPath, existing) {
+  if (!existing?.active || existing.source === "manual") return {};
+  const existingSlot = existing.shopSlot.trim().toUpperCase();
+  const fallback = { [existingSlot]: { ...existing.modules } };
+  if (!fs.existsSync(slotsPath)) return fallback;
+  try {
+    const raw = JSON.parse(fs.readFileSync(slotsPath, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || hasUnsafeObjKey(raw)) return fallback;
+    if (raw.schemaVersion !== DRIFT_BREAKER_SLOTS_SCHEMA_VERSION) return fallback;
+    if (raw.ownerShopSlot !== existingSlot || raw.ownerUpdatedAt !== existing.updatedAt) return fallback;
+    if (raw.ownerModulesHash !== hashDriftModules(existing.modules)) return fallback;
+    if (!raw.bySlot || typeof raw.bySlot !== "object" || Array.isArray(raw.bySlot) || hasUnsafeObjKey(raw.bySlot)) return fallback;
+    const restored = {};
+    for (const [rawSlot, rawMods] of Object.entries(raw.bySlot)) {
+      const slot = rawSlot.trim().toUpperCase();
+      if (!slot || FORBIDDEN_SLOT_KEYS.has(slot.toLowerCase())) continue;
+      if (!rawMods || typeof rawMods !== "object" || Array.isArray(rawMods) || hasUnsafeObjKey(rawMods)) continue;
+      const validated = parseDriftBreakerState({
+        schemaVersion: existing.schemaVersion,
+        active: Object.keys(rawMods).length > 0,
+        updatedAt: existing.updatedAt,
+        source: existing.source,
+        shopSlot: slot,
+        modules: rawMods,
+      });
+      if (validated && validated.active) restored[slot] = validated.modules;
+    }
+    return Object.keys(restored).length > 0 ? restored : fallback;
+  } catch (err) {
+    console.warn("[dev:flever] read drift breaker slot sidecar failed, falling back to existing breaker:", err instanceof Error ? err.message : String(err));
+    return fallback;
+  }
+}
+
 export async function runCanaryPackCheck(opts = {}) {
   const env = opts.env ?? process.env;
   const plan = opts.plan ?? resolveFleverSandboxPlan({ env, repoRoot: opts.repoRoot ?? REPO_ROOT, argv: opts.argv ?? [] });
@@ -539,25 +596,56 @@ export async function runCanaryPackCheck(opts = {}) {
     if (opts.writeBreaker ?? plan.writeBreaker) {
       const existing = readDriftBreakerState(opts.breakerPath);
       const isManualActive = Boolean(existing?.active && existing.source === "manual");
-      const isOtherSlotActive = Boolean(
-        existing?.active &&
-        !isManualActive &&
-        existing.shopSlot.trim().toUpperCase() !== plan.testShopSlot.trim().toUpperCase(),
-      );
+      const currentSlot = plan.testShopSlot.trim().toUpperCase();
       const nextBreaker = createDriftBreakerState({
         source: isManualActive ? "manual" : (opts.breakerSource ?? "canary_pack"),
-        shopSlot: isManualActive ? existing.shopSlot : plan.testShopSlot,
+        shopSlot: isManualActive ? existing.shopSlot : currentSlot,
         driftedModules,
       });
+      const slotsPath = resolveDriftBreakerSlotsPath(opts.breakerPath);
+      let nextBySlot = null;
       if (isManualActive) {
         nextBreaker.modules = { ...nextBreaker.modules, ...existing.modules };
         nextBreaker.active = Object.keys(nextBreaker.modules).length > 0;
-      } else if (isOtherSlotActive) {
-        nextBreaker.modules = { ...existing.modules, ...nextBreaker.modules };
-        nextBreaker.active = Object.keys(nextBreaker.modules).length > 0;
+      } else {
+        const bySlot = readTrustedBreakerModulesBySlot(slotsPath, existing);
+        bySlot[currentSlot] = { ...nextBreaker.modules };
+        const mergedModules = {};
+        for (const [slot, mods] of Object.entries(bySlot)) {
+          if (slot === currentSlot) continue;
+          Object.assign(mergedModules, mods);
+        }
+        Object.assign(mergedModules, bySlot[currentSlot]);
+        nextBreaker.modules = mergedModules;
+        nextBreaker.active = Object.keys(mergedModules).length > 0;
+        nextBySlot = bySlot;
       }
       breakerPath = writeDriftBreakerState(nextBreaker, opts.breakerPath);
       savedBreaker = nextBreaker;
+      if (nextBySlot) {
+        const validatedWritten = parseDriftBreakerState(nextBreaker);
+        if (validatedWritten) {
+          try {
+            writeFileAtomic0600(
+              slotsPath,
+              JSON.stringify(
+                {
+                  schemaVersion: DRIFT_BREAKER_SLOTS_SCHEMA_VERSION,
+                  ownerShopSlot: validatedWritten.shopSlot,
+                  ownerUpdatedAt: validatedWritten.updatedAt,
+                  ownerModulesHash: hashDriftModules(validatedWritten.modules),
+                  bySlot: nextBySlot,
+                },
+                null,
+                2,
+              ),
+              { throwOnError: true },
+            );
+          } catch (err) {
+            console.warn("[dev:flever] persist drift breaker slot sidecar failed (breaker already written):", err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
     }
     let ariaSnapshotPath;
     if (rawProbe.ariaSnapshot) {

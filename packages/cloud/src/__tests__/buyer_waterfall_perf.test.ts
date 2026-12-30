@@ -567,6 +567,16 @@ test("BP12-D1: speculative parallel reads preserve error precedence and isolate 
   // Finding 2: checkBuyerProductSellability validates qty before parsing productId or reading PRODUCTS
   const failProdGetDb = makeFailingDb((op, col) => op === "get" && col === COLLECTIONS.PRODUCTS);
   await assert.rejects(
+    () => createMpBuyerOrder(failProdGetDb, {
+      buyerUserId: buyerId,
+      productId: rsProd._id,
+      receiverAddrId: addrId,
+      mchId: "MCH_1",
+      nowUtcMs: T0 + 350,
+    }),
+    (err: unknown) => err instanceof Error && err.message === `FAIL_GET_${COLLECTIONS.PRODUCTS}_${rsProd._id}`,
+  );
+  await assert.rejects(
     () => checkBuyerProductSellability(
       failProdGetDb,
       { productId: "../bad/id", qty: 0, app: "mp-buyer", openid: "oid_b_perf", nowUtcMs: T0 },

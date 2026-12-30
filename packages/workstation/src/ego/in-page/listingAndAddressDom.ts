@@ -25,8 +25,6 @@ export const DEFAULT_INPAGE_PRESALE_RULES: Readonly<InPagePresaleRadioRules> = {
   presaleDaysHintRegex: "天|请输入",
 };
 
-declare const __INJECTED_PRESALE_RULES: InPagePresaleRadioRules | undefined;
-
 function sanitizePresaleRules(rules?: Partial<InPagePresaleRadioRules>): InPagePresaleRadioRules {
   const keys: ReadonlyArray<keyof InPagePresaleRadioRules> = [
     "mixedExcludeRegex",
@@ -55,9 +53,9 @@ function sanitizePresaleRules(rules?: Partial<InPagePresaleRadioRules>): InPageP
   return merged;
 }
 
-function buildPresalePreamble(domHelpersJs: string, rules?: Partial<InPagePresaleRadioRules>): string {
+function wrapPresaleEvalArg(argExpr: string, rules?: Partial<InPagePresaleRadioRules>): string {
   const effective = sanitizePresaleRules(rules);
-  return `${domHelpersJs}\nconst __INJECTED_PRESALE_RULES = ${serializeSafeEvalArg(effective)};`;
+  return `{ payload: ${argExpr}, rules: ${serializeSafeEvalArg(effective)} }`;
 }
 
 declare const sleepIn: InPageDomHelpersRuntime["sleepIn"];
@@ -97,19 +95,22 @@ export function evalVerifyInputSelector(selectorArgExpr: string): string {
 }
 
 export function evalSelectShipMode(domHelpersJs: string, argExpr: string, presaleRules?: Partial<InPagePresaleRadioRules>): string {
-  const selectShipMode: (arg: { kind: "presale" | "spot"; presaleText?: string; spotText?: string; presaleRules?: InPagePresaleRadioRules }) => Promise<{
+  const selectShipMode: (wrapped: {
+    payload: { kind: "presale" | "spot"; presaleText?: string; spotText?: string; presaleRules?: InPagePresaleRadioRules };
+    rules: InPagePresaleRadioRules;
+  }) => Promise<{
     ok: boolean;
     disabled?: boolean;
     matchedLabel?: string;
     alreadyChecked?: boolean;
-  }> = async ({ kind, presaleText, spotText, presaleRules: argRules }) => {
+  }> = async ({ payload: { kind, presaleText, spotText, presaleRules: argRules }, rules: injectedRules }) => {
     const compileRule = (val: unknown, fb: string, flags?: string): RegExp => {
       if (typeof val === "string" && val.length <= 260 && val.trim()) {
         try { return new RegExp(val.trim(), flags); } catch (err) { console.warn("[ego] invalid presale regex:", err instanceof Error ? err.message : String(err)); }
       }
       return new RegExp(fb, flags);
     };
-    const r = argRules && typeof argRules === "object" ? argRules : __INJECTED_PRESALE_RULES;
+    const r = argRules && typeof argRules === "object" ? argRules : injectedRules;
     const preNorm = String(presaleText || "全款预售").replace(/\s+/g, "").trim();
     const spotNorm = String(spotText || "现货").replace(/\s+/g, "").trim();
     const mixedRe = compileRule(r?.mixedExcludeRegex, "现货预售|预售混合|阶梯");
@@ -199,18 +200,17 @@ export function evalSelectShipMode(domHelpersJs: string, argExpr: string, presal
     }
     return { ok: true, matchedLabel: hit.txt, alreadyChecked: hit.checked };
   };
-  return evalInPageWithPreamble(buildPresalePreamble(domHelpersJs, presaleRules), selectShipMode, argExpr);
+  return evalInPageWithPreamble(domHelpersJs, selectShipMode, wrapPresaleEvalArg(argExpr, presaleRules));
 }
 
 export function evalFillPresaleDays(domHelpersJs: string, daysArgExpr: string, presaleRules?: Partial<InPagePresaleRadioRules>): string {
-  const fillPresaleDays: (days: number) => boolean = (days) => {
+  const fillPresaleDays: (wrapped: { payload: number; rules: InPagePresaleRadioRules }) => boolean = ({ payload: days, rules: r }) => {
     const compileRule = (val: unknown, fb: string): RegExp => {
       if (typeof val === "string" && val.length <= 260 && val.trim()) {
         try { return new RegExp(val.trim()); } catch (err) { console.warn("[ego] invalid presale regex:", err instanceof Error ? err.message : String(err)); }
       }
       return new RegExp(fb);
     };
-    const r = __INJECTED_PRESALE_RULES;
     const hostRe = compileRule(r?.presaleDaysHostRegex, "预售|天后发货|发货天数");
     const hintRe = compileRule(r?.presaleDaysHintRegex, "天|请输入");
     const el = [...document.querySelectorAll("input")].find((i) => {
@@ -222,19 +222,22 @@ export function evalFillPresaleDays(domHelpersJs: string, daysArgExpr: string, p
     });
     return el ? setNative(el, String(days), true) : false;
   };
-  return evalInPageWithPreamble(buildPresalePreamble(domHelpersJs, presaleRules), fillPresaleDays, daysArgExpr);
+  return evalInPageWithPreamble(domHelpersJs, fillPresaleDays, wrapPresaleEvalArg(daysArgExpr, presaleRules));
 }
 
 export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: string, presaleRules?: Partial<InPagePresaleRadioRules>): string {
-  const fillAndReadback: (arg: {
-    titleSel: string;
-    stockSel: string;
-    erpSel: string;
-    priceSel: string;
-    skus?: readonly CloneSkuInput[];
-    presaleText?: string;
-    spotText?: string;
-    presaleRules?: InPagePresaleRadioRules;
+  const fillAndReadback: (wrapped: {
+    payload: {
+      titleSel: string;
+      stockSel: string;
+      erpSel: string;
+      priceSel: string;
+      skus?: readonly CloneSkuInput[];
+      presaleText?: string;
+      spotText?: string;
+      presaleRules?: InPagePresaleRadioRules;
+    };
+    rules: InPagePresaleRadioRules;
   }) => Promise<{
     title: string;
     skuCodes: string[];
@@ -243,14 +246,17 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
     shipModeKind?: "spot" | "presale";
     presaleDays?: number | null;
   }> = async ({
-    titleSel,
-    stockSel,
-    erpSel,
-    priceSel,
-    skus,
-    presaleText,
-    spotText,
-    presaleRules: argRules,
+    payload: {
+      titleSel,
+      stockSel,
+      erpSel,
+      priceSel,
+      skus,
+      presaleText,
+      spotText,
+      presaleRules: argRules,
+    },
+    rules: injectedRules,
   }) => {
     const compileRule = (val: unknown, fb: string): RegExp => {
       if (typeof val === "string" && val.length <= 260 && val.trim()) {
@@ -258,7 +264,7 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
       }
       return new RegExp(fb);
     };
-    const r = argRules && typeof argRules === "object" ? argRules : __INJECTED_PRESALE_RULES;
+    const r = argRules && typeof argRules === "object" ? argRules : injectedRules;
     const mixedRe = compileRule(r?.mixedExcludeRegex, "现货预售|预售混合|阶梯");
     const preLabelRe = compileRule(r?.presaleLabelRegex, "^(?:全款预售|预售模式|预售)(?:$|[（(])");
     const spotLabelRe = compileRule(r?.spotLabelRegex, "^现货(?:$|[（(])");
@@ -336,7 +342,7 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
     const presaleDays = Number.isSafeInteger(parsedDays) && parsedDays > 0 ? parsedDays : null;
     return { title, skuCodes, pricesFen, stocks, ...(shipModeKind ? { shipModeKind } : {}), presaleDays };
   };
-  return evalInPageWithPreamble(buildPresalePreamble(domHelpersJs, presaleRules), fillAndReadback, argExpr);
+  return evalInPageWithPreamble(domHelpersJs, fillAndReadback, wrapPresaleEvalArg(argExpr, presaleRules));
 }
 
 export function evalFindButtonCoords(domHelpersJs: string, targetArgExpr: string): string {
