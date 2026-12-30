@@ -1,5 +1,5 @@
 import { COLLECTIONS, DAY_MS, MINUTE_MS, AppError, ERROR_CODES, asOrderId, asWeaverStockId, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageId, type SkuCode, type StyleDoc, type UserId, type WeaverStockDoc, type WeaverStockId } from "@wxtz/shared";
-import { TX_QUERY_FORBIDDEN_MSG, atomicMutateWeaverStockDoc, atomicPatchStateDoc, claimStockLockCapability, type DbAdapter, type DbReadWrite } from "./db.ts";
+import { TX_QUERY_FORBIDDEN_MSG, atomicMutateWeaverStockDoc, atomicPatchStateDoc, claimStockLockCapability, type DbAdapter, type DbReadWrite, type TxDbAdapter } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
 const stockCap = claimStockLockCapability();
@@ -376,14 +376,39 @@ export async function releaseReservationsByDocIdsTx(db: DbReadWrite, docIds: rea
     return { releasedUnits, touchedDocs };
   });
 }
+const normalizeOwnerFilter = (orderIds: readonly unknown[], packageId?: string) => ({
+  orderSet: new Set(orderIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())),
+  cleanPkgId: typeof packageId === "string" && packageId.trim().length > 0 ? packageId.trim() : undefined,
+});
+export async function findStockDocIdsForOrderOrPackage(
+  db: DbAdapter,
+  params: { orderIds: readonly string[]; packageId?: string; excludeStockDocIds?: readonly string[] },
+): Promise<WeaverStockId[]> {
+  const { orderSet, cleanPkgId } = normalizeOwnerFilter(params.orderIds, params.packageId);
+  if (orderSet.size === 0 && !cleanPkgId) return [];
+  const excluded = params.excludeStockDocIds?.length ? new Set(params.excludeStockDocIds) : undefined;
+  const docs = await db.findWhere<WeaverStockDoc>(
+    COLLECTIONS.WEAVER_STOCK,
+    { reservedQty: { $gt: 0 } },
+    (d) => (!excluded || !excluded.has(d._id)) && d.reservations.some((r) => matchesReservationOwner(r, orderSet, cleanPkgId)),
+  );
+  return docs.map((d) => d._id);
+}
+export async function releaseStockReservationByIdsTx(
+  tx: TxDbAdapter,
+  params: { stockDocIds: readonly string[]; orderIds: readonly string[]; packageId?: string; nowUtcMs: number },
+): Promise<number> {
+  const { orderSet, cleanPkgId } = normalizeOwnerFilter(params.orderIds, params.packageId);
+  if (params.stockDocIds.length === 0 || (orderSet.size === 0 && !cleanPkgId)) return 0;
+  return (await releaseReservationsByDocIdsTx(tx, [...new Set(params.stockDocIds)], (r) => matchesReservationOwner(r, orderSet, cleanPkgId), params.nowUtcMs)).releasedUnits;
+}
 async function releaseReservationsMatching(db: DbAdapter, matches: (r: Reservation) => boolean, nowUtcMs: number, excludeStockDocIds?: readonly string[]) {
   const excluded = excludeStockDocIds?.length ? new Set(excludeStockDocIds) : undefined;
   const docs = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => (!excluded || !excluded.has(d._id)) && d.reservations.some(matches));
   return releaseReservationsByDocIdsTx(db, docs.map((d) => d._id), matches, nowUtcMs);
 }
 export async function releaseStockReservationForOrderOrPackage(db: DbAdapter, params: { orderIds: readonly string[]; packageId?: string; excludeStockDocIds?: readonly string[]; nowUtcMs?: number }): Promise<number> {
-  const orderSet = new Set(params.orderIds.filter((id) => id.length > 0));
-  const cleanPkgId = params.packageId && params.packageId.length > 0 ? params.packageId : undefined;
+  const { orderSet, cleanPkgId } = normalizeOwnerFilter(params.orderIds, params.packageId);
   if (orderSet.size === 0 && !cleanPkgId) return 0;
   return (await releaseReservationsMatching(db, (r) => matchesReservationOwner(r, orderSet, cleanPkgId), params.nowUtcMs ?? Date.now(), params.excludeStockDocIds)).releasedUnits;
 }

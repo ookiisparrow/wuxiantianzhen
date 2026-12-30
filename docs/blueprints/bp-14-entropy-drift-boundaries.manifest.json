@@ -666,9 +666,12 @@
       "id": "BP14-D6",
       "title": "跨集合非原子写收口 Part A（预读库存锁同事务释放、exiting/inFlight TTL 与退金入事务）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 209,
+      "cloudBundleBytes": 1009993,
+      "note": "Closed D3B-04 Part A cross-collection atomicity gaps (excluding buyerMall.ts:405-436 reserved for HD-D3-01): stockLock.ts adds TxDbAdapter-enforced findStockDocIdsForOrderOrPackage/releaseStockReservationByIdsTx with whitespace/non-string owner filtering; dispatch.ts replaces 3 post-tx releases with holdPackageAndReleaseStockTx (abort on transition miss, preserve pointers when mismatched packageId reservation remains, post-tx leftover reservation sweep); governance.ts moves RECRUIT_FUNNEL depositStatus update into the no-PaymentDoc refund tx with bounded deposit_out cycle retry, passes funnelId unconditionally, and adds 5-min exitingAt/exitLeaseHolderId TTL lease fencing with strict CAS_CONFLICT for stale lease holders; catalogAdmin.ts validates integer qty before claiming idemDoc, adds 5-min inFlight TTL takeover with legacy anchor fallback, strict weaverId/qty/mode/batchId checks, persisted code prefix + sha256(weaverId:batchId) deterministic sticker codes, explicitBatchId takeover replay, and atomic idemDoc+latestDoc finalization; adminConsoleService.ts trims/validates confirmedExternalOrderIds, verifies splitPkg.externalOrderIds and foreign fulfillment aliases via PR-12b findExternalOrderIndicesByParent boundary helper, runs unfreeze tx when realIds is empty, restricts allowFallback, and requires single synthetic child + matching parent + 多SKU合成子单 note + no independent pending_review keys. Hardened all verified 2-way /interrogate findings (Adv2#2 missing note stays fail-closed, Adv2#14 legacy exiting doc updatedAt fallback documented in PR). Added BP14-D6.1..5 in wave4a_pre_stocklock_atomicity.test.ts (86/86 targeted tests pass). netProdLines=+209 (stockLock +25, dispatch +31, governance +51, catalogAdmin +56, adminConsoleService +46); dist/cloud/wxtz-api=1,009,993 B (986.32 KiB, +7,366 B vs BP14-D5, headroom vs 990 KiB=3,767 B); smoke:cloud ok (coldStartMs=1.02ms); all 5 formal models + 24/24 mutants PASS.",
       "dependsOn": [
         "BP14-D5"
       ],
