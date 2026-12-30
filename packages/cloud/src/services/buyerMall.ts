@@ -10,6 +10,7 @@ import {
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { buildBuyerAntiSelfTokens, buildWeaverAntiSelfTokens, hasAntiSelfTokenOverlap } from "../kit/auth.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
+import { reserveUniqueKeyTx } from "../kit/config.ts";
 import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { bagStickerId, ledgerKeyPay, newOrderId, paymentId, refundId, shipmentId } from "../kit/ids.ts";
@@ -285,7 +286,9 @@ export async function handleWxPaySuccessWebhook(
       const existingByDet = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId);
       return existingByDet ? { packageId: existingByDet._id, alreadyProcessed: true } : null;
     }
-    const payUpd = await transitionPaymentStatus(tx, orderPaymentId(ord), "paid", (cur) => cur.status === "init" || cur.status === "closed", () => ({ wxTransactionId: params.wxTransactionId, paidAt: now, rawNotifyAt: now }));
+    const cleanWxTxId = params.wxTransactionId.trim();
+    await reserveUniqueKeyTx(tx, "wxTx_", cleanWxTxId, ord._id, { conflictMessage: `微信支付流水号 ${cleanWxTxId} 已被其他订单占用`, nowUtcMs: now });
+    const payUpd = await transitionPaymentStatus(tx, orderPaymentId(ord), "paid", (cur) => cur.status === "init" || cur.status === "closed", () => ({ wxTransactionId: cleanWxTxId, paidAt: now, rawNotifyAt: now }));
     if (!payUpd.updated && payUpd.doc && (payUpd.doc.status === "init" || payUpd.doc.status === "closed")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单状态竞争冲突");
     await postLedgerPair(tx, { _id: ledgerKeyPay(ord._id), eventType: "mp_pay", bizId: ord._id, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, creditAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, amountFen: ord.totalPaidFen, memo: `小程序订单 ${ord._id} 微信支付收款`, createdAt: now });
     const [style, prod, addr, buyerUser] = await Promise.all([

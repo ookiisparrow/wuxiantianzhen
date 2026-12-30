@@ -10,7 +10,7 @@ import {
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { assertNotSelfOrder, buildNewUserDoc, normalizeChinaMobilePhone, patchUserFieldsAtomic, withAllocatedWeaverShortCodeTx, type UserFieldPatch } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
-import { DEFAULT_SETTINGS_VALUES, isHardProtectedConfigKey, mergeSystemConfig, readConfigValue } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, isHardProtectedConfigKey, mergeSystemConfig, readConfigValue, releaseUniqueKeyTx, reserveUniqueKeyTx } from "../kit/config.ts";
 import { encryptBankCard } from "../kit/crypto.ts";
 import { getManyByIds, type DbAdapter, type TxDbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
@@ -24,14 +24,11 @@ import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_DOUDIAN_SHOP_ACTIVE_SLOTS = 495, MAX_STICKER_BATCH_SIZE = 1000, STICKER_CONCURRENCY = 16, BAG_REPLENISH_RAPID_DEDUP_MS = 30_000, BAG_REPLENISH_INFLIGHT_TTL_MS = 5 * MINUTE_MS;
 const VALID_REGION_CODES = Object.keys(REGION_LABELS) as readonly RegionCode[];
-const BAG_REPLENISH_PREFIX = "bag_sticker_replenish:", PHONE_LOCK_PREFIX = "weaverPhone_";
+const BAG_REPLENISH_PREFIX = "bag_sticker_replenish:";
 const BAG_REPLENISH_KIND = "bag_sticker_replenish", BAG_REPLENISH_IDEM_KIND = "bag_sticker_replenish_idem";
 const CFG_PROTECTED_MSG = "系统内部受保护配置项禁止读写";
-const phoneLockKey = (phone: string): string => `${PHONE_LOCK_PREFIX}${crypto.createHash("sha256").update(phone).digest("hex").slice(0, 32)}`;
-const ownerOf = (doc: SystemConfigDoc | null) => readConfigValue<string | undefined>(doc, "ownerUserId", undefined);
 const isExitingOrExited = (u: { exitStatus?: UserDoc["exitStatus"] } | null | undefined): boolean => u?.exitStatus === "exiting" || u?.exitStatus === "exited";
 const assertNotExiting = (u: { exitStatus?: UserDoc["exitStatus"] } | null | undefined, msg = "退出中或已退出的织女不可进入抖店池") => { if (isExitingOrExited(u)) throw new AppError(ERROR_CODES.FORBIDDEN, msg); };
-const denyCfgKey = (): Promise<never> => Promise.reject(new AppError(ERROR_CODES.FORBIDDEN, CFG_PROTECTED_MSG));
 const INELIGIBLE_REASON_MESSAGES: Readonly<Record<WeaverIneligibilityReason, string>> = {
   not_approved: "目标织女尚未通过准入转正", exiting_or_exited: "目标织女正在退出或已退出合作，不可派单",
   not_accepting_orders: "目标织女当前未开启接单开关", paused: "目标织女当前处于休假暂停期",
@@ -590,11 +587,11 @@ export async function recordBagStickerReplenishment(
   return { weaverId, weaverNo: batch.weaverNo, mode, qty, status: "sent", batchId: batch.batchId, createdCount: isFullReplay ? batch.codes.length : batch.createdCount, remainingCountAfter, codes: batch.codes, csvContent: batch.csvContent, ...(isFullReplay ? { idempotentReplay: true } : {}) };
 }
 export const upsertSystemConfig = (db: DbAdapter, k: string, v: Record<string, unknown>, u: string, n = Date.now()) =>
-  k.trim().startsWith(PHONE_LOCK_PREFIX) ? denyCfgKey() : mergeSystemConfig(db, k, v, n, undefined, u, { ordinaryOnly: true });
+  mergeSystemConfig(db, k, v, n, undefined, u, { ordinaryOnly: true });
 export async function getSystemConfig(db: DbAdapter, key: string): Promise<SystemConfigDoc | null> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey) return null;
-  if (isHardProtectedConfigKey(cleanKey) || cleanKey.startsWith(PHONE_LOCK_PREFIX)) throw new AppError(ERROR_CODES.FORBIDDEN, CFG_PROTECTED_MSG);
+  if (isHardProtectedConfigKey(cleanKey)) throw new AppError(ERROR_CODES.FORBIDDEN, CFG_PROTECTED_MSG);
   return db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey);
 }
 export async function reassignManualHoldPackage(
@@ -947,12 +944,9 @@ export async function upsertWeaverProfileService(
   const { finalUserDoc, savedAddress, stockCount } = await withAllocatedWeaverShortCodeTx(db, {
     userId, existingWeaverNo: existing?.weaverNo, explicitWeaverNo: weaverNo, retryOnUserConflict: true, nowUtcMs: now,
   }, async (tx, resolvedWeaverNo, liveUser) => {
-    const nextPhoneKey = phoneLockKey(phone), phoneLock = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, nextPhoneKey);
-    if (phoneLock && ownerOf(phoneLock) !== userId) throw phoneErr();
-    if (!phoneLock && !(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: nextPhoneKey, ownerUserId: userId, value: { ownerUserId: userId }, updatedAt: now })).inserted) throw phoneErr();
-    if (liveUser?.phone && liveUser.phone !== phone) {
-      const oldPhoneKey = phoneLockKey(liveUser.phone), oldLock = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, oldPhoneKey);
-      if (oldLock && ownerOf(oldLock) === userId) await tx.remove(COLLECTIONS.CONFIG, oldPhoneKey);
+    await reserveUniqueKeyTx(tx, "weaverPhone_", phone, userId, { conflictMessage: phoneErr().message, nowUtcMs: now });
+    if (liveUser?.phone && liveUser.phone.trim() !== phone) {
+      await releaseUniqueKeyTx(tx, "weaverPhone_", liveUser.phone, userId);
     }
     const resolvedAddrId = liveUser?.defaultSendAddrId ?? preAddrId;
     const addressDoc: AddressDoc = { _id: resolvedAddrId, ownerUserId: userId, type: "weaver_send", contactName, contactPhone, province, city, district, detail, isDefault: true, createdAt: now, updatedAt: now };

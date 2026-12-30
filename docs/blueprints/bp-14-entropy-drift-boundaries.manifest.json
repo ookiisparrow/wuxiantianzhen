@@ -700,9 +700,12 @@
       "id": "BP14-D7",
       "title": "reserveUniqueKeyTx 跨实体唯一性预留与 HARD_PREFIX_CATEGORY 补齐（Closes #228, Closes #227）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 61,
+      "cloudBundleBytes": 939954,
+      "note": "Extracted UNIQUE_KEY_PREFIXES, uniqueConfigLockKey, reserveUniqueKeyTx, and releaseUniqueKeyTx in kit/config.ts and registered weaverPhone_, wxTx_, buyerOpenid_, and weaverOpenid_ in HARD_PREFIX_CATEGORY (Closes #227 item 2; HD-D3-03 keeps dirty_addr_changed auto-sync only). Enforced wxTx_ reservation in handleWxPaySuccessWebhook (buyerMall.ts) and buyerOpenid_/weaverOpenid_ tx reservation + rotation release + mismatched-phone guard on existing openid in kit/auth.ts (Closes #228), throwing sentinel inside tx when tx.insert returns inserted=false so the losing openid lock rolls back cleanly. Removed manual PHONE_LOCK_PREFIX special-casing and phoneLockKey/ownerOf/denyCfgKey in catalogAdmin.ts (legacy ownerUserId-only weaverPhone_ docs remain readable/releasable). Added #228 & #227 tests in transaction_races.test.ts (explicit COLLECTIONS.CONFIG keys, no bare *_ regex). netProdLines=+61 (config +35, auth +29, buyerMall +3, catalogAdmin -6); dist/cloud/wxtz-api=939,954 B (917.92 KiB, headroom=73,806 B / 72.08 KiB); smoke:cloud ok (coldStartMs=1.34ms); all 4 formal models + 19/19 mutants PASS.",
       "dependsOn": [
         "BP14-D6"
       ],
