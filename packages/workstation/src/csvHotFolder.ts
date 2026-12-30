@@ -29,7 +29,6 @@ const inflateZipRaw = (buf: Uint8Array, maxBytes?: number) =>
 
 const TEMP_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] as const;
 const SUPPORTED_EXTS = new Set([".csv", ".xlsx", ".zip"]);
-const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败|售后状态无法识别|科学计数法|被 Excel 截断|订单号为空|数量非法|金额非法|时间格式非法|运单号为空|缺少账单流水号/;
 
 export type CsvHotFolderCloudClient = WorkstationCloudClient;
 export interface CsvHotFolderScanOptions {
@@ -280,10 +279,12 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       : bundle.kind === "refunds" ? (bundle.refundRows ?? []).length + (bundle.closedRefundExternalIds ?? []).length
       : bundle.kind === "logistics" ? (bundle.logisticsRows ?? []).length : (bundle.shippingBillRows ?? []).length;
     const bundleErrors = Array.isArray((bundle as { errors?: unknown }).errors) ? ((bundle as { errors?: unknown[] }).errors ?? []).map(String).filter(Boolean) : [];
-    const fatalWarnings = bundle.warnings.filter((w) => FATAL_WARN_RE.test(w));
+    const fatalWarnings = bundle.fatalWarnings ?? [];
     if (bundleErrors.length > 0 || fatalWarnings.length > 0) {
       if (isDuplicateHash) { skippedDuplicateFiles++; continue; }
-      recordQuarantine(c.filePath, c.fileName, sha256, [...bundleErrors, ...fatalWarnings, ...bundle.warnings.filter((w) => !FATAL_WARN_RE.test(w))].join("；"));
+      const fatalMsgs = fatalWarnings.map((f) => f.message);
+      const fatalSet = new Set(fatalMsgs);
+      recordQuarantine(c.filePath, c.fileName, sha256, [...bundleErrors, ...fatalMsgs, ...bundle.warnings.filter((w) => !fatalSet.has(w))].join("；"));
       continue;
     }
     if (bundle.warnings.length > 0 && parsedRowCount === 0) {
@@ -333,7 +334,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
         const bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, inflateZipRaw);
         if (bundle.kind !== "refunds") continue;
         const bundleErrors = Array.isArray((bundle as { errors?: unknown }).errors) ? ((bundle as { errors?: unknown[] }).errors ?? []).map(String).filter(Boolean) : [];
-        if (bundleErrors.length > 0 || bundle.warnings.some((w) => FATAL_WARN_RE.test(w))) continue;
+        if (bundleErrors.length > 0 || (bundle.fatalWarnings?.length ?? 0) > 0) continue;
         seenRefundHashes.add(sha256);
         refundsFiles.push({
           fileName: c.fileName, filePath: c.filePath, sha256, mtimeMs: c.mtimeMs,

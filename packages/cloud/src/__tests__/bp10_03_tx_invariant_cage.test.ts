@@ -980,3 +980,71 @@ test("BP10-03 interrogate regressions: all verified adversarial bypasses & false
     "IR L1 SettlementBatch totalAmountFen mismatch",
   );
 });
+
+test("BP14-D4 Law6: rejects contradictory orderAftersaleMap against confirmedRefundOrderIds and pendingAftersaleOrderIds", async () => {
+  const h = createRollbackTcbHarness();
+  const basePkg = mkPkg("pkg_d4_law6_cage", {
+    channel: "douyin_online",
+    poolTarget: "live",
+    orderIds: ["ord_d4_1", "ord_d4_2"],
+    externalOrderIds: ["DY_D4_1", "DY_D4_2"],
+    status: "manual_hold",
+    aftersaleState: "pending_review",
+  });
+  h.seed(COLLECTIONS.ORDER_PACKAGES, basePkg);
+
+  const before = h.snapshot();
+  await assert.rejects(
+    () =>
+      h.adapter.transaction(async (tx) => {
+        await atomicPatchStateDoc(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          basePkg._id,
+          () => true,
+          (c) => ({
+            orderAftersaleMap: { DY_D4_1: "pending_review" as const },
+            confirmedRefundOrderIds: ["DY_D4_1"],
+            pendingAftersaleOrderIds: undefined,
+            version: c.version + 1,
+          }),
+        );
+      }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION && /Law6/.test(err.message),
+  );
+  assert.deepEqual(h.snapshot(), before);
+
+  await assert.rejects(
+    () =>
+      h.adapter.transaction(async (tx) => {
+        await atomicPatchStateDoc(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          basePkg._id,
+          () => true,
+          (c) => ({
+            orderAftersaleMap: { DY_D4_2: "confirmed" as const },
+            confirmedRefundOrderIds: undefined,
+            pendingAftersaleOrderIds: ["DY_D4_2"],
+            version: c.version + 1,
+          }),
+        );
+      }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION && /Law6/.test(err.message),
+  );
+  assert.deepEqual(h.snapshot(), before);
+
+  const badPkg: OrderPackageDoc = {
+    ...basePkg,
+    orderAftersaleMap: { DY_D4_1: "pending_review" },
+    confirmedRefundOrderIds: ["DY_D4_1"],
+  };
+  assert.throws(
+    () =>
+      assertTxCommitInvariants({
+        preDocs: new Map([[COLLECTIONS.ORDER_PACKAGES, new Map<string, BaseDoc | null>([[basePkg._id, basePkg]])]]),
+        postDocs: new Map([[COLLECTIONS.ORDER_PACKAGES, new Map<string, BaseDoc | null>([[basePkg._id, badPkg]])]]),
+      }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVARIANT_CAGE_TRIPPED && /Law6/.test(err.message),
+  );
+});

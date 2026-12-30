@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS,
-  REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen, asPackageId, asSkuCode,
+  POST_PICKUP_PACKAGE_STATUSES, REGION_PROTECT_WINDOW_MS, TERMINAL_CANCELLED_OR_RETURNED_STATUSES, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen, asPackageId, asSkuCode,
   buildNormalizedPackageAftersalePatch, canTransition, classifyDoudianPreDispatchAction,
   isCorruptedExcelOrderId, isSyntheticChildOfParent, isUrgentBreakRegionProtect,
   normalizeDoudianShopId, normalizeProvinceBase, parseDoudianExternalOrderId, resolveDoudianRefundTargets,
@@ -52,8 +52,6 @@ export {
 } from "./douyinCsv/reshipAndReset.ts";
 
 const CLOSED_AFTERSALE_UNFREEZE_STATES: ReadonlySet<string> = new Set(["pending_review", "cancel_pickup_pending", "in_transit_intercept", "signed_return_pending"]);
-const REFUND_TERMINAL_STATUSES: ReadonlySet<string> = new Set(["cancelled_full", "cancelled_made", "returned", "quality_refunded"]);
-const POST_SHIP_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set(["shipped", "signed", "settled_ready", "settled"]);
 const DEFAULT_MAX_SINGLE_CUSTOMER_MIN = 840;
 const extractSynthSlotNo = (extId: string, parentId?: string): number => {
   const parsed = parseDoudianExternalOrderId(extId, parentId);
@@ -311,7 +309,7 @@ export async function commitDouyinImport(
         const upd = await atomicSpecValidatedTransition(
           tx, COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId),
           (cur) => {
-            if (!cur.aftersaleState || !CLOSED_AFTERSALE_UNFREEZE_STATES.has(cur.aftersaleState) || REFUND_TERMINAL_STATUSES.has(cur.status)) return false;
+            if (!cur.aftersaleState || !CLOSED_AFTERSALE_UNFREEZE_STATES.has(cur.aftersaleState) || TERMINAL_CANCELLED_OR_RETURNED_STATUSES.has(cur.status)) return false;
             const allowConfirmed = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
             const mapEntries = cur.orderAftersaleMap ? Object.entries(cur.orderAftersaleMap) : [];
             const hasMatchingPending = mapEntries.length > 0
@@ -362,7 +360,7 @@ export async function commitDouyinImport(
     const synthIds = [...ambig.synthExtIds], cleanReason = safeTrimStr(ambig.ref.reason) || undefined;
     const ambigOutcome = await db.transaction(async (tx): Promise<{ held: boolean; pkgStatus?: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; cancelPickup?: boolean; needsAdmin?: boolean }> => {
       const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
-      if (!pkg || REFUND_TERMINAL_STATUSES.has(pkg.status)) return { held: false };
+      if (!pkg || TERMINAL_CANCELLED_OR_RETURNED_STATUSES.has(pkg.status)) return { held: false };
       if (pkg.status === "settled_ready" || pkg.status === "settled" || pkg.status === "lost_compensated") return { held: true, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId, needsAdmin: true };
       const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
       const note = `多SKU合成子单局部退单待核对（真实退单 ${ambig.requestedExtId}，父单 ${ambig.parentId}）${cleanReason ? `：${cleanReason}` : ""}，已冻结防错发与防误杀`;
@@ -427,9 +425,9 @@ export async function commitDouyinImport(
       const ord = idx ? await tx.get<OrderDoc>(COLLECTIONS.ORDERS, idx.orderId) : null;
       if (!idx || ord?.status === "refunded") return { kind: "none" };
       const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId);
-      if (!pkg || REFUND_TERMINAL_STATUSES.has(pkg.status)) return { kind: "none" };
+      if (!pkg || TERMINAL_CANCELLED_OR_RETURNED_STATUSES.has(pkg.status)) return { kind: "none" };
       const mergedAftersaleOrders = [...new Set([...(pkg.aftersaleOrderIds ?? []), childExtId])];
-      if (POST_SHIP_STATUSES.has(pkg.status)) {
+      if (POST_PICKUP_PACKAGE_STATUSES.has(pkg.status)) {
         const nextState = pkg.status === "shipped" ? "in_transit_intercept" : pkg.status === "signed" ? "signed_return_pending" : pkg.aftersaleState;
         if (nextState) {
           const targetStage: "pending_review" | "confirmed" = ref.stage === "pending_review" ? "pending_review" : "confirmed";

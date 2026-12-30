@@ -2,11 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
 import {
+  POST_PICKUP_PACKAGE_STATUSES,
+  TERMINAL_CANCELLED_OR_RETURNED_STATUSES,
   asFen,
+  asPackageId,
   calculateBomMaterialCost,
+  checkOrderPackageDisjointAftersaleSets,
   computeTaxBrakeSafeStock,
   extractWeaverShortCode,
   isCorruptedExcelOrderId,
+  parseDouyinCsvText,
   parseDouyinSpreadsheetBuffer,
 } from "../index.ts";
 
@@ -129,4 +134,99 @@ test("Wave 1 regression: csvParsers aligns orderType/aftersale/spot aliases and 
   const badHeaderRes = parseDouyinSpreadsheetBuffer(badHeaderBytes, "bad_header.csv");
   assert.equal(badHeaderRes.kind, "unknown");
   assert.ok(gbkPrefix.byteLength > 0);
+});
+
+test("BP14-D4: shared package status sets, tightened Law6, and structured csvParsers fatalWarnings", () => {
+  assert.deepEqual(
+    [...POST_PICKUP_PACKAGE_STATUSES].sort(),
+    ["settled", "settled_ready", "shipped", "signed"],
+  );
+  assert.deepEqual(
+    [...TERMINAL_CANCELLED_OR_RETURNED_STATUSES].sort(),
+    ["cancelled_full", "cancelled_made", "quality_refunded", "returned"],
+  );
+
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_1"),
+      orderAftersaleMap: { "100001_2": "pending_review" },
+      confirmedRefundOrderIds: ["100001_2"],
+    }).length,
+    1,
+  );
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_2"),
+      orderAftersaleMap: { "100001_1": "confirmed" },
+      pendingAftersaleOrderIds: ["100001_1"],
+    }).length,
+    1,
+  );
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_3"),
+      orderAftersaleMap: { "100001_1": "pending_review", " 100001_1 ": "confirmed" },
+    }).length,
+    1,
+  );
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_blank"),
+      orderAftersaleMap: { "   ": "bogus" } as unknown as Record<string, "pending_review" | "confirmed">,
+    }).length,
+    1,
+  );
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_arr"),
+      orderAftersaleMap: ["pending_review"] as unknown as Record<string, "pending_review" | "confirmed">,
+    }).length,
+    1,
+  );
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_null"),
+      orderAftersaleMap: null as unknown as Record<string, "pending_review" | "confirmed">,
+    }).length,
+    1,
+  );
+  assert.equal(
+    checkOrderPackageDisjointAftersaleSets({
+      _id: asPackageId("pkg_l6_ok"),
+      orderAftersaleMap: { "100001_1": "confirmed", "100001_2": "pending_review" },
+      confirmedRefundOrderIds: ["100001_1"],
+      pendingAftersaleOrderIds: ["100001_2"],
+    }).length,
+    0,
+  );
+
+  const missingTrackRes = parseDouyinCsvText(
+    "订单编号,运单号,快递公司,揽收时间\n6952000000000000001,,韵达快递,2026-12-01 10:00:00\n",
+    "bad_log.csv",
+  );
+  assert.equal(missingTrackRes.kind, "logistics");
+  assert.ok(missingTrackRes.fatalWarnings?.some((w) => w.code === "missing_tracking_no"));
+
+  const missingSkuNonFatalRes = parseDouyinCsvText(
+    "子订单编号,商家编码,商品数量,商品实付金额,省,市,收件人,收件人手机号\n6952000000000000001,,1,58.00,浙江省,杭州市,王*,138****0001\n",
+    "missing_sku.csv",
+  );
+  assert.equal(missingSkuNonFatalRes.kind, "orders");
+  assert.ok(missingSkuNonFatalRes.warnings.length > 0);
+  assert.equal(missingSkuNonFatalRes.fatalWarnings?.length ?? 0, 0);
+
+  const badHeaderRes = parseDouyinCsvText("随便A,随便B\n1,2\n", "unknown.csv");
+  assert.equal(badHeaderRes.kind, "unknown");
+  assert.ok(badHeaderRes.fatalWarnings?.some((w) => w.code === "unrecognized_header"));
+
+  const emptyRes = parseDouyinCsvText("", "empty.csv");
+  assert.equal(emptyRes.kind, "unknown");
+  assert.ok(emptyRes.fatalWarnings?.some((w) => w.code === "empty_file"));
+
+  const badEncodingRes = parseDouyinSpreadsheetBuffer(
+    Buffer.concat([Buffer.from([0x81, 0x20]), Buffer.from("订单编号,商家编码\n1,A\n", "utf8")]),
+    "bad_enc.csv",
+  );
+  assert.equal(badEncodingRes.kind, "unknown");
+  assert.ok(badEncodingRes.fatalWarnings?.some((w) => w.code === "corrupted_encoding"));
 });

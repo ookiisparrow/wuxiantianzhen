@@ -3,6 +3,7 @@ import {
   COLLECTIONS,
   ERROR_CODES,
   LEDGER_ACCOUNT_CODES,
+  POST_PICKUP_PACKAGE_STATUSES,
   checkOrderPackageDisjointAftersaleSets,
   checkPackageShipmentInvariant,
   type BagStickerDoc,
@@ -80,7 +81,6 @@ const AMBIG = "ambiguous", FULFILL = "fulfillment", RESALE = "resale_dedup";
 const TERMINAL_ORDER_STATUSES: ReadonlySet<OrderDoc["status"]> = new Set(["closed", "refunded", "fulfilled"]);
 const INACTIVE_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set(["cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated"]);
 const ACCEPTED_OFFER_FORBIDDEN_PKG_STATUSES: ReadonlySet<OrderPackageStatus> = new Set(["confirming", "waiting_dispatch", "offered", "cancelled_full"]);
-const POST_PICKUP_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set(["shipped", "signed", "settled_ready", "settled"]);
 
 function readFrom<T extends BaseDoc>(docs: TxMutationSnapshot["preDocs"], col: CollectionName, id: string): T | null | undefined {
   const bucket = docs.get(col);

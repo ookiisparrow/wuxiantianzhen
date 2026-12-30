@@ -8,8 +8,10 @@ import {
 } from "@wxtz/shared";
 import {
   accruePackageYarnOnShippedTx,
+  atomicPatchStateDoc,
   commitDouyinImport,
   completeReturnStationResale,
+  confirmDouyinPickupCancelled,
   confirmPackageSigned,
   externalOrderIndexId,
   reconcileStuckRefundingDocs,
@@ -21,6 +23,7 @@ import {
   splitPackageForPartialReturnTx,
   weaverStockId,
 } from "../index.ts";
+import { confirmPendingAftersaleRefundWorkflow } from "../services/adminConsoleService.ts";
 import { partitionPackageForPartialReturn } from "../services/buyerMall/helpers.ts";
 import { createHarness, mkDyRow, mkOrder, mkPayment, mkPkg, mkRefundRow, mkShipment, mkStock, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
 
@@ -617,4 +620,160 @@ test("#87: cross-channel guards, strict partition, restockQcPassed recovery, seq
     assert.equal((await saveRefundingWxIdIfPresent(h.db, staleInput, "wx_87_same")).status, "succeeded");
     assert.equal((await saveRefundingWxIdIfPresent(h.db, staleInput, undefined)).status, "succeeded");
   });
+});
+
+test("BP14-D4: confirmPendingAftersaleRefundWorkflow clears full CLEAR_AFTERSALE_PATCH and confirmDouyinPickupCancelled derives stage from orderAftersaleMap", async () => {
+  const h = createHarness({ now: T0 });
+  const w = mkWeaver("usr_w_d4", { weaverNo: "ZJ26401", pool: "live" });
+  const snap = { ...mkPkg("t_d4").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1 };
+  const survId = asPackageId("pkg_d4_surv");
+  const ord1 = mkOrder("ord_d4_s1", { channel: "douyin_online", externalOrderId: "100001_1", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5800) });
+  const ord2 = mkOrder("ord_d4_s2", { channel: "douyin_online", externalOrderId: "100001_2", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5800) });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDERS, ord1],
+    [COLLECTIONS.ORDERS, ord2],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(survId, {
+      channel: "douyin_online",
+      poolTarget: "live",
+      orderIds: [ord1._id, ord2._id],
+      externalOrderIds: ["100001_1", "100001_2"],
+      itemsSnapshot: [snap, snap],
+      status: "manual_hold",
+      aftersaleState: "pending_review",
+      orderAftersaleMap: { "100001_1": "pending_review", "100001_2": "confirmed" },
+      aftersaleOrderIds: ["100001_1", "100001_2"],
+      pendingAftersaleOrderIds: ["100001_1"],
+      confirmedRefundOrderIds: ["100001_2"],
+      aftersaleRequestedAt: 123456,
+      aftersaleReturnTrackingNo: "YT_RET_REAL_1",
+      aftersaleNote: "多SKU合成子单 真实退单 999999",
+    })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "100001_1"), orderId: ord1._id, packageId: survId, parentExternalOrderId: "100001", createdAt: T0 }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "100001_2"), orderId: ord2._id, packageId: survId, parentExternalOrderId: "100001", createdAt: T0 }],
+  ]);
+
+  await confirmPendingAftersaleRefundWorkflow(h.db, {
+    packageId: survId,
+    confirmedExternalOrderIds: ["100001_1"],
+    resolvedRealRefundIds: ["999999"],
+    now: T0 + 999,
+    commitRefunds: async () => {
+      await atomicPatchStateDoc(h.db, COLLECTIONS.ORDER_PACKAGES, survId, () => true, (c) => ({
+        externalOrderIds: ["100001_2"],
+        orderIds: [ord2._id],
+        orderAftersaleMap: { "100001_2": "confirmed" as const },
+        pendingAftersaleOrderIds: undefined,
+        confirmedRefundOrderIds: ["100001_2"],
+        version: c.version + 1,
+      }));
+      return { ok: true };
+    },
+  });
+
+  const survAfter = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, survId))!;
+  assert.equal(survAfter.status, "waiting_dispatch");
+  assert.equal(survAfter.aftersaleState, undefined);
+  assert.equal(survAfter.aftersaleOrderIds, undefined);
+  assert.equal(survAfter.pendingAftersaleOrderIds, undefined);
+  assert.equal(survAfter.confirmedRefundOrderIds, undefined);
+  assert.equal(survAfter.orderAftersaleMap, undefined);
+  assert.equal(survAfter.aftersaleRequestedAt, undefined);
+  assert.equal(survAfter.aftersaleReturnTrackingNo, undefined);
+  assert.equal(survAfter.aftersaleNote, undefined);
+
+  const pendPkgId = asPackageId("pkg_d4_pend_map");
+  const pendOrd = mkOrder("ord_d4_p1", { channel: "douyin_online", externalOrderId: "DY_D4_P1", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5800) });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, pendOrd],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pendPkgId, {
+      channel: "douyin_online",
+      poolTarget: "live",
+      orderIds: [pendOrd._id],
+      externalOrderIds: ["DY_D4_P1"],
+      itemsSnapshot: [snap],
+      assignedWeaverId: w._id,
+      status: "ready_to_ship",
+      aftersaleState: "cancel_pickup_pending",
+      orderAftersaleMap: { DY_D4_P1: "pending_review" },
+      aftersaleOrderIds: ["DY_D4_P1"],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pendPkgId, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YT_D4_P1" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_D4_P1"), orderId: pendOrd._id, packageId: pendPkgId, createdAt: T0 }],
+  ]);
+
+  const pendRes = await confirmDouyinPickupCancelled(h.db, {
+    packageId: pendPkgId,
+    outcome: "cancelled",
+    adminUserId: "usr_admin",
+    nowUtcMs: T0 + 2000,
+  });
+  assert.equal(pendRes.package.status, "manual_hold");
+  assert.equal(pendRes.package.aftersaleState, "pending_review");
+
+  // Interrogated regression: extra aftersaleOrderIds must never be backfilled as confirmed
+  const bfCases: Array<{
+    tag: string;
+    orderAftersaleMap?: Record<string, "pending_review" | "confirmed">;
+    pendingAftersaleOrderIds?: string[];
+    confirmedRefundOrderIds?: string[];
+    expectPkgStatus: OrderPackageDoc["status"];
+    expectOrd1Status: OrderDoc["status"];
+    expectOrd2Status: OrderDoc["status"];
+  }> = [
+    {
+      tag: "bf1",
+      orderAftersaleMap: { DY_BF1_1: "pending_review" },
+      pendingAftersaleOrderIds: ["DY_BF1_1"],
+      expectPkgStatus: "manual_hold",
+      expectOrd1Status: "paid",
+      expectOrd2Status: "paid",
+    },
+    {
+      tag: "bf2",
+      pendingAftersaleOrderIds: ["DY_BF2_1"],
+      expectPkgStatus: "manual_hold",
+      expectOrd1Status: "paid",
+      expectOrd2Status: "paid",
+    },
+    {
+      tag: "bf3",
+      orderAftersaleMap: { DY_BF3_1: "confirmed" },
+      confirmedRefundOrderIds: ["DY_BF3_1"],
+      expectPkgStatus: "manual_hold",
+      expectOrd1Status: "refunded",
+      expectOrd2Status: "paid",
+    },
+  ];
+  for (const tc of bfCases) {
+    const ext1 = `DY_${tc.tag.toUpperCase()}_1`, ext2 = `DY_${tc.tag.toUpperCase()}_2`;
+    const o1 = mkOrder(`ord_${tc.tag}_1`, { channel: "douyin_online", externalOrderId: ext1, skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5800) });
+    const o2 = mkOrder(`ord_${tc.tag}_2`, { channel: "douyin_online", externalOrderId: ext2, skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5800) });
+    const pid = asPackageId(`pkg_${tc.tag}`);
+    await putMany(h.db, [
+      [COLLECTIONS.ORDERS, o1],
+      [COLLECTIONS.ORDERS, o2],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "douyin_online",
+        poolTarget: "live",
+        orderIds: [o1._id, o2._id],
+        externalOrderIds: [ext1, ext2],
+        itemsSnapshot: [snap, snap],
+        assignedWeaverId: w._id,
+        status: "ready_to_ship",
+        aftersaleState: "cancel_pickup_pending",
+        aftersaleOrderIds: [ext1, ext2],
+        ...(tc.orderAftersaleMap ? { orderAftersaleMap: tc.orderAftersaleMap } : {}),
+        ...(tc.pendingAftersaleOrderIds ? { pendingAftersaleOrderIds: tc.pendingAftersaleOrderIds } : {}),
+        ...(tc.confirmedRefundOrderIds ? { confirmedRefundOrderIds: tc.confirmedRefundOrderIds } : {}),
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: `YT_${tc.tag}` })],
+      [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", ext1), orderId: o1._id, packageId: pid, createdAt: T0 }],
+      [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", ext2), orderId: o2._id, packageId: pid, createdAt: T0 }],
+    ]);
+    const res = await confirmDouyinPickupCancelled(h.db, { packageId: pid, outcome: "cancelled", adminUserId: "usr_admin", nowUtcMs: T0 + 3000 });
+    assert.equal(res.package.status, tc.expectPkgStatus, tc.tag);
+    assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, o1._id))?.status, tc.expectOrd1Status, `${tc.tag} ord1`);
+    assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, o2._id))?.status, tc.expectOrd2Status, `${tc.tag} ord2`);
+  }
 });

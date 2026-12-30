@@ -13,6 +13,7 @@ export interface DomHelpersSnippetParams {
 export interface SharedAppRulesV1 {
   AFTERSALE_CLOSED_TEXT_STRIP_RE: RegExp;
   stripSyntheticOrderSlot: (id: string) => string;
+  VALID_PROVINCE_SHORT_CODES: ReadonlySet<string>;
 }
 
 export type GlobalWithSharedAppRules = typeof globalThis & Record<symbol, SharedAppRulesV1>;
@@ -98,7 +99,6 @@ export interface InPageDomHelpersRuntime {
   parseRe: (raw: string) => RegExp;
 }
 
-const VALID_PROVINCE_CODE_ALT = "SH|JS|ZJ|AH|BJ|TJ|HE|SX|NM|LN|JL|HL|SD|HA|CQ|SC|GZ|YN|XZ|SN|GS|QH|NX|XJ|FJ|JX|HB|HN|GD|GX|HI";
 const DEFAULT_DRAWER_SELECTOR =
   ".aurora-drawer-section, [class*='drawer-content'], [class*='drawer-wrapper'], [role='dialog']";
 const VC_DOM_SELECTOR =
@@ -194,7 +194,11 @@ const matchSkuExact = (txt, code) => {
 };
 const normCarrier = (raw, fallbackRaw = false) =>
   globalThis[Symbol.for("app.rules.v1")].matchKnownCarrierCode(raw) || (fallbackRaw ? String(raw || "").trim().toLowerCase() : "");
-const WEAVER_SHORT_CODE_RE = new RegExp("(?<![A-Z0-9])((?:" + ${JSON.stringify(VALID_PROVINCE_CODE_ALT)} + ")\\\\d{5}|WV-[A-Z0-9]{2,4}-\\\\d{3,4})(?![A-Z0-9])", "i");
+const getWeaverShortCodeRe = () => {
+  const codes = [...(globalThis[Symbol.for("app.rules.v1")]?.VALID_PROVINCE_SHORT_CODES || [])].filter((c) => /^[A-Z]{2}$/.test(c));
+  if (codes.length === 0) throw new Error("app.rules.v1 VALID_PROVINCE_SHORT_CODES missing");
+  return new RegExp("(?<![A-Z0-9])((?:" + codes.join("|") + ")\\\\d{5}|WV-[A-Z0-9]{2,4}-\\\\d{3,4})(?![A-Z0-9])", "i");
+};
 const SENDER_ALIAS_CUT_RE = /(?<!\\d)1[3-9]\\d(?:\\*{4}|\\d{4})\\d{4}(?!\\d)|(?:^|[\\s,，|｜/])(?:\\d{3,4}-\\d{7,8}|(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆)(?:省|市|壮族自治区|回族自治区|维吾尔自治区|自治区))/;
 const extractSenderAliasSegment = (text) => {
   const s = String(text ?? "").trim();
@@ -204,7 +208,7 @@ const extractSenderAliasSegment = (text) => {
 };
 const extractWeaverShortCode = (text) => {
   const seg = extractSenderAliasSegment(text);
-  return seg ? WEAVER_SHORT_CODE_RE.exec(seg.toUpperCase())?.[1] : undefined;
+  return seg ? getWeaverShortCodeRe().exec(seg.toUpperCase())?.[1] : undefined;
 };
 const matchesWeaverAddressOption = (optText, weaverNo) => {
   const clean = String(weaverNo ?? "").trim().toUpperCase();

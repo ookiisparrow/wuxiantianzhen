@@ -5,6 +5,7 @@ import path from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META } from "../packages/shared/src/contracts/cloudContracts.ts";
+import { VALID_PROVINCE_SHORT_CODES } from "../packages/shared/src/regions.ts";
 import { lineNumberAtOffset, parseJsTsAst, walkAst } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -555,10 +556,10 @@ export function buildSharedBrowserArtifacts() {
       .replace(/^\/\/[^\n]*$/gm, "")
       .replace(/^export\s+(?=(?:const|let|var|function|async\s+function)\b)/gm, ""),
   );
-  const inPageOrderSlotHelper = `const SYNTH_ORDER_SLOT_RE = ${synthChildSuffixRe};\nfunction stripSyntheticOrderSlot(id) {\n  return String(id ?? "").trim().replace(SYNTH_ORDER_SLOT_RE, "");\n}`;
+  const inPageOrderSlotHelper = `const VALID_PROVINCE_SHORT_CODES = new Set(${JSON.stringify([...VALID_PROVINCE_SHORT_CODES])});\nconst SYNTH_ORDER_SLOT_RE = ${synthChildSuffixRe};\nfunction stripSyntheticOrderSlot(id) {\n  return String(id ?? "").trim().replace(SYNTH_ORDER_SLOT_RE, "");\n}`;
   const inPageModuleBody = cleanStripped(`${strippedBody}\n${inPageOrderSlotHelper}`);
   const rulesVersion = crypto.createHash("sha256").update(inPageModuleBody).digest("hex").slice(0, 12);
-  const inPageBody = `(() => {\n  const _rk = Symbol.for("app.rules.v1");\n  const _rv = ${JSON.stringify(rulesVersion)};\n  if (globalThis[_rk] && globalThis[_rk].__version === _rv) return;\n  const _mod = (() => {\n${inPageModuleBody}\nreturn {\n  __version: _rv,\n  CST_OFFSET_MS,\n  toCstDate,\n  excelSerialToCstUtcMs,\n  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,\n  CANCELLED_DOUDIAN_TRACK_STATUSES,\n  AFTERSALE_CLOSED_TEXT_STRIP_RE,\n  matchKnownCarrierCode,\n  normalizeCarrierCodeRaw,\n  normalizeCarrierCode,\n  normalizeCarrierCodeForCsv,\n  inferCarrierCodeFromTrackingNo,\n  extractDoudianOrderTags,\n  isCorruptedExcelOrderId,\n  classifyDoudianAftersaleStage,\n  classifyAftersaleStatusText,\n  isClosedDoudianChildSkuItem,\n  hasActiveDoudianItemAftersale,\n  stripSyntheticOrderSlot,\n};\n  })();\n  try { Object.defineProperty(globalThis, _rk, { value: _mod, enumerable: false, configurable: true }); }\n  catch { globalThis[_rk] = _mod; }\n})();\n`;
+  const inPageBody = `(() => {\n  const _rk = Symbol.for("app.rules.v1");\n  const _rv = ${JSON.stringify(rulesVersion)};\n  if (globalThis[_rk] && globalThis[_rk].__version === _rv) return;\n  const _mod = (() => {\n${inPageModuleBody}\nreturn {\n  __version: _rv,\n  CST_OFFSET_MS,\n  toCstDate,\n  excelSerialToCstUtcMs,\n  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,\n  CANCELLED_DOUDIAN_TRACK_STATUSES,\n  VALID_PROVINCE_SHORT_CODES,\n  AFTERSALE_CLOSED_TEXT_STRIP_RE,\n  matchKnownCarrierCode,\n  normalizeCarrierCodeRaw,\n  normalizeCarrierCode,\n  normalizeCarrierCodeForCsv,\n  inferCarrierCodeFromTrackingNo,\n  extractDoudianOrderTags,\n  isCorruptedExcelOrderId,\n  classifyDoudianAftersaleStage,\n  classifyAftersaleStatusText,\n  isClosedDoudianChildSkuItem,\n  hasActiveDoudianItemAftersale,\n  stripSyntheticOrderSlot,\n};\n  })();\n  try { Object.defineProperty(globalThis, _rk, { value: _mod, enumerable: false, configurable: true }); }\n  catch { globalThis[_rk] = _mod; }\n})();\n`;
   assertNoUnboundIdentifiers(inPageBody, "packages/workstation/src/ego/sharedRulesSnippet.ts");
   const inPageTs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\nexport const SHARED_DOUDIAN_RULES_JS: string = ${JSON.stringify(inPageBody)};\n`;
   const readOnlyWeaverActions = Object.keys(CLOUD_ACTION_META)

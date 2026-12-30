@@ -274,7 +274,22 @@ export async function confirmDouyinPickupCancelled(
     if (!hasActiveAftersaleFreeze(fresh)) {
       throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹当前无进行中的售后冻结，禁止按退单取消收口");
     }
-    if (!(fresh.confirmedRefundOrderIds?.length) && Boolean(fresh.pendingAftersaleOrderIds?.length)) {
+    const confirmedSet = new Set<string>(
+      (fresh.confirmedRefundOrderIds ?? []).map((id) => id.trim()).filter(Boolean),
+    );
+    let hasPending = Boolean(fresh.pendingAftersaleOrderIds?.some((id) => id.trim().length > 0));
+    if (fresh.orderAftersaleMap && typeof fresh.orderAftersaleMap === "object" && !Array.isArray(fresh.orderAftersaleMap)) {
+      for (const [k, st] of Object.entries(fresh.orderAftersaleMap)) {
+        const id = k.trim();
+        if (!id) continue;
+        if (st === "confirmed") confirmedSet.add(id);
+        else if (st === "pending_review") hasPending = true;
+      }
+    }
+    if (confirmedSet.size === 0 && !hasPending && fresh.aftersaleState === "pending_review" && fresh.aftersaleOrderIds?.length) {
+      hasPending = true;
+    }
+    if (confirmedSet.size === 0 && hasPending) {
       await cancelPackageShipmentAndStickerTx(tx, fresh, now);
       const holdPatch = {
         bagQrCode: undefined,
@@ -284,7 +299,7 @@ export async function confirmDouyinPickupCancelled(
       };
       return transitionOrPatchPkgTx(tx, fresh, fresh.status === "manual_hold" ? undefined : "manual_hold", holdPatch, now, PKG_CAS_ERR);
     }
-    const targetRefundIds = fresh.confirmedRefundOrderIds?.length ? fresh.confirmedRefundOrderIds : (fresh.aftersaleOrderIds ?? []);
+    const targetRefundIds = confirmedSet.size > 0 ? [...confirmedSet] : (fresh.aftersaleOrderIds ?? []);
     const aftersaleExtSet = new Set(targetRefundIds.map((s) => s.trim()).filter(Boolean));
     const refundedOrderIds = fresh.orderIds.filter((oid) => {
       const extId = orderMap.get(oid)?.externalOrderId?.trim(), idx = extId ? extIdxMap.get(extId) : undefined;

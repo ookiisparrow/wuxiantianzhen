@@ -37,5 +37,7 @@ export type {
   StrictDouyinParcelMapResult,
   StrictDouyinBillMapResult,
   ParsedClosedRefundEntry,
+  DouyinCsvFatalWarningCode,
+  DouyinCsvFatalWarning,
   ParsedDouyinCsvBundle,
 } from "@wxtz/shared";
