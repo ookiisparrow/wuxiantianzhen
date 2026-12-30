@@ -7,6 +7,7 @@ import {
   HOUR_MS,
   MINUTE_MS,
   asFen,
+  asNotificationId,
   asOrderId,
   asPackageId,
   asPhotoReviewId,
@@ -324,9 +325,8 @@ test("BP10-04.4: cloud persistent outbound blast breaker enforces 15m/24h count 
   assert.equal(asPackageId("pkg_kd_blast"), kdPkg._id);
 });
 
-test("BP11-04 (#154 F02/F03): in-tx sendDedupAdminUrgentSms preserves inner blast budget check and sub-threshold DB IO errors log structured warn", async () => {
-  // F02: inside db.transaction(), consumeOutboundBlastBudget is skipped by sendDedupAdminUrgentSms,
-  // so it MUST NOT wrap sendUrgentSms in runWithOutboundBlastChecked("urgent_sms", ...).
+test("BP11-04 (#154 F02/F03, BP14-D10): sendDedupAdminUrgentSms forbids TxDbAdapter, enforces non-tx blast budget, and sub-threshold DB IO errors log structured warn", async () => {
+  // F02 / BP14-D10: sendDedupAdminUrgentSms requires DbAdapter (compile-time) and rejects isTransaction=true (runtime).
   const db = new InMemoryDb();
   const innerDedupedResults: boolean[] = [];
   let sentCount = 0;
@@ -338,24 +338,33 @@ test("BP11-04 (#154 F02/F03): in-tx sendDedupAdminUrgentSms preserves inner blas
       return { delivered: true, messageId: `msg_${sentCount}` };
     },
   };
-  for (let i = 0; i < DEFAULT_OUTBOUND_BLAST_RULES.urgent_sms.maxCount15m; i++) {
-    const ok = await db.transaction((tx) =>
+  await assert.rejects(
+    () => db.transaction((tx) =>
+      // @ts-expect-error sendDedupAdminUrgentSms requires DbAdapter and forbids TxDbAdapter
       sendDedupAdminUrgentSms(tx, {
-        dedupId: `tx_sms_${i}`, scene: "tx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
+        dedupId: "tx_sms_forbidden", scene: "tx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
       }),
-    );
+    ),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  assert.equal(sentCount, 0);
+  assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("tx_sms_forbidden")), null);
+
+  for (let i = 0; i < DEFAULT_OUTBOUND_BLAST_RULES.urgent_sms.maxCount15m; i++) {
+    const ok = await sendDedupAdminUrgentSms(db, {
+      dedupId: `nontx_sms_${i}`, scene: "nontx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
+    });
     assert.equal(ok, true);
   }
   assert.equal(innerDedupedResults.length, 10);
-  assert.ok(innerDedupedResults.every((d) => d === false), "in-tx SMS must not suppress inner outbound blast budget check");
+  assert.ok(innerDedupedResults.every((d) => d === true), "non-tx SMS must guard inner sendUrgentSms via runWithOutboundBlastChecked to avoid double counting");
 
-  const blocked11th = await db.transaction((tx) =>
-    sendDedupAdminUrgentSms(tx, {
-      dedupId: "tx_sms_11", scene: "tx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
-    }),
-  );
-  assert.equal(blocked11th, false, "11th in-tx SMS must be blocked by inner blast breaker");
+  const blocked11th = await sendDedupAdminUrgentSms(db, {
+    dedupId: "nontx_sms_11", scene: "nontx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
+  });
+  assert.equal(blocked11th, false, "11th non-tx SMS must be blocked by outer blast breaker");
   assert.equal(sentCount, 10);
+  assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("nontx_sms_11")), null);
 
   // F03: sub-threshold systemic DB IO errors (1..threshold-1) emit structured console.warn
   const warns: string[] = [];
@@ -741,3 +750,146 @@ test("BP14-D5.4 (/interrogate): preserves faultTracker on TxAbortSentinel & alre
   assert.equal(puRes.scheduledCount, 2);
   assert.equal(puRes.errors.length, 1);
 });
+
+test("BP14-D10: recordBlastDeadLetterAndAlert atomically increments retryCount under concurrent blast trips, preserves mismatched scene, recovers invalid retryCount, and never masks OUTBOUND_BLAST_BREAKER_OPEN", async () => {
+  const seedOpen = async (db: InMemoryDb) => {
+    for (let i = 0; i < DEFAULT_OUTBOUND_BLAST_RULES.wx_refund_auto.maxCount15m; i++) {
+      await consumeOutboundBlastBudget(db, { channel: "wx_refund_auto", amountFen: 100, dedupKey: `seed_${i}`, nowUtcMs: T0 });
+    }
+  };
+  const isBlastOpen = (r: PromiseSettledResult<unknown>) =>
+    r.status === "rejected" && r.reason instanceof AppError && r.reason.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN;
+
+  // 1) Existing DLQ record + 5 concurrent trips must yield retryCount=6 (no lost update)
+  const dbWarm = new InMemoryDb();
+  await seedOpen(dbWarm);
+  await assert.rejects(
+    () => consumeOutboundBlastBudget(dbWarm, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "race_warm", nowUtcMs: T0 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+  );
+  const warmDlqId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_race_warm");
+  assert.equal((await dbWarm.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, warmDlqId))?.payload?.retryCount, 1);
+  const warmRes = await Promise.allSettled(
+    Array.from({ length: 5 }, () =>
+      consumeOutboundBlastBudget(dbWarm, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "race_warm", nowUtcMs: T0 }),
+    ),
+  );
+  assert.ok(warmRes.every(isBlastOpen));
+  assert.equal((await dbWarm.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, warmDlqId))?.payload?.retryCount, 6);
+
+  // 2) Cold start (missing DLQ doc) + deterministic barrier forcing all 5 callers past atomicUpdate -> null before insert
+  const dbCold = new InMemoryDb();
+  await seedOpen(dbCold);
+  const coldDlqId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_race_cold");
+  const origColdAu = dbCold.atomicUpdate.bind(dbCold);
+  let nullHits = 0;
+  let releaseColdBarrier!: () => void;
+  const coldBarrier = new Promise<void>((r) => { releaseColdBarrier = r; });
+  dbCold.atomicUpdate = (async (
+    col: Parameters<typeof dbCold.atomicUpdate>[0],
+    id: Parameters<typeof dbCold.atomicUpdate>[1],
+    guard: Parameters<typeof dbCold.atomicUpdate>[2],
+    mutate: Parameters<typeof dbCold.atomicUpdate>[3],
+  ) => {
+    const res = await origColdAu(col, id, guard, mutate);
+    if (col === COLLECTIONS.NOTIFICATIONS && id === coldDlqId && !res.doc && nullHits < 5) {
+      nullHits++;
+      if (nullHits === 5) releaseColdBarrier();
+      await coldBarrier;
+    }
+    return res;
+  }) as typeof dbCold.atomicUpdate;
+  const coldRes = await Promise.allSettled(
+    Array.from({ length: 5 }, () =>
+      consumeOutboundBlastBudget(dbCold, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "race_cold", nowUtcMs: T0 }),
+    ),
+  );
+  assert.ok(coldRes.every(isBlastOpen));
+  assert.equal(nullHits, 5);
+  assert.equal((await dbCold.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, coldDlqId))?.payload?.retryCount, 5);
+
+  // 3) Existing non-DLQ doc occupying dlqId is preserved without retry spin or overwrite
+  const dbMismatch = new InMemoryDb();
+  await seedOpen(dbMismatch);
+  const mismatchId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_scene_conflict");
+  await dbMismatch.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: mismatchId, userId: "usr_admin", channel: "system_alert", scene: "daily_due_and_stock_alert", status: "sent",
+    payload: { keep: true }, createdAt: T0 - 1000, updatedAt: T0 - 1000,
+  });
+  let mismatchAuCalls = 0;
+  const origMmAu = dbMismatch.atomicUpdate.bind(dbMismatch);
+  dbMismatch.atomicUpdate = (async (
+    col: Parameters<typeof dbMismatch.atomicUpdate>[0],
+    id: Parameters<typeof dbMismatch.atomicUpdate>[1],
+    guard: Parameters<typeof dbMismatch.atomicUpdate>[2],
+    mutate: Parameters<typeof dbMismatch.atomicUpdate>[3],
+  ) => {
+    if (col === COLLECTIONS.NOTIFICATIONS && id === mismatchId) mismatchAuCalls++;
+    return origMmAu(col, id, guard, mutate);
+  }) as typeof dbMismatch.atomicUpdate;
+  await assert.rejects(
+    () => consumeOutboundBlastBudget(dbMismatch, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "scene_conflict", nowUtcMs: T0 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+  );
+  assert.equal(mismatchAuCalls, 1);
+  const mmDoc = await dbMismatch.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, mismatchId);
+  assert.equal(mmDoc?.scene, "daily_due_and_stock_alert");
+  assert.equal(mmDoc?.status, "sent");
+  assert.equal(mmDoc?.payload?.keep, true);
+
+  // 4) Corrupted non-positive / non-integer retryCount recovers from baseline 1 -> 2
+  const dbBad = new InMemoryDb();
+  await seedOpen(dbBad);
+  const badId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_bad_retry");
+  await dbBad.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: badId, userId: "usr_admin", channel: "system_alert", scene: "dlq_external_call", status: "sent",
+    payload: { retryCount: 0 }, createdAt: T0 - 1000, updatedAt: T0 - 1000,
+  });
+  await assert.rejects(
+    () => consumeOutboundBlastBudget(dbBad, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "bad_retry", nowUtcMs: T0 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+  );
+  const badAfter = await dbBad.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, badId);
+  assert.equal(badAfter?.status, "queued");
+  assert.equal(badAfter?.payload?.retryCount, 2);
+
+  // 5) Exhausted DLQ retry loop logs outboundBlast.recordDlqFailed and still throws OUTBOUND_BLAST_BREAKER_OPEN
+  const dbEx = new InMemoryDb();
+  await seedOpen(dbEx);
+  const exId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_exhaust_dlq");
+  let exAuCalls = 0;
+  const origExAu = dbEx.atomicUpdate.bind(dbEx);
+  const origExInsert = dbEx.insert.bind(dbEx);
+  dbEx.atomicUpdate = (async (
+    col: Parameters<typeof dbEx.atomicUpdate>[0],
+    id: Parameters<typeof dbEx.atomicUpdate>[1],
+    guard: Parameters<typeof dbEx.atomicUpdate>[2],
+    mutate: Parameters<typeof dbEx.atomicUpdate>[3],
+  ) => {
+    if (col === COLLECTIONS.NOTIFICATIONS && id === exId) {
+      exAuCalls++;
+      return { updated: false, doc: null };
+    }
+    return origExAu(col, id, guard, mutate);
+  }) as typeof dbEx.atomicUpdate;
+  dbEx.insert = (async (col: Parameters<typeof dbEx.insert>[0], doc: Parameters<typeof dbEx.insert>[1]) => {
+    if (col === COLLECTIONS.NOTIFICATIONS && (doc as { _id?: string })._id === exId) {
+      return { inserted: false };
+    }
+    return origExInsert(col, doc);
+  }) as typeof dbEx.insert;
+  const errLogs: string[] = [];
+  const prevErr = console.error;
+  console.error = (...args: unknown[]) => { errLogs.push(args.map(String).join(" ")); };
+  try {
+    await assert.rejects(
+      () => consumeOutboundBlastBudget(dbEx, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "exhaust_dlq", nowUtcMs: T0 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+    );
+  } finally {
+    console.error = prevErr;
+  }
+  assert.equal(exAuCalls, 8);
+  assert.ok(errLogs.some((l) => l.includes("outboundBlast.recordDlqFailed") && l.includes(exId)));
+});
+
