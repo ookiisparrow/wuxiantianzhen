@@ -969,9 +969,12 @@
       "id": "BP14-F5",
       "title": "收窄 10 处裸 string 状态字段为既有字面量联合",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": 9,
+      "cloudBundleBytes": 1002632,
+      "note": "Refs #298. Converted CANONICAL_WEBHOOK_STATES to as const tuple in kuaidi100.ts with exported Kuaidi100WebhookState (narrowing NormalizedKuaidi100Webhook.state, SPECIAL_STATUS_TO_STATE, POLL_LAST_RESULT_STATE_MAP, FREIGHT_BEARING_STATES, and using CANONICAL_WEBHOOK_STATES.find without cast). Hard-narrowed doudian/types.ts DoudianDispatchGroupItem.doudianAddrSyncState, packages[].shipmentStatus, DoudianAddressTodoItem.doudianAddrSyncState (dropping | string), and OrderFulfillmentCard.shipmentStatus; narrowed OrderFulfillmentCard.packageStatus to OrderPackageStatus | \"refunded\" for out-of-scope cdpDispatchWaveOps.ts:58 and 2 workstation tests. Narrowed adminContracts.ts:92 (ShipmentStatus | \"\"), channelPort.ts:86 (DispatchWaveBlockKind), and workstationPulseService.ts:22 (WorkstationIncidentWebhookKind) keeping | (string & {}) for out-of-scope adminConsoleService.ts:177 (owned by sibling BP14-D6), dispatchWriter.ts:101,107, and systemOpsService.ts:36,327,331; follow-up tracked in #298. exactOptionalPropertyTypes untouched. Added BP14-F5 regression & closed-union type test in bp10_05_protocol_epoch_and_contract_gate.test.ts. netProdLines=+9 (+25/-16); dist/cloud/wxtz-api=1,002,632 B (+5 B vs 1,002,627 B; smoke:cloud ok, coldStartMs=1.06); check:contract-compat 133->133 actions, ts7Res=133, 0 breaking changes.",
       "dependsOn": [
         "BP14-C6"
       ],

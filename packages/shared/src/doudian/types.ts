@@ -1,9 +1,12 @@
+import type { DoudianAddrSyncState } from "../schemas.ts";
+import type { OrderPackageStatus, ShipmentStatus } from "../status.ts";
+
 export interface ExpectedSenderAddress {
   province: string; city: string; district?: string; detail?: string; contactPhoneLast4?: string;
 }
 
 export interface DoudianDispatchGroupItem {
-  weaverId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string; doudianAddrSyncState: string;
+  weaverId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string; doudianAddrSyncState: DoudianAddrSyncState;
   blockedReason?: "dirty_addr_changed" | "not_synced"; blockedCarriers?: string[];
   expectedSenderAddress?: ExpectedSenderAddress;
   preferJdUrgentRelay?: boolean; earliestDeadlineAt?: number;
@@ -12,7 +15,7 @@ export interface DoudianDispatchGroupItem {
   commaOrderIds: string; unscheduledCommaOrderIds?: string;
   packages: Array<{
     packageId: string; externalOrderIds: string[]; parentExternalOrderIds?: string[]; bagQrCode?: string; skuSummary: string; buyerCity: string;
-    trackingNo?: string; shipmentStatus?: string; dispatchEligibleAt?: number; expectedPickupText?: string;
+    trackingNo?: string; shipmentStatus?: ShipmentStatus; dispatchEligibleAt?: number; expectedPickupText?: string;
     preferJdUrgentRelay?: boolean; excludedCarriers?: string[]; promisedShipDeadlineAt?: number;
     buyerNote?: string; doudianRiskTags?: string[];
   }>;
@@ -20,16 +23,16 @@ export interface DoudianDispatchGroupItem {
 
 export interface DoudianAddressTodoItem {
   userId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string;
-  doudianAddrSyncState: "pending_sync" | "dirty_addr_changed" | "cold_evicted" | string; smartFillLine: string;
+  doudianAddrSyncState: DoudianAddrSyncState; smartFillLine: string;
   address?: { contactName: string; contactPhone: string; province: string; city: string; district: string; detail: string };
 }
 
 export interface OrderFulfillmentCard {
   found: boolean; externalOrderId: string; matchedExternalOrderId?: string; matchedBy?: "direct" | "parent";
   resaleDedup?: boolean; ambiguousIndexReason?: string;
-  packageId?: string; packageStatus?: string; weaverNo?: string; weaverRegion?: string; safeProofText?: string;
+  packageId?: string; packageStatus?: OrderPackageStatus | "refunded"; weaverNo?: string; weaverRegion?: string; safeProofText?: string;
   startedMakingAt?: number; isMakingOrPast?: boolean; skuSummary?: string; bagQrCode?: string;
-  trackingNo?: string; carrierCode?: string; shipmentStatus?: string; pickedUpAt?: number; signedAt?: number;
+  trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentStatus; pickedUpAt?: number; signedAt?: number;
   sealedPhotoFileId?: string; qcPhotos?: { frontOnScaleCard: string; sidePlumpness: string }; anomalyTypes?: string[];
 }
 

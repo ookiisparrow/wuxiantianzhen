@@ -89,7 +89,7 @@ export interface AdminOverviewAftersaleCaseView {
   weaverName: string;
   trackingNo: string;
   carrierCode: string;
-  shipmentStatus: string;
+  shipmentStatus: ShipmentStatus | "" | (string & {});
   courierName: string;
   courierPhone: string;
   stationPhone: string;

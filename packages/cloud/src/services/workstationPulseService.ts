@@ -15,11 +15,12 @@ async function resolveAdminAlertPhone(db: Db) {
   const readVal = (k: string) => readConfigValue<unknown>(finCfg, k, undefined);
   return trimmedStr(readVal("reconcileAlertPhone") ?? readVal("taxAlertPhone") ?? process.env.WXTZ_ALERT_PHONE);
 }
+export type WorkstationIncidentWebhookKind = "heartbeat_never_seen" | "critical_halt" | "risk_pause_prolonged" | "heartbeat_stale";
 export interface WorkstationIncidentAlertSpec {
   ctx: { db: Db; ports: Pick<ExternalPorts, "notify"> }; now: number; hb: P; anchorAt: number;
   incidentKey: string; legacyField: string; smsField: string; webhookField: string; smsLastField: string; webhookLastField: string;
   alertIdPrefix: string; alertScene: string; smsScene: string; smsTemplateCode: string; smsParams: Record<string, string>;
-  webhookKind: string; webhookTitle: string; webhookMessage: string; shopId: string; alertPayload: P;
+  webhookKind: WorkstationIncidentWebhookKind | (string & {}); webhookTitle: string; webhookMessage: string; shopId: string; alertPayload: P;
 }
 export async function deliverWorkstationIncidentAlert(spec: WorkstationIncidentAlertSpec) {
   const { ctx, now, hb, anchorAt } = spec;
