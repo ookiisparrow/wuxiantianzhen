@@ -994,9 +994,11 @@
       "id": "BP14-F6",
       "title": "统一云产物硬顶口径至 990 KiB 单一真源",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": 4,
+      "cloudBundleBytes": 931738,
       "dependsOn": [
         "BP14-A3",
         "BP14-F3"
@@ -1016,7 +1018,8 @@
       "branch": "fix/bp14-f6-unify-cloud-bundle-cap",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F6",
-      "acceptanceSummary": "对应 D1-01（HD-D1-01 已拍板统一 990 KiB，BP13-02a/02b 已合入）：在 BP14-A3（-3,723 B 将余量恢复至 15.50 KiB）完成后，由 scripts/build-cloud.mjs 导出单一真源 CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024 并同步 pr00:747、planner.py:11,1355,1363 文案及 docs/blueprints/README.md；禁止长期保留 1536 KiB 盲区。"
+      "acceptanceSummary": "对应 D1-01（HD-D1-01 已拍板统一 990 KiB，BP13-02a/02b 已合入）：在 BP14-A3（-3,723 B 将余量恢复至 15.50 KiB）完成后，由 scripts/build-cloud.mjs 导出单一真源 CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024 并同步 pr00:747、planner.py:11,1355,1363 文案及 docs/blueprints/README.md；禁止长期保留 1536 KiB 盲区。",
+      "note": "Exported CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024 (1,013,760 B) from scripts/build-cloud.mjs (+build-cloud.d.mts) as single source of truth, reused it as maxBytes and error message, and enabled esbuild charset: 'utf8' for Node 20.19+ ESM (.mjs) to drop non-ASCII \\uXXXX escaping bloat (-70,889 B / -69.23 KiB: 1,002,627 B -> 931,738 B / 909.90 KiB, headroom vs 990 KiB = 82,022 B / 80.10 KiB >> 15 KiB, eagerColdStartBytes=329,991 B, glueBytes=19,525 B). Updated pr00_role_baseline_and_build.test.ts to import CLOUD_BUNDLE_HARD_CAP_BYTES and assert equality to 990 * 1024. Updated planner.py:12 to 990 * 1024 and line 1368 reason text to interpolate CLOUD_BUNDLE_HARD_CAP_BYTES // 1024. Updated docs/blueprints/README.md:43 to 990 KiB. Adjusted 22 mock cloudBundleBytes fixtures in test_planner.py to 900 * 1024 and test_cli.py:330 to 921600, and added parity check against build-cloud.mjs export, '/ 990 KiB' message check, and 1,002,627 B witness brake check in test_planner.py. netProdLines=4 (build-cloud.mjs +3, build-cloud.d.mts +1, planner.py 0); build:cloud (coldStartMs=99.53ms) and smoke:cloud ok (mjsCount=22, collections=30, coldStartMs=0.94ms); pr00 (3/3), core+pr31 (9/9), test:blueprint (65/65) PASS."
     }
   ]
 }

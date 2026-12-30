@@ -281,14 +281,14 @@ class TestEvaluateBrakes(unittest.TestCase):
         res = planner.evaluate_brakes(
             manifest=self.manifest,
             open_prs=[],
-            completed_receipts=[{"cardId": "A", "status": "merged", "netProdLines": -5, "cloudBundleBytes": 1500 * 1024}],
+            completed_receipts=[{"cardId": "A", "status": "merged", "netProdLines": -5, "cloudBundleBytes": 900 * 1024}],
             card_attempts={"A": 1},
             next_cards=[_make_card("C")],
             last_receipt={
                 "cardId": "A",
                 "status": "merged",
                 "netProdLines": -5,
-                "cloudBundleBytes": 1500 * 1024,
+                "cloudBundleBytes": 900 * 1024,
                 "changedFiles": [
                     "packages/cloud/src/runtime/routes/reviewer.ts",
                     "packages/cloud/src/runtime/projection.ts",
@@ -310,7 +310,7 @@ class TestEvaluateBrakes(unittest.TestCase):
             "prNumber": 113,
             "prUrl": "https://github.com/example/pull/113",
             "netProdLines": -52,
-            "cloudBundleBytes": 1500 * 1024,
+            "cloudBundleBytes": 900 * 1024,
             "changedFiles": [
                 "packages/cloud/src/runtime/routes/reviewer.ts",
                 "packages/cloud/src/runtime/adminJwt.ts",
@@ -357,7 +357,7 @@ class TestEvaluateBrakes(unittest.TestCase):
             "cardId": "C_FORMAL",
             "status": "merged",
             "netProdLines": -2,
-            "cloudBundleBytes": 1500 * 1024,
+            "cloudBundleBytes": 900 * 1024,
             "changedFiles": [
                 "packages/cloud/src/services/douyinCsv.ts",
                 "formal/order-split-stock/OrderSplitStock.tla",
@@ -446,6 +446,26 @@ class TestEvaluateBrakes(unittest.TestCase):
         self.assertEqual(r3["code"], "CARD_RETRY_EXHAUSTED")
 
     def test_brake_cloud_bundle_headroom_low(self) -> None:
+        import subprocess
+
+        exported_cap = int(
+            subprocess.run(
+                [
+                    str(REPO_ROOT / "scripts" / "with-node.sh"),
+                    "node",
+                    "--input-type=module",
+                    "-e",
+                    "import { CLOUD_BUNDLE_HARD_CAP_BYTES } from './scripts/build-cloud.mjs'; console.log(CLOUD_BUNDLE_HARD_CAP_BYTES);",
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+        self.assertEqual(planner.CLOUD_BUNDLE_HARD_CAP_BYTES, exported_cap)
+        self.assertEqual(planner.CLOUD_BUNDLE_HARD_CAP_BYTES, 990 * 1024)
+
         min_bytes = self.manifest["brakes"]["minCloudBundleHeadroomKiB"] * 1024
         low = planner.evaluate_brakes(
             manifest=self.manifest,
@@ -460,6 +480,23 @@ class TestEvaluateBrakes(unittest.TestCase):
         )
         self.assertTrue(low["stop"])
         self.assertEqual(low["code"], "CLOUD_BUNDLE_HEADROOM_LOW")
+        self.assertIn("/ 990 KiB", low["reason"])
+        self.assertNotIn("1536", low["reason"])
+
+        witness = planner.evaluate_brakes(
+            manifest=self.manifest,
+            open_prs=[],
+            completed_receipts=[],
+            card_attempts={"A": 1},
+            last_receipt={
+                "cardId": "A",
+                "status": "merged",
+                "cloudBundleBytes": 1_002_627,
+            },
+        )
+        self.assertTrue(witness["stop"])
+        self.assertEqual(witness["code"], "CLOUD_BUNDLE_HEADROOM_LOW")
+        self.assertIn("/ 990 KiB", witness["reason"])
 
         ok = planner.evaluate_brakes(
             manifest=self.manifest,
@@ -625,7 +662,7 @@ class TestPromptAndTsv(unittest.TestCase):
                     "status": "merged",
                     "prNumber": 106,
                     "netProdLines": -4,
-                    "cloudBundleBytes": 1536000,
+                    "cloudBundleBytes": 900 * 1024,
                 },
             )
             lines = tsv.read_text(encoding="utf-8").splitlines()
@@ -640,7 +677,7 @@ class TestPromptAndTsv(unittest.TestCase):
         m = _make_manifest([_make_card("PR-20c", status="done"), card_b])
         drift_text = planner.format_ketchup_summary(
             m,
-            [{"cardId": "PR-20c", "status": "merged", "prNumber": 113, "mergedSha": "33098ea", "netProdLines": -52, "cloudBundleBytes": 1564550}],
+            [{"cardId": "PR-20c", "status": "merged", "prNumber": 113, "mergedSha": "33098ea", "netProdLines": -52, "cloudBundleBytes": 900 * 1024}],
             {
                 "stop": True,
                 "code": "SCOPE_DRIFT_EXCEEDED",
@@ -702,7 +739,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                         "prNumber": 201,
                         "mergedSha": "aaaa111",
                         "netProdLines": -10,
-                        "cloudBundleBytes": 1500 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                         "changedFiles": ["packages/cloud/src/unrelated.ts"],
                     },
                     {
@@ -711,7 +748,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                         "prNumber": 202,
                         "mergedSha": "bbbb222",
                         "netProdLines": -2,
-                        "cloudBundleBytes": 1500 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                         "changedFiles": ["packages/workstation/src/b.ts"],
                     },
                 ],
@@ -793,7 +830,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                     "headSha": "1111111",
                     "mergedSha": "aaaa111",
                     "netProdLines": -3,
-                    "cloudBundleBytes": 1500 * 1024,
+                    "cloudBundleBytes": 900 * 1024,
                     "summary": "A done",
                 }
             if role.startswith("B "):
@@ -805,7 +842,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                     "headSha": "2222222",
                     "mergedSha": "bbbb222",
                     "netProdLines": -1,
-                    "cloudBundleBytes": 1500 * 1024,
+                    "cloudBundleBytes": 900 * 1024,
                     "summary": "B done",
                 }
             if role == "Verify PR #301":
@@ -900,7 +937,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                     "headSha": "1111111",
                     "mergedSha": "aaaa111",
                     "netProdLines": -1,
-                    "cloudBundleBytes": 1500 * 1024,
+                    "cloudBundleBytes": 900 * 1024,
                     "summary": "merged but forgot manifest flip",
                 }
             if role.startswith("Verify PR #"):
@@ -1008,7 +1045,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                     "headSha": "1111111",
                     "mergedSha": "aaaa111",
                     "netProdLines": 0,
-                    "cloudBundleBytes": 1480 * 1024,
+                    "cloudBundleBytes": 900 * 1024,
                     "summary": "A done",
                 }
             if role == "Verify PR #501":
@@ -1139,7 +1176,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                         "prNumber": 601,
                         "mergedSha": "aaaa111",
                         "netProdLines": 5,
-                        "cloudBundleBytes": 1000 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                     },
                     {
                         "cardId": "B",
@@ -1181,7 +1218,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                         "prNumber": 602,
                         "mergedSha": "cccc333",
                         "netProdLines": 3,
-                        "cloudBundleBytes": 1000 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                     }
                 ],
                 completed_receipts=[],
@@ -1205,7 +1242,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                         "prNumber": 603,
                         "mergedSha": "dddd444",
                         "netProdLines": 40,
-                        "cloudBundleBytes": 1000 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                     }
                 ],
                 completed_receipts=[],
@@ -1380,7 +1417,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                         "headSha": "cccc333",
                         "mergedSha": "bbbb222",
                         "netProdLines": -2,
-                        "cloudBundleBytes": 1000 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                         "changedFiles": ["packages/cloud/src/services/a.ts"],
                         "summary": "merged owned PR",
                     }
@@ -1451,7 +1488,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                         "headSha": "eeee555",
                         "mergedSha": "dddd444",
                         "netProdLines": -1,
-                        "cloudBundleBytes": 1000 * 1024,
+                        "cloudBundleBytes": 900 * 1024,
                         "changedFiles": ["packages/cloud/src/services/a.ts"],
                         "summary": "repaired and merged",
                     }
@@ -1583,7 +1620,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                     "headSha": "1111111",
                     "mergedSha": f"bbb{merged_count:04d}",
                     "netProdLines": 5,
-                    "cloudBundleBytes": 1000 * 1024,
+                    "cloudBundleBytes": 900 * 1024,
                     "changedFiles": [f"packages/cloud/src/services/{cid.lower()}.ts"],
                     "summary": "merged +5",
                 }
@@ -1704,7 +1741,7 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             "prUrl": "https://example/171",
             "mergedSha": "9bdf1a5",
             "netProdLines": 611,
-            "cloudBundleBytes": 1023850,
+            "cloudBundleBytes": 900 * 1024,
             "changedFiles": ["packages/cloud/src/services/c2.ts"],
             "summary": "final card merged",
         }
@@ -2109,21 +2146,21 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
                 state["sha"] = "shaA111"
                 return {
                     "cardId": "A", "status": "merged", "prNumber": 11, "prUrl": "https://example/11",
-                    "headSha": "h11", "mergedSha": "shaA111", "netProdLines": 5, "cloudBundleBytes": 1000000, "summary": "A",
+                    "headSha": "h11", "mergedSha": "shaA111", "netProdLines": 5, "cloudBundleBytes": 900 * 1024, "summary": "A",
                 }
             if role.startswith("B "):
                 state["done"].add("B")
                 state["sha"] = "shaB222"
                 return {
                     "cardId": "B", "status": "merged", "prNumber": 12, "prUrl": "https://example/12",
-                    "headSha": "h12", "mergedSha": "shaB222", "netProdLines": 0, "cloudBundleBytes": 1000000, "summary": "B",
+                    "headSha": "h12", "mergedSha": "shaB222", "netProdLines": 0, "cloudBundleBytes": 900 * 1024, "summary": "B",
                 }
             if role.startswith("C "):
                 state["done"].add("C")
                 state["sha"] = "shaC333"
                 return {
                     "cardId": "C", "status": "merged", "prNumber": 13, "prUrl": "https://example/13",
-                    "headSha": "h13", "mergedSha": "shaC333", "netProdLines": 5, "cloudBundleBytes": 1000000, "summary": "C",
+                    "headSha": "h13", "mergedSha": "shaC333", "netProdLines": 5, "cloudBundleBytes": 900 * 1024, "summary": "C",
                 }
             if role == "Verify PR #11":
                 return {"verified": True, "prState": "MERGED", "mergeCommitSha": "shaA111", "originMainSha": "shaA111", "changedFiles": ["packages/cloud/src/a.ts"], "reason": "ok"}
