@@ -30,6 +30,31 @@ export type CloudDatabaseLike = WxCloudDatabase | TcbCloudDatabase;
 const FORBIDDEN_WRITE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const TCB_ESCAPED_CODE_KEY = "__wxtz_code";
 const CLOUD_IN_CHUNK_LIMIT = 200;
+const compareWithIdTieBreak = (a: BaseDoc, b: BaseDoc, orderBy: NonNullable<DbFindWhereOptions["orderBy"]>): number => {
+  const cmp = compareByOrderField(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, orderBy);
+  if (cmp !== 0 || orderBy.field === "_id") return cmp;
+  return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
+};
+function buildStrictAfterExpr(
+  rawCond: DbFilter[string],
+  dir: "asc" | "desc",
+  curVal: number,
+  cmd: WxCloudCommand,
+): { ok: true; expr: unknown } | { ok: false; reason: "done" | "unsupported" } {
+  if (typeof rawCond === "string" || typeof rawCond === "number" || typeof rawCond === "boolean") return { ok: false, reason: "done" };
+  const r = (rawCond && typeof rawCond === "object" && !("$in" in rawCond) ? rawCond : {}) as DbRangeCondition;
+  if (dir === "asc" && ((r.$lt !== undefined && curVal >= r.$lt) || (r.$lte !== undefined && curVal >= r.$lte))) return { ok: false, reason: "done" };
+  if (dir === "desc" && ((r.$gt !== undefined && curVal <= r.$gt) || (r.$gte !== undefined && curVal <= r.$gte))) return { ok: false, reason: "done" };
+  const exprs: WxCloudCommandExpr[] = dir === "asc"
+    ? [cmd.gt(r.$gt !== undefined && r.$gt > curVal ? r.$gt : curVal), ...(r.$lt !== undefined ? [cmd.lt(r.$lt)] : []), ...(r.$lte !== undefined ? [cmd.lte(r.$lte)] : [])]
+    : [...(r.$gt !== undefined ? [cmd.gt(r.$gt)] : []), ...(r.$gte !== undefined ? [cmd.gte(r.$gte)] : []), cmd.lt(r.$lt !== undefined && r.$lt < curVal ? r.$lt : curVal)];
+  if (exprs.length === 1) return { ok: true, expr: exprs[0] };
+  if (typeof cmd.and === "function") return { ok: true, expr: cmd.and(...exprs) };
+  if (exprs.every((e, i) => i === exprs.length - 1 || typeof e.and === "function")) {
+    return { ok: true, expr: exprs.reduce((acc, cur) => acc.and!(cur)) };
+  }
+  return { ok: false, reason: "unsupported" };
+}
 function sanitizeForCloudWrite(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(sanitizeForCloudWrite);
@@ -343,20 +368,26 @@ export class WxCloudDbAdapter implements DbAdapter {
     }
     return out;
   }
-  private async paginateWhere<T extends BaseDoc>(col: CollectionName, whereQuery: Record<string, unknown>, predicate?: (doc: T) => boolean, options?: DbFindWhereOptions, hasClientRefine = false): Promise<T[]> {
+  private async paginateWhere<T extends BaseDoc>(col: CollectionName, whereQuery: Record<string, unknown>, predicate?: (doc: T) => boolean, options?: DbFindWhereOptions, hasClientRefine = false, effectiveFilter?: DbFilter): Promise<T[]> {
     const limit = options?.limit !== undefined && Number.isFinite(options.limit) ? Math.max(0, Math.floor(options.limit)) : undefined;
     if (limit === 0) return [];
     const out: T[] = [], pageSize = this.sdkFlavor === "tcb" ? 500 : 100;
     let baseQuery = this.db.collection(col).where(whereQuery);
     const hasNativeOrderBy = typeof baseQuery.orderBy === "function", canShortCircuit = limit !== undefined && (!options?.orderBy || hasNativeOrderBy), cmd = this.db.command;
-    const collectBatch = (batch: unknown[]): { hitLimit: boolean; pageLastId?: string } => {
+    const collectBatch = (batch: unknown[], visited?: Set<string>): { hitLimit: boolean; pageLastId?: string; pageLastVal?: unknown } => {
       let pageLastId: string | undefined;
+      let pageLastVal: unknown;
       for (const raw of batch) {
         const doc = (raw && typeof raw === "object" ? normalizeLegacyCloudDoc(col, decodeTcbDoc(raw as Record<string, unknown>)) : raw) as T;
         if (typeof doc?._id === "string") pageLastId = doc._id;
-        if (!predicate || predicate(doc)) { out.push(doc); if (canShortCircuit && out.length >= limit!) return { hitLimit: true, pageLastId }; }
+        if (options?.orderBy) pageLastVal = (doc as unknown as Record<string, unknown>)?.[options.orderBy.field];
+        if (visited && typeof doc?._id === "string") {
+          if (visited.has(doc._id)) continue;
+          visited.add(doc._id);
+        }
+        if (!predicate || predicate(doc)) { out.push(doc); if (canShortCircuit && out.length >= limit!) return { hitLimit: true, pageLastId, pageLastVal }; }
       }
-      return { hitLimit: false, pageLastId };
+      return { hitLimit: false, pageLastId, pageLastVal };
     };
     const nextTake = () => { const rem = canShortCircuit ? limit! - out.length : pageSize; return rem <= 0 ? 0 : !hasClientRefine && canShortCircuit ? Math.min(pageSize, rem) : pageSize; };
     if (!options?.orderBy && hasNativeOrderBy && Boolean(cmd && typeof cmd.gt === "function") && !Object.prototype.hasOwnProperty.call(whereQuery, "_id")) {
@@ -370,17 +401,83 @@ export class WxCloudDbAdapter implements DbAdapter {
       }
       return out;
     }
-    if (options?.orderBy && hasNativeOrderBy) baseQuery = baseQuery.orderBy!(this.sdkFlavor === "tcb" && options.orderBy.field === "code" ? TCB_ESCAPED_CODE_KEY : options.orderBy.field, options.orderBy.direction);
-    else if (!options?.orderBy && hasNativeOrderBy && typeof baseQuery.skip === "function" && (limit === undefined || limit > pageSize)) baseQuery = baseQuery.orderBy!("_id", "asc");
+    const orderField = options?.orderBy?.field;
+    const orderDir = options?.orderBy?.direction;
+    const rawOrderCond = orderField ? effectiveFilter?.[orderField] : undefined;
+    const canKeysetOrderBy = Boolean(
+      orderField && orderDir && hasNativeOrderBy && cmd && typeof cmd.gt === "function" &&
+      (orderDir === "asc" || typeof cmd.lt === "function") &&
+      orderField !== "_id" && !(this.sdkFlavor === "tcb" && orderField === "code") &&
+      !Object.prototype.hasOwnProperty.call(whereQuery, "_id") &&
+      !(rawOrderCond && typeof rawOrderCond === "object" && "$in" in rawOrderCond),
+    );
+    let fallbackSkipOffset = 0;
+    let fallbackVisited: Set<string> | undefined;
+    if (canKeysetOrderBy && orderField && orderDir) {
+      let phase: "after" | "tie" = "after";
+      let lastVal: number | undefined;
+      let lastId: string | undefined;
+      const visited = new Set<string>();
+      fallbackVisited = visited;
+      let fallbackToSkip = false;
+      for (;;) {
+        const take = nextTake(); if (take <= 0) return out;
+        let qObj: Record<string, unknown>;
+        let sortField = orderField;
+        let sortDir = orderDir;
+        let tieOnly = false;
+        if (lastVal === undefined || lastId === undefined) {
+          qObj = whereQuery;
+        } else if (phase === "tie") {
+          qObj = { ...whereQuery, [orderField]: lastVal, _id: cmd!.gt(lastId) };
+          sortField = "_id";
+          sortDir = "asc";
+          tieOnly = true;
+        } else {
+          const nextRange = buildStrictAfterExpr(rawOrderCond, orderDir, lastVal, cmd!);
+          if (!nextRange.ok) {
+            if (nextRange.reason === "done") return out;
+            fallbackToSkip = true;
+            fallbackSkipOffset = visited.size;
+            break;
+          }
+          qObj = { ...whereQuery, [orderField]: nextRange.expr };
+        }
+        let q = this.db.collection(col).where(qObj).orderBy!(sortField, sortDir);
+        if (sortField !== "_id") q = q.orderBy!("_id", "asc");
+        const batch = (await q.limit(take).get()).data ?? [];
+        const { hitLimit, pageLastId, pageLastVal } = collectBatch(batch, visited);
+        if (hitLimit) return out;
+        if (batch.length < take) {
+          if (tieOnly) { phase = "after"; continue; }
+          return out;
+        }
+        if (typeof pageLastVal === "number" && Number.isFinite(pageLastVal) && pageLastId && (pageLastVal !== lastVal || pageLastId !== lastId)) {
+          lastVal = pageLastVal;
+          lastId = pageLastId;
+          phase = "tie";
+        } else if (tieOnly && pageLastId && pageLastId !== lastId) {
+          lastId = pageLastId;
+        } else {
+          if (lastVal === undefined) { fallbackToSkip = true; fallbackSkipOffset = visited.size; break; }
+          return out;
+        }
+      }
+      if (!fallbackToSkip) return out;
+    }
+    if (options?.orderBy && hasNativeOrderBy) {
+      baseQuery = baseQuery.orderBy!(this.sdkFlavor === "tcb" && options.orderBy.field === "code" ? TCB_ESCAPED_CODE_KEY : options.orderBy.field, options.orderBy.direction);
+      if (options.orderBy.field !== "_id") baseQuery = baseQuery.orderBy!("_id", "asc");
+    } else if (!options?.orderBy && hasNativeOrderBy && typeof baseQuery.skip === "function" && (limit === undefined || limit > pageSize)) baseQuery = baseQuery.orderBy!("_id", "asc");
     if (typeof baseQuery.skip === "function") {
-      for (let offset = 0; ;) {
+      for (let offset = fallbackSkipOffset; ;) {
         const take = nextTake(); if (take <= 0) break;
         const batch = (await baseQuery.skip(offset).limit(take).get()).data ?? [];
-        if (collectBatch(batch).hitLimit || batch.length < take) break;
+        if (collectBatch(batch, fallbackVisited).hitLimit || batch.length < take) break;
         offset += batch.length;
       }
-    } else collectBatch((await baseQuery.limit(Number.MAX_SAFE_INTEGER).get()).data ?? []);
-    if (options?.orderBy && !hasNativeOrderBy && out.length > 1) out.sort((a, b) => compareByOrderField(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, options.orderBy!));
+    } else collectBatch((await baseQuery.limit(Number.MAX_SAFE_INTEGER).get()).data ?? [], fallbackVisited);
+    if (options?.orderBy && !hasNativeOrderBy && out.length > 1) out.sort((a, b) => compareWithIdTieBreak(a, b, options.orderBy!));
     return limit !== undefined && out.length > limit ? out.slice(0, limit) : out;
   }
   private async findRaw<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
@@ -408,7 +505,7 @@ export class WxCloudDbAdapter implements DbAdapter {
               if (!seen.has(d._id)) { seen.add(d._id); merged.push(d); }
             }
           }
-          if (options?.orderBy && merged.length > 1) merged.sort((a, b) => compareByOrderField(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, options.orderBy!));
+          if (options?.orderBy && merged.length > 1) merged.sort((a, b) => compareWithIdTieBreak(a, b, options.orderBy!));
           return options?.limit !== undefined && Number.isFinite(options.limit) ? merged.slice(0, Math.max(0, Math.floor(options.limit))) : merged;
         }
         normalizedFilter = { ...(normalizedFilter ?? filter), [k]: { $in: uniqueVals } };
@@ -416,7 +513,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     }
     const effectiveFilter: DbFilter = normalizedFilter ?? filter, cloudQuery = this.buildCloudQuery(effectiveFilter);
     if (cloudQuery === null) return [];
-    return this.paginateWhere<T>(col, cloudQuery, (doc) => matchesDbFilter(doc as unknown as Record<string, unknown>, effectiveFilter) && (!refine || refine(doc)), options, Boolean(refine));
+    return this.paginateWhere<T>(col, cloudQuery, (doc) => matchesDbFilter(doc as unknown as Record<string, unknown>, effectiveFilter) && (!refine || refine(doc)), options, Boolean(refine), effectiveFilter);
   }
   findWhere<
     T extends BaseDoc = never,

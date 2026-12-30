@@ -860,10 +860,10 @@ export async function commitDouyinImport(
   if (deferredCommitWeaverStats.length > 0) await applyShippedWeaverStatsBatch(db, deferredCommitWeaverStats);
   const targetImportShopId = params.doudianShopId?.trim() ? normalizeDoudianShopId(params.doudianShopId) : undefined;
   const matchesImportShop = (p: OrderPackageDoc) => !targetImportShopId || normalizeDoudianShopId(p.doudianShopId) === targetImportShopId;
-  for (const p of await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", aftersaleState: "cancel_pickup_pending" }, matchesImportShop, { limit: 200 })) {
+  for (const p of await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", aftersaleState: "cancel_pickup_pending" }, matchesImportShop)) {
     if (p._id) cancelPickupPendingPackageIds.push(p._id);
   }
-  const orphanScheduledShips = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { fulfillMode: "douyin_online", status: "pickup_scheduled" }, (s) => Boolean(s.trackingNo), { limit: 200 });
+  const orphanScheduledShips = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { fulfillMode: "douyin_online", status: "pickup_scheduled" }, (s) => Boolean(s.trackingNo));
   if (orphanScheduledShips.length > 0) {
     const orphanPkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, orphanScheduledShips.map((s) => s.packageId));
     for (const s of orphanScheduledShips) {

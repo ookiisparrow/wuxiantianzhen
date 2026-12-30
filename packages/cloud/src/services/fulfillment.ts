@@ -333,44 +333,93 @@ export async function sweepUnscheduledMpPickups(db: DbAdapter, logisticsPort: Lo
   return { retriedCount, scheduledCount, escalatedToManualHold, errors };
 }
 
+export interface AscKeysetCursor {
+  value: number;
+  seenAtValue: Set<string>;
+}
+export const isAfterAscKeysetCursor = (cursor: AscKeysetCursor | undefined, value: number, id: string): boolean =>
+  !cursor || value > cursor.value || (value === cursor.value && !cursor.seenAtValue.has(id));
+export function advanceAscKeysetCursor<T extends { _id: string }>(
+  prev: AscKeysetCursor | undefined,
+  page: readonly T[],
+  readValue: (doc: T) => number,
+): AscKeysetCursor | undefined {
+  let maxVal = prev?.value;
+  let seenAtValue = prev ? new Set(prev.seenAtValue) : new Set<string>();
+  let advanced = false;
+  for (const doc of page) {
+    const val = readValue(doc);
+    if (!Number.isFinite(val)) continue;
+    if (maxVal === undefined || val > maxVal) {
+      maxVal = val;
+      seenAtValue = new Set([doc._id]);
+      advanced = true;
+    } else if (val === maxVal) seenAtValue.add(doc._id);
+  }
+  return maxVal === undefined ? prev : advanced || !prev ? { value: maxVal, seenAtValue } : { value: prev.value, seenAtValue };
+}
+
+async function collectMpWxShippingShipments(
+  db: DbAdapter,
+  predicate: (s: ShipmentDoc) => boolean,
+  targetLimit: number,
+): Promise<Array<{ pkg: OrderPackageDoc; ship: ShipmentDoc }>> {
+  const pageSize = Math.max(targetLimit, MAX_WX_SHIPPING_SWEEP_BATCH);
+  const maxScan = Math.min(Math.max(targetLimit * 5, 150), 600);
+  const items: Array<{ pkg: OrderPackageDoc; ship: ShipmentDoc }> = [];
+  const seenShipIds = new Set<string>();
+  let cursor: AscKeysetCursor | undefined, totalScanned = 0;
+  while (totalScanned < maxScan && items.length < targetLimit) {
+    const curCursor = cursor;
+    const page = await db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { wxShippingSyncStatus: { $in: ["pending", "failed"] }, status: { $in: ["in_transit", "signed"] }, ...(curCursor ? { updatedAt: { $gte: curCursor.value } } : {}) },
+      (s) => isAfterAscKeysetCursor(curCursor, s.updatedAt, s._id) && !seenShipIds.has(s._id) && s.fulfillMode !== "douyin_online" && s.fulfillMode !== "douyin_erp" && predicate(s),
+      { orderBy: { field: "updatedAt", direction: "asc" }, limit: pageSize },
+    );
+    if (page.length === 0) break;
+    const remaining = maxScan - totalScanned;
+    const batch = page.length > remaining ? page.slice(0, remaining) : page;
+    cursor = advanceAscKeysetCursor(curCursor, batch, (s) => s.updatedAt);
+    for (const s of batch) seenShipIds.add(s._id);
+    totalScanned += batch.length;
+    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, batch.map((s) => s.packageId));
+    for (const ship of batch) {
+      const pkg = pkgMap.get(ship.packageId);
+      if (pkg?.channel === "mp_wechat") {
+        items.push({ pkg, ship });
+        if (items.length >= targetLimit) break;
+      }
+    }
+    if (page.length < pageSize) break;
+  }
+  return items;
+}
+
 export async function sweepPendingWeChatShippingUploads(db: DbAdapter, shippingPort?: WeChatShippingPort, nowUtcMs: number = Date.now()) {
   if (!shippingPort) return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
-  const [candidates, stuckUnresolved] = await Promise.all([
-    db.findWhere<ShipmentDoc>(
-      COLLECTIONS.SHIPMENTS,
-      { wxShippingSyncStatus: { $in: ["pending", "failed"] }, status: { $in: ["in_transit", "signed"] } },
-      (s) =>
-        s.fulfillMode !== "douyin_online" &&
-        s.fulfillMode !== "douyin_erp" &&
-        (s.wxShippingRetryCount ?? 0) < MAX_WX_SHIPPING_RETRIES &&
-        Boolean(s.trackingNo?.trim()) &&
-        !isUnresolvedCarrierCode(s.carrierCode, s.trackingNo),
-      { orderBy: { field: "updatedAt", direction: "asc" }, limit: MAX_WX_SHIPPING_SWEEP_BATCH },
+  const [mpItems, stuckUnresolved] = await Promise.all([
+    collectMpWxShippingShipments(
+      db,
+      (s) => (s.wxShippingRetryCount ?? 0) < MAX_WX_SHIPPING_RETRIES && Boolean(s.trackingNo?.trim()) && !isUnresolvedCarrierCode(s.carrierCode, s.trackingNo),
+      MAX_WX_SHIPPING_SWEEP_BATCH,
     ),
-    db.findWhere<ShipmentDoc>(
-      COLLECTIONS.SHIPMENTS,
-      { wxShippingSyncStatus: { $in: ["pending", "failed"] }, status: { $in: ["in_transit", "signed"] } },
-      (s) => s.fulfillMode !== "douyin_online" && s.fulfillMode !== "douyin_erp" && (!s.trackingNo?.trim() || isUnresolvedCarrierCode(s.carrierCode, s.trackingNo)) && nowUtcMs - (s.pickedUpAt ?? s.updatedAt) >= WX_SHIPPING_UNRESOLVED_ALERT_MS,
-      { orderBy: { field: "updatedAt", direction: "asc" }, limit: MAX_WX_SHIPPING_SWEEP_BATCH },
+    collectMpWxShippingShipments(
+      db,
+      (s) => (!s.trackingNo?.trim() || isUnresolvedCarrierCode(s.carrierCode, s.trackingNo)) && nowUtcMs - (s.pickedUpAt ?? s.updatedAt) >= WX_SHIPPING_UNRESOLVED_ALERT_MS,
+      MAX_WX_SHIPPING_SWEEP_BATCH,
     ),
   ]);
-  if (stuckUnresolved.length > 0) {
-    const stuckPkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, stuckUnresolved.map((s) => s.packageId));
-    for (const s of stuckUnresolved) {
-      const p = stuckPkgMap.get(s.packageId);
-      if (p?.channel !== "mp_wechat") continue;
-      const why = !s.trackingNo?.trim() ? "缺少运单号" : `承运商长期未解析（${s.carrierCode ?? "auto"}）`;
-      await emitFulfillmentAlert(db, {
-        key: `wx_ship_unresolved_${p._id}`, alertId: `ntf_wx_ship_unresolved_${p._id}`, userId: p.buyerUserId ?? "admin", role: "buyer",
-        relatedId: p._id, scene: "wx_shipping_unresolved_carrier", nowUtcMs, reopenOnlyAfterMs: s.pickedUpAt ?? s.updatedAt,
-        content: `小程序已发包裹 ${p._id} 超过 2 小时仍无法回传微信发货信息（${why}），请立即核查快递100回传并人工补录`,
-        payload: { packageId: p._id, shipmentId: s._id, trackingNo: s.trackingNo, carrierCode: s.carrierCode, reason: why },
-      });
-    }
+  for (const { pkg: p, ship: s } of stuckUnresolved) {
+    const why = !s.trackingNo?.trim() ? "缺少运单号" : `承运商长期未解析（${s.carrierCode ?? "auto"}）`;
+    await emitFulfillmentAlert(db, {
+      key: `wx_ship_unresolved_${p._id}`, alertId: `ntf_wx_ship_unresolved_${p._id}`, userId: p.buyerUserId ?? "admin", role: "buyer",
+      relatedId: p._id, scene: "wx_shipping_unresolved_carrier", nowUtcMs, reopenOnlyAfterMs: s.pickedUpAt ?? s.updatedAt,
+      content: `小程序已发包裹 ${p._id} 超过 2 小时仍无法回传微信发货信息（${why}），请立即核查快递100回传并人工补录`,
+      payload: { packageId: p._id, shipmentId: s._id, trackingNo: s.trackingNo, carrierCode: s.carrierCode, reason: why },
+    });
   }
-  if (candidates.length === 0) return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
-  const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, candidates.map((s) => s.packageId));
-  const mpItems = candidates.map((ship) => ({ pkg: pkgMap.get(ship.packageId), ship })).filter((item): item is { pkg: OrderPackageDoc; ship: ShipmentDoc } => item.pkg?.channel === "mp_wechat");
+  if (mpItems.length === 0) return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
   const settled = await runBoundedSettled(mpItems, 6, ({ pkg, ship }) => syncWeChatShippingInfoBestEffort(db, { pkg, ship, shippingPort, nowUtcMs }));
   let uploadedCount = 0, failedCount = settled.rejected.length;
   for (const ok of settled.fulfilled) { if (ok.value === "uploaded") uploadedCount++; else if (ok.value === "failed") failedCount++; }
@@ -399,13 +448,16 @@ export async function sweepSettleEligiblePackages(db: DbAdapter, nowUtcMs: numbe
   const batchLimit = Math.max(1, Math.trunc(params.limit ?? DEFAULT_SETTLE_SWEEP_LIMIT)), maxBatches = params.limit !== undefined ? 1 : 20;
   const failedPackages: Array<{ packageId: string; error: string }> = [];
   let settledReadyCount = 0;
+  let cursor: AscKeysetCursor | undefined;
   for (let batch = 0; batch < maxBatches; batch++) {
+    const curCursor = cursor;
     const eligible = await db.findWhere<OrderPackageDoc>(
-      COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },
-      (p) => { if (!p.assignedWeaverId || attemptedFailIds.has(p._id)) return false; if (openRefundPkgIds.has(p._id) || hasActiveAftersaleFreeze(p)) { seenSkippedIds.add(p._id); return false; } return true; },
+      COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: curCursor ? { $gte: curCursor.value, $lte: nowUtcMs } : { $lte: nowUtcMs } },
+      (p) => { if (!isAfterAscKeysetCursor(curCursor, p.settleEligibleAt ?? Number.NaN, p._id) || !p.assignedWeaverId || attemptedFailIds.has(p._id)) return false; if (openRefundPkgIds.has(p._id) || hasActiveAftersaleFreeze(p)) { seenSkippedIds.add(p._id); return false; } return true; },
       { orderBy: { field: "settleEligibleAt", direction: "asc" }, limit: batchLimit },
     );
     if (eligible.length === 0) break;
+    cursor = advanceAscKeysetCursor(curCursor, eligible, (p) => p.settleEligibleAt ?? Number.NaN);
     const eligiblePkgIds = eligible.map((p) => p._id);
     const [shipMap, rejectedReviews] = await Promise.all([getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, eligiblePkgIds.map((id) => shipmentId(id))), findWhereChunked<PhotoReviewDoc>(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", eligiblePkgIds, { scene: "shipment_qc", status: "rejected" })]);
     const reworkedPkgIds = new Set(rejectedReviews.map((r) => r.targetId));
@@ -561,7 +613,7 @@ export async function weaverReportCourierNoShow(
     if (!resetShipDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "运单状态已并发变更，请刷新后重试");
     let escalated = false;
     if (params.logisticsPort) {
-      const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, { ship: resetShipDoc, skipRetryIncrementOnError: true });
+      const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, { ship: resetShipDoc });
       if (reSched.movedToManualHold) escalated = true;
     }
     await emitFulfillmentAlert(db, {
