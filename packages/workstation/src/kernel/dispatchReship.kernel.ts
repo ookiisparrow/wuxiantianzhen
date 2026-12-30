@@ -22,6 +22,8 @@ export interface WalCheckpointSnapshot {
   }>;
   readonly packageId?: string;
   readonly failedCarrierCode?: string;
+  readonly previousTrackingNo?: string;
+  readonly cancelOnlyPendingSync?: boolean;
   readonly updatedAt: number;
 }
 
@@ -46,6 +48,7 @@ export interface ReshipReplayAction {
   readonly checkpointKey: string;
   readonly packageId: string;
   readonly failedCarrierCode?: string;
+  readonly previousTrackingNo?: string;
   readonly trackingNo: string;
   readonly carrierCode?: string;
   readonly pickedUpAtMs?: number;
@@ -238,16 +241,19 @@ export function buildWalReconciliationPlan(params: {
 
   const reshipReplays: ReshipReplayAction[] = [];
   for (const cp of reshipCps) {
+    if (cp.cancelOnlyPendingSync) continue;
     const pkgId = resolveReshipWalPackageId(cp);
     const savedWaybill = (cp.waybills ?? []).find((w) => Boolean(w.trackingNo?.trim()));
     const savedTrack = savedWaybill?.trackingNo?.trim() || (cp.trackingNos ?? []).map((t) => t.trim()).find(Boolean);
     if (!pkgId || !savedTrack) continue;
     const savedCarrier = savedWaybill?.carrierCode?.trim();
     const failedCarrier = cp.failedCarrierCode?.trim();
+    const previousTrackingNo = cp.previousTrackingNo?.trim();
     reshipReplays.push({
       checkpointKey: deriveWalCheckpointKey(cp),
       packageId: pkgId,
       ...(failedCarrier ? { failedCarrierCode: failedCarrier } : {}),
+      ...(previousTrackingNo ? { previousTrackingNo } : {}),
       trackingNo: savedTrack,
       ...(savedCarrier ? { carrierCode: savedCarrier } : {}),
       targetOrderIds: cp.targetOrderIds.map((oid) => oid.trim()).filter(Boolean),
@@ -312,15 +318,18 @@ export function matchParcelRowsForWalReconciliation<TRow extends ParcelLogistics
     for (const oid of hitTargets) {
       const reshipCp = params.reshipCheckpointsByOrderId[oid];
       if (reshipCp) {
+        if (reshipCp.cancelOnlyPendingSync) continue;
         const cpKey = deriveWalCheckpointKey(reshipCp);
         const pkgId = resolveReshipWalPackageId(reshipCp);
         if (pkgId && !reshipMatches.has(cpKey)) {
           const failedCarrier = reshipCp.failedCarrierCode?.trim();
+          const previousTrackingNo = reshipCp.previousTrackingNo?.trim();
           const carrierCode = row.carrierCode?.trim();
           reshipMatches.set(cpKey, {
             checkpointKey: cpKey,
             packageId: pkgId,
             ...(failedCarrier ? { failedCarrierCode: failedCarrier } : {}),
+            ...(previousTrackingNo ? { previousTrackingNo } : {}),
             trackingNo: track,
             ...(carrierCode ? { carrierCode } : {}),
             ...(typeof row.pickedUpAtMs === "number" ? { pickedUpAtMs: row.pickedUpAtMs } : {}),
@@ -346,7 +355,7 @@ export function matchParcelRowsForWalReconciliation<TRow extends ParcelLogistics
     : targetedDispatchRows.length > 0
       ? targetedDispatchRows
       : reshipMatches.size === 0
-        ? [...params.logisticsRows]
+        ? params.logisticsRows.filter((_r, ri) => !consumedRowIndices.has(ri))
         : [];
 
   return {
@@ -357,25 +366,52 @@ export function matchParcelRowsForWalReconciliation<TRow extends ParcelLogistics
   };
 }
 
+export function getWalCheckpointFingerprint(cp: WalCheckpointSnapshot): string {
+  const waybills = (cp.waybills ?? [])
+    .map((w) => [w.externalOrderId.trim(), w.trackingNo.trim(), w.carrierCode?.trim() ?? ""])
+    .sort((a, b) => a[0]!.localeCompare(b[0]!) || a[1]!.localeCompare(b[1]!) || a[2]!.localeCompare(b[2]!));
+  return JSON.stringify([
+    deriveWalCheckpointKey(cp),
+    cp.status,
+    cp.updatedAt,
+    [...cp.targetOrderIds].map((s) => s.trim()).sort(),
+    [...(cp.trackingNos ?? [])].map((s) => s.trim()).sort(),
+    cp.previousTrackingNo?.trim() ?? "",
+    cp.packageId?.trim() ?? "",
+    cp.failedCarrierCode?.trim() ?? "",
+    waybills,
+  ]);
+}
+
 export function decidePostReconcileWalState<TCp extends WalCheckpointSnapshot>(params: {
   allCheckpoints: readonly TCp[];
   pendingCheckpoints: readonly TCp[];
   unresolvedOrderIds: ReadonlySet<string>;
+  initialPendingKeys?: ReadonlySet<string>;
+  initialPendingFingerprints?: ReadonlySet<string>;
+  failedPendingFingerprints?: ReadonlySet<string>;
 }): WalPostReconcileDecision<TCp> {
+  const scopedPendingKeys = params.initialPendingKeys ?? new Set(params.pendingCheckpoints.map(deriveWalCheckpointKey));
   const isResolvedCp = (c: TCp) => c.targetOrderIds.every((oid) => !params.unresolvedOrderIds.has(oid));
-  const remainingCheckpoints = params.allCheckpoints.filter(
-    (c) => !isPendingWalCheckpoint(c) || !isResolvedCp(c),
-  );
-  if (params.unresolvedOrderIds.size === 0) {
-    return { kind: "clear", remainingCheckpoints };
-  }
+  const remainingCheckpoints = params.allCheckpoints.filter((c) => {
+    if (!isPendingWalCheckpoint(c)) return true;
+    const fp = getWalCheckpointFingerprint(c);
+    if (params.failedPendingFingerprints?.has(fp)) return true;
+    if (params.initialPendingFingerprints && !params.initialPendingFingerprints.has(fp)) return true;
+    if (!scopedPendingKeys.has(deriveWalCheckpointKey(c))) return true;
+    return !isResolvedCp(c);
+  });
 
   const byCheckpoint = new Map<
     string,
     { weaverId: string; weaverNo: string; checkpointKey: string; orderIds: Set<string> }
   >();
   for (const cp of params.pendingCheckpoints) {
-    const stuckIds = cp.targetOrderIds.filter((oid) => params.unresolvedOrderIds.has(oid));
+    const fp = getWalCheckpointFingerprint(cp);
+    const isFailedCp = Boolean(params.failedPendingFingerprints?.has(fp));
+    const stuckIds = isFailedCp
+      ? [...cp.targetOrderIds]
+      : cp.targetOrderIds.filter((oid) => params.unresolvedOrderIds.has(oid));
     if (stuckIds.length === 0) continue;
     const cpKey = deriveWalCheckpointKey(cp);
     const cur = byCheckpoint.get(cpKey) ?? {
@@ -386,6 +422,9 @@ export function decidePostReconcileWalState<TCp extends WalCheckpointSnapshot>(p
     };
     for (const oid of stuckIds) cur.orderIds.add(oid);
     byCheckpoint.set(cpKey, cur);
+  }
+  if (params.unresolvedOrderIds.size === 0 && byCheckpoint.size === 0) {
+    return { kind: "clear", remainingCheckpoints };
   }
   const stuckEntries: WalStuckEntrySnapshot[] = [...byCheckpoint.values()].map((e) => ({
     weaverId: e.weaverId,
@@ -431,6 +470,7 @@ export function planPostParcelsImportWalUpdate(params: {
 
   for (const cp of params.existingCheckpoints) {
     if (!isPendingWalCheckpoint(cp) || !isReshipWalCheckpoint(cp) || cp.targetOrderIds.length === 0) continue;
+    if (cp.cancelOnlyPendingSync) continue;
     const pkgId = resolveReshipWalPackageId(cp);
     if (!pkgId) continue;
     const matchedRow = cp.targetOrderIds
@@ -443,10 +483,12 @@ export function planPostParcelsImportWalUpdate(params: {
       .find((r): r is { trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number } => Boolean(r));
     if (!matchedRow) continue;
     const failedCarrier = cp.failedCarrierCode?.trim();
+    const previousTrackingNo = cp.previousTrackingNo?.trim();
     reshipReplays.push({
       checkpointKey: deriveWalCheckpointKey(cp),
       packageId: pkgId,
       ...(failedCarrier ? { failedCarrierCode: failedCarrier } : {}),
+      ...(previousTrackingNo ? { previousTrackingNo } : {}),
       trackingNo: matchedRow.trackingNo,
       ...(matchedRow.carrierCode ? { carrierCode: matchedRow.carrierCode } : {}),
       ...(typeof matchedRow.pickedUpAtMs === "number" ? { pickedUpAtMs: matchedRow.pickedUpAtMs } : {}),
@@ -459,11 +501,16 @@ export function planPostParcelsImportWalUpdate(params: {
 }
 
 export function isReshipInvalidStateTransitionError(err: unknown): boolean {
-  if (err && typeof err === "object" && (err as { code?: unknown }).code === "INVALID_STATE_TRANSITION") {
-    return true;
-  }
   const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /INVALID_STATE_TRANSITION|状态已变更|存在进行中的?售后|不允许自动换发/.test(msg);
+  const objCode = err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string"
+    ? (err as { code: string }).code
+    : undefined;
+  const prefixCode = msg.trimStart().match(/^\[([A-Z0-9_]+)\]/)?.[1];
+  const explicitCode = objCode || prefixCode;
+  if (explicitCode) {
+    return explicitCode === "INVALID_STATE_TRANSITION";
+  }
+  return /(?:^|[^\w])INVALID_STATE_TRANSITION(?:$|[^\w])|状态已变更|存在进行中的?售后|不允许自动换发|不允许释放已撤件运单/.test(msg);
 }
 
 export function resolveReshipCancelTargetOrderId(
@@ -503,12 +550,20 @@ export function filterRemainingWalAfterParcelsImport<TCp extends WalCheckpointSn
   existingCheckpoints: readonly TCp[];
   confirmedOrderIds: ReadonlySet<string>;
   replayedReshipKeys: ReadonlySet<string>;
+  initialPendingKeys?: ReadonlySet<string>;
+  initialPendingFingerprints?: ReadonlySet<string>;
+  failedReshipKeys?: ReadonlySet<string>;
 }): TCp[] {
   return params.existingCheckpoints.filter((c) => {
     if (!isPendingWalCheckpoint(c)) return true;
     if (c.targetOrderIds.length === 0) return true;
+    const fp = getWalCheckpointFingerprint(c);
+    if (params.initialPendingFingerprints && !params.initialPendingFingerprints.has(fp)) return true;
+    const cpKey = deriveWalCheckpointKey(c);
+    if (params.initialPendingKeys && !params.initialPendingKeys.has(cpKey)) return true;
     if (isReshipWalCheckpoint(c)) {
-      return !params.replayedReshipKeys.has(deriveWalCheckpointKey(c));
+      if (params.failedReshipKeys?.has(cpKey)) return true;
+      return !params.replayedReshipKeys.has(cpKey);
     }
     return !c.targetOrderIds.every((oid) => {
       const parentId = c.parentOrderIdByTarget?.[oid]?.trim();

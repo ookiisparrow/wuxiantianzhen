@@ -15,6 +15,7 @@ import {
   deriveWalCheckpointKey,
   filterRemainingWalAfterParcelsImport,
   isPendingWalCheckpoint,
+  isReshipInvalidStateTransitionError,
   isReshipWalCheckpoint,
   matchParcelRowsForWalReconciliation,
   planPostParcelsImportWalUpdate,
@@ -214,6 +215,88 @@ void test("dispatchReship kernel: post-parcels-import WAL planner respects faile
   });
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0]?.weaverId, "usr_fail");
+
+  // BP14-D1: previousTrackingNo propagates across plan/match/post-import, and initialPendingKeys preserves concurrent appends
+  const reshipWithPrev = makeCp({
+    checkpointKey: "reship:pkg_prev",
+    packageId: "pkg_prev",
+    previousTrackingNo: " T1_PREV_01 ",
+    targetOrderIds: ["6948000000000000511"],
+    status: "pending_waybill_upload",
+    waybills: [{ externalOrderId: "6948000000000000511", trackingNo: "T2_NEW_01", carrierCode: "zto" }],
+  });
+  const prevPlan = buildWalReconciliationPlan({
+    allCheckpoints: [reshipWithPrev],
+    forceReconcile: false,
+    nowUtcMs: NOW_PICKUP_OPEN_UTC_MS,
+  });
+  assert.equal(prevPlan.kind, "reconcile");
+  assert.equal(prevPlan.reshipReplays[0]?.previousTrackingNo, "T1_PREV_01");
+
+  const prevMatch = matchParcelRowsForWalReconciliation({
+    logisticsRows: [{ externalOrderId: "6948000000000000511", trackingNo: "T2_NEW_01", carrierCode: "zto" }],
+    unresolvedOrderIds: new Set(["6948000000000000511"]),
+    walParentByTarget: {},
+    reshipCheckpointsByOrderId: { "6948000000000000511": reshipWithPrev },
+    forceReconcile: false,
+  });
+  assert.equal(prevMatch.reshipMatches[0]?.previousTrackingNo, "T1_PREV_01");
+
+  const prevPostPlan = planPostParcelsImportWalUpdate({
+    existingCheckpoints: [reshipWithPrev],
+    logisticsRows: [{ externalOrderId: "6948000000000000511", trackingNo: "T2_NEW_01", carrierCode: "zto" }],
+    failedLogisticsOrderIds: new Set(),
+  });
+  assert.equal(prevPostPlan.reshipReplays[0]?.previousTrackingNo, "T1_PREV_01");
+
+  const cpA = makeCp({ weaverId: "usr_a", targetOrderIds: ["ORD_A"] });
+  const cpB = makeCp({ weaverId: "usr_b", targetOrderIds: ["ORD_B"] });
+  const postWithConcurrent = decidePostReconcileWalState({
+    allCheckpoints: [cpA, cpB],
+    pendingCheckpoints: [cpA],
+    unresolvedOrderIds: new Set(),
+    initialPendingKeys: new Set([deriveWalCheckpointKey(cpA)]),
+  });
+  assert.equal(postWithConcurrent.kind, "clear");
+  assert.deepEqual(
+    postWithConcurrent.remainingCheckpoints.map((c) => c.targetOrderIds[0]),
+    ["ORD_B"],
+  );
+
+  const importRemaining = filterRemainingWalAfterParcelsImport({
+    existingCheckpoints: [cpA, cpB],
+    confirmedOrderIds: new Set(["ORD_A", "ORD_B"]),
+    replayedReshipKeys: new Set(),
+    initialPendingKeys: new Set([deriveWalCheckpointKey(cpA)]),
+  });
+  assert.deepEqual(
+    importRemaining.map((c) => c.targetOrderIds[0]),
+    ["ORD_B"],
+  );
+
+  // F-c7c34738: matchParcelRowsForWalReconciliation skips cancelOnlyPendingSync checkpoints
+  const cancelOnlyCp = makeCp({
+    checkpointKey: "reship:pkg_co",
+    packageId: "pkg_co",
+    cancelOnlyPendingSync: true,
+    targetOrderIds: ["6948000000000000512"],
+    waybills: [{ externalOrderId: "6948000000000000512", trackingNo: "T2_CO", carrierCode: "zto" }],
+  });
+  const coMatch = matchParcelRowsForWalReconciliation({
+    logisticsRows: [{ externalOrderId: "6948000000000000512", trackingNo: "T2_CO", carrierCode: "zto" }],
+    unresolvedOrderIds: new Set(["6948000000000000512"]),
+    walParentByTarget: {},
+    reshipCheckpointsByOrderId: { "6948000000000000512": cancelOnlyCp },
+    forceReconcile: false,
+  });
+  assert.equal(coMatch.reshipMatches.length, 0);
+  assert.equal(coMatch.fallbackDispatchRows.length, 0);
+  assert.equal(coMatch.matchedDispatchTargetIds.length, 0);
+
+  // F-aae2e46d: bare INVALID_STATE_TRANSITION matches without explicit code, while INTERNAL_SERVER_ERROR never matches
+  assert.equal(isReshipInvalidStateTransitionError(new Error("INVALID_STATE_TRANSITION")), true);
+  assert.equal(isReshipInvalidStateTransitionError(new Error("[INTERNAL_SERVER_ERROR] 500 INVALID_STATE_TRANSITION 状态已变更")), false);
+  assert.equal(isReshipInvalidStateTransitionError(Object.assign(new Error("状态已变更"), { code: "INTERNAL_SERVER_ERROR" })), false);
 });
 
 void test("dispatchReship kernel: auto-reship eligibility, pre-cancel gate, post-cancel step, and post-book outcome", () => {
