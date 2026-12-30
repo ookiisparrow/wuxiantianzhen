@@ -7,15 +7,58 @@ import {
   normalizeDoudianShopSlot,
   parseDoudianShopRole,
   parseEnvStage,
+  type ChannelDriverKind,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
   type DoudianShopProfile,
   type EnvStage,
+  type WorkstationSyncMode,
 } from "@wxtz/shared";
-import type { CloudWorkstationSettings, WorkstationConfig } from "./autopilotEngine.ts";
 import { redactSensitiveText, sanitizeExportPageUrl } from "./ego/riskForensics.ts";
 import { sanitizeBootTimestamps } from "./engine/processGuards.ts";
 import { asNonNegInt, asPosInt, asStr, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
+
+export type WorkstationAutopilotMode = "assist_fill" | "confirm_once" | "full_auto";
+
+export interface WorkstationConfig {
+  channelDriver: ChannelDriverKind;
+  autopilotEnabled: boolean;
+  autopilotMode: WorkstationAutopilotMode;
+  syncIntervalMin: number;
+  enableAutoStockCruise: boolean;
+  doudianShopId: string;
+  primaryCarrier: string;
+  fallbackCarrier: string;
+  maxFreightFen: number;
+  templateProductId: string;
+  leafCategoryId: string;
+  cloudEndpointUrl: string;
+  cloudAdminToken: string;
+  deviceId?: string;
+  deviceRefreshToken?: string;
+  reconcileTimeCst?: string;
+  morningDispatchTimeCst?: string;
+  dispatchTimeCst?: string;
+  syncMode?: WorkstationSyncMode;
+  csvHotFolderDir?: string;
+  onlinePostDirectRpc?: boolean;
+  enableFrontierPush?: boolean;
+  autoCancelUnpickedRefunds?: boolean;
+  autoSkipBadAddress?: boolean;
+  autoResumeAfterVerify?: boolean;
+  autoReconcileDaily?: boolean;
+  desktopNotifyEnabled?: boolean;
+  alertWebhookUrl?: string;
+  alertWebhookEnabled?: boolean;
+  prodEndpointLocked?: boolean;
+}
+
+export interface CloudWorkstationSettings {
+  doudian?: { driver?: ChannelDriverKind; shipPolicy?: "dual" | "single" | "manual"; presaleCoolMin?: number; spotCoolMin?: number };
+  dispatch?: { douyinHorizonDays?: number };
+  entity?: { legalEntityId?: "sole_prop" | "ltd"; monthlyRevenueTaxAlertFen?: number; taxBrakeFen?: number; solePropMonthlyCeilingFen?: number };
+  alertWebhook?: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" };
+}
 
 export const DEFAULT_PROD_CLOUD_ENDPOINT_URL = DEFAULT_PROD_API_URL;
 export const MAX_PROCESSED_CSV_HASHES = 500;
@@ -53,7 +96,7 @@ export interface PersistedProdCloudProfile {
   deviceId?: string;
   deviceRefreshToken?: string;
   autopilotEnabled?: boolean;
-  autopilotMode?: "assist_fill" | "confirm_once" | "full_auto";
+  autopilotMode?: WorkstationAutopilotMode;
   updatedAt: number;
 }
 
@@ -253,13 +296,9 @@ function sanitizeWorkstationConfig(raw: unknown): Partial<WorkstationConfig> | u
   return Object.keys(out).length > 0 ? (out as Partial<WorkstationConfig>) : undefined;
 }
 
-type CloudWorkstationSettingsWithAlertWebhook = CloudWorkstationSettings & {
-  alertWebhook?: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" };
-};
-
 export function sanitizeCloudSettings(raw: unknown): CloudWorkstationSettings | undefined {
   if (!isRecord(raw)) return undefined;
-  const out: CloudWorkstationSettingsWithAlertWebhook = {};
+  const out: CloudWorkstationSettings = {};
   if (isRecord(raw.doudian)) {
     const d: NonNullable<CloudWorkstationSettings["doudian"]> = {};
     if (raw.doudian.driver === "ego_cdp" || raw.doudian.driver === "doudian_openapi") d.driver = raw.doudian.driver;
@@ -841,6 +880,35 @@ export class DispatchWalStuckError extends Error {
       orderIds: [...e.orderIds],
     }));
   }
+}
+
+export function buildWalStuckExceptionPayloads(entries: readonly DispatchWalStuckEntry[]): Array<{
+  kind: "dispatch_wal_stuck";
+  severity: "critical";
+  title: string;
+  detail: string;
+  weaverId: string;
+  weaverNo?: string;
+  checkpointKey?: string;
+  orderIds: string[];
+  evidenceCopy: string;
+}> {
+  return entries.map((entry) => {
+    const label = entry.weaverNo || entry.weaverId;
+    const oids = [...entry.orderIds];
+    const cpKey = typeof entry.checkpointKey === "string" ? entry.checkpointKey.trim() : "";
+    return {
+      kind: "dispatch_wal_stuck" as const,
+      severity: "critical" as const,
+      title: `发件 WAL 卡单阻断：${label}（${oids.length} 笔未确认）`,
+      detail: `${label} 仍有 ${oids.length} 笔订单在崩恢复对账后未确认运单（${oids.join("、")}），已 Fail-Closed 锁止全站发件防重发；请核实抖店实际发货后解除卡点。`,
+      weaverId: entry.weaverId,
+      ...(entry.weaverNo ? { weaverNo: entry.weaverNo } : {}),
+      ...(cpKey ? { checkpointKey: cpKey } : {}),
+      orderIds: oids,
+      evidenceCopy: `weaverId=${entry.weaverId}\nweaverNo=${entry.weaverNo}\norderIds=${oids.join(",")}`,
+    };
+  });
 }
 
 export function saveDispatchCheckpoints(walPath: string | null | undefined, entries: readonly DispatchWeaverCheckpoint[]): void {

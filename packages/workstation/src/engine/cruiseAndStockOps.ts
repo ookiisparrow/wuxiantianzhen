@@ -7,7 +7,6 @@ import {
 } from "@wxtz/shared";
 import type { BrowserLockToken } from "../browserSession.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "../csvHotFolder.ts";
-import { buildWalStuckExceptionPayloads } from "../drivers/dispatchWalReconciler.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { isBackgroundAutoExportAllowed } from "../ego/exportCenterDriver.ts";
 import {
@@ -20,7 +19,7 @@ import { errMsg } from "../fsUtils.ts";
 import {
   AUTO_CANCEL_COOLDOWN_MS, decideAutoCancelItemAction, decideAutoCancelPostConfirmCooldown, decideAutoReshipEligibility,
 } from "../kernel/dispatchReship.kernel.ts";
-import { DispatchWalStuckError } from "../stateStore.ts";
+import { DispatchWalStuckError, buildWalStuckExceptionPayloads } from "../stateStore.ts";
 import { maybeAutoSyncPendingWeaverAddresses } from "./addressAutoSync.ts";
 import {
   AUTO_OVERFLOW_STICKY_MS, EXPORT_REPORT_KINDS, PENDING_EXPORT_TASK_TTL_MS,

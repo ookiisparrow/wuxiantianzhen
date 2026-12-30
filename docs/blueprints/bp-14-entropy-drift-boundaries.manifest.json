@@ -409,9 +409,12 @@
       "id": "BP14-C7",
       "title": "工作站 21 节点类型环解耦（SCC-2）、engine→drivers 反转清理与启用 includeTypeOnly",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 13,
+      "cloudBundleBytes": 998695,
+      "note": "Moved WorkstationPhase/WorkstationExceptionCard to engine/livenessGuard.ts and WorkstationAutopilotMode/WorkstationConfig/CloudWorkstationSettings + pure buildWalStuckExceptionPayloads to stateStore.ts (dropped redundant CloudWorkstationSettingsWithAlertWebhook), keeping re-exports in autopilotTypes.ts and drivers/dispatchWalReconciler.ts. Removed stateStore.ts/livenessGuard.ts -> autopilotEngine.ts and engine/{cruiseAndStockOps,scheduleAndDispatchOps}.ts -> drivers/dispatchWalReconciler.ts edges (out-of-scope cruiseAndStockOps.ts:11 -> drivers/egoCdpDriver.ts remains). Flipped includeTypeOnly: true in cloud/src/__tests__/architecture-guards.test.ts:544 with synthetic import-type cycle RED proof (failed with 9 DFS cycles before fix, 0 value+type SCCs across 259 prod files after fix). netProdLines=+13 (+121/-108, stateStore.ts=1033<=1050); cloudBundleBytes=998695 (0 B cloud code change, 14.71 KiB vs 990 KiB cap).",
       "dependsOn": [
         "BP14-A1",
         "BP14-C3",
