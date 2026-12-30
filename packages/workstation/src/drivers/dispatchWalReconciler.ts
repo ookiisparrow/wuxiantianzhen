@@ -98,34 +98,7 @@ export function collectPendingReshipWalEntries(walPath?: string | null): Dispatc
   }));
 }
 
-export function buildWalStuckExceptionPayloads(entries: readonly DispatchWalStuckEntry[]): Array<{
-  kind: "dispatch_wal_stuck";
-  severity: "critical";
-  title: string;
-  detail: string;
-  weaverId: string;
-  weaverNo?: string;
-  checkpointKey?: string;
-  orderIds: string[];
-  evidenceCopy: string;
-}> {
-  return entries.map((entry) => {
-    const label = entry.weaverNo || entry.weaverId;
-    const oids = [...entry.orderIds];
-    const cpKey = typeof entry.checkpointKey === "string" ? entry.checkpointKey.trim() : "";
-    return {
-      kind: "dispatch_wal_stuck" as const,
-      severity: "critical" as const,
-      title: `发件 WAL 卡单阻断：${label}（${oids.length} 笔未确认）`,
-      detail: `${label} 仍有 ${oids.length} 笔订单在崩恢复对账后未确认运单（${oids.join("、")}），已 Fail-Closed 锁止全站发件防重发；请核实抖店实际发货后解除卡点。`,
-      weaverId: entry.weaverId,
-      ...(entry.weaverNo ? { weaverNo: entry.weaverNo } : {}),
-      ...(cpKey ? { checkpointKey: cpKey } : {}),
-      orderIds: oids,
-      evidenceCopy: `weaverId=${entry.weaverId}\nweaverNo=${entry.weaverNo}\norderIds=${oids.join(",")}`,
-    };
-  });
-}
+export { buildWalStuckExceptionPayloads } from "../stateStore.ts";
 
 function isFatalAuthOrRiskFault(err: unknown): boolean {
   const fc = classifyWorkstationFault(err).code;

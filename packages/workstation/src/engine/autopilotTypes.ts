@@ -1,6 +1,5 @@
 import {
   classifyWorkstationFault,
-  type ChannelDriverKind,
   type DispatchWaveResult,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
@@ -14,7 +13,6 @@ import {
   type ParcelsReconcileResult,
   type StockSyncResult,
   type WorkstationRuntimeMode,
-  type WorkstationSyncMode,
 } from "@wxtz/shared";
 import type { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import type { BrowserLockToken, BrowserSession } from "../browserSession.ts";
@@ -24,72 +22,30 @@ import type { DoudianEgoCdpDriver, ReadonlyAuditSummary, WorkstationCloudClient 
 import type { ActiveShopProfileSnapshot, DoudianOutboundWriteAction, LiveDoudianWriteTarget, RiskForensicsStore } from "../ego/riskForensics.ts";
 import { errMsg } from "../fsUtils.ts";
 import type { SelfCheckReport } from "../selfCheck.ts";
-import type { DispatchWalStuckEntry, PersistedDailySchedule, PersistedDailySlotFailures, PersistedWorkstationBlastState } from "../stateStore.ts";
+import type {
+  CloudWorkstationSettings,
+  DispatchWalStuckEntry,
+  PersistedDailySchedule,
+  PersistedDailySlotFailures,
+  PersistedWorkstationBlastState,
+  WorkstationAutopilotMode,
+  WorkstationConfig,
+} from "../stateStore.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import type { AddressAutoSyncState } from "./addressAutoSync.ts";
+import type { WorkstationExceptionCard, WorkstationPhase } from "./livenessGuard.ts";
 
-export type WorkstationAutopilotMode = "assist_fill" | "confirm_once" | "full_auto";
-
-export interface WorkstationExceptionCard {
-  id: string;
-  kind:
-    | "auth_expired" | "captcha" | "making_refund_alert" | "dispatch_blocked" | "dispatch_ready"
-    | "awaiting_confirm" | "freight_over_limit" | "dispatch_wal_stuck" | "daily_slot_exhausted"
-    | "browser_disconnected" | "restart_storm" | "stock_mismatch" | "listing_fallback"
-    | "tax_redline" | "system_error";
-  severity: "critical" | "warn";
-  title: string;
-  detail: string;
-  createdAt: number;
-  sourcePhase?: WorkstationStateSnapshot["phase"] | "auto_reship";
-  externalOrderId?: string;
-  evidenceCopy?: string;
-  fallbackXlsxAction?: "product" | "stock";
-  skuCode?: string;
-  weaverId?: string;
-  weaverNo?: string;
-  checkpointKey?: string;
-  suggestedFreightFen?: number;
-  orderIds?: string[];
-}
+export type {
+  CloudWorkstationSettings,
+  WorkstationAutopilotMode,
+  WorkstationConfig,
+} from "../stateStore.ts";
+export type { WorkstationExceptionCard, WorkstationPhase } from "./livenessGuard.ts";
 
 export interface WorkstationLogEntry {
   ts: number;
   level: "info" | "ok" | "warn" | "error";
   text: string;
-}
-
-export interface WorkstationConfig {
-  channelDriver: ChannelDriverKind;
-  autopilotEnabled: boolean;
-  autopilotMode: WorkstationAutopilotMode;
-  syncIntervalMin: number;
-  enableAutoStockCruise: boolean;
-  doudianShopId: string;
-  primaryCarrier: string;
-  fallbackCarrier: string;
-  maxFreightFen: number;
-  templateProductId: string;
-  leafCategoryId: string;
-  cloudEndpointUrl: string;
-  cloudAdminToken: string;
-  deviceId?: string;
-  deviceRefreshToken?: string;
-  reconcileTimeCst?: string;
-  morningDispatchTimeCst?: string;
-  dispatchTimeCst?: string;
-  syncMode?: WorkstationSyncMode;
-  csvHotFolderDir?: string;
-  onlinePostDirectRpc?: boolean;
-  enableFrontierPush?: boolean;
-  autoCancelUnpickedRefunds?: boolean;
-  autoSkipBadAddress?: boolean;
-  autoResumeAfterVerify?: boolean;
-  autoReconcileDaily?: boolean;
-  desktopNotifyEnabled?: boolean;
-  alertWebhookUrl?: string;
-  alertWebhookEnabled?: boolean;
-  prodEndpointLocked?: boolean;
 }
 
 export interface ProdSwitchStatusSnapshot {
@@ -100,16 +56,9 @@ export interface ProdSwitchStatusSnapshot {
   prodEndpointLocked: boolean;
 }
 
-export interface CloudWorkstationSettings {
-  doudian?: { driver?: ChannelDriverKind; shipPolicy?: "dual" | "single" | "manual"; presaleCoolMin?: number; spotCoolMin?: number };
-  dispatch?: { douyinHorizonDays?: number };
-  entity?: { legalEntityId?: "sole_prop" | "ltd"; monthlyRevenueTaxAlertFen?: number; taxBrakeFen?: number; solePropMonthlyCeilingFen?: number };
-  alertWebhook?: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" };
-}
-
 export interface WorkstationStateSnapshot {
   running: boolean;
-  phase: "idle" | "self_check" | "readonly_sweep" | "sync_orders" | "sync_stock" | "dispatching" | "reconciling" | "creating_product" | "address_sync";
+  phase: WorkstationPhase;
   currentTaskText: string;
   cloudEnvStage: EnvStage;
   runtimeMode: WorkstationRuntimeMode;

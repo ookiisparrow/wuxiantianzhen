@@ -24,6 +24,8 @@ import {
   type EgoBrowserTransport,
   type PassiveCaptureResult,
 } from "../index.ts";
+import { toCancelPickupOutcome, toDispatchExecutionOutcome, toStockWriteOutcome } from "../ego/bookingOutcome.ts";
+import { failedOutcome, okOutcome, unknownOutcome } from "../outcome.ts";
 import { makeMockCloud } from "./_helpers.ts";
 
 const stubCloneListing = async (): Promise<CloneListingExecutionResult> => ({
@@ -988,4 +990,61 @@ process.stdin.on("end", () => {
       `cancelScheduledPickup must return writeOutcome ok (got ${JSON.stringify(cancelRes)})`,
     );
   });
+});
+
+test("[D3A-03] bookingOutcome rejects malformed Outcome payloads and maps dispatch failures to failedOutcome", () => {
+  const malformed: Array<{ label: string; value: unknown }> = [
+    { label: "bare ok", value: { status: "ok" } },
+    { label: "bare unknown", value: { status: "unknown" } },
+    { label: "ok wrong value object", value: { status: "ok", value: {} } },
+    { label: "unknown without reconcileRequired", value: { status: "unknown", reason: "timeout" } },
+    { label: "failed without retryable", value: { status: "failed", reason: "err" } },
+    { label: "failed blank reason", value: { status: "failed", retryable: false, reason: "  " } },
+  ];
+
+  const badDispatchArg = (value: unknown) =>
+    ({ ok: false, submitted: false, capturedTrackingNos: [], outcome: value }) as Parameters<typeof toDispatchExecutionOutcome>[0];
+  for (const c of malformed) {
+    assert.deepEqual(
+      toDispatchExecutionOutcome(badDispatchArg(c.value)),
+      failedOutcome("发件执行未通过", { retryable: false }),
+      `toDispatchExecutionOutcome must reject ${c.label}`,
+    );
+  }
+  const validDispatch = okOutcome({
+    submitted: true,
+    capturedTrackingNos: ["YT1"],
+    capturedWaybills: [{ externalOrderId: "O1", trackingNo: "YT1", carrierCode: "yuantong" }],
+  });
+  assert.equal(toDispatchExecutionOutcome(badDispatchArg(validDispatch)), validDispatch);
+  const validDispatchUnknown = unknownOutcome("timeout");
+  assert.equal(toDispatchExecutionOutcome(badDispatchArg(validDispatchUnknown)), validDispatchUnknown);
+
+  const badStockArg = (value: unknown) =>
+    ({ ok: false, skuCode: "SKU-1", error: "权限被拒绝", outcome: value }) as Parameters<typeof toStockWriteOutcome>[0];
+  for (const c of malformed) {
+    assert.deepEqual(
+      toStockWriteOutcome(badStockArg(c.value), 5),
+      failedOutcome("权限被拒绝", { retryable: false }),
+      `toStockWriteOutcome must reject ${c.label}`,
+    );
+  }
+  assert.deepEqual(
+    toStockWriteOutcome(badStockArg({ status: "ok", value: { skuCode: "SKU-1", readbackStock: Number.NaN } }), 5),
+    failedOutcome("权限被拒绝", { retryable: false }),
+  );
+  const validStock = okOutcome({ skuCode: "SKU-1", readbackStock: 5 });
+  assert.equal(toStockWriteOutcome(badStockArg(validStock), 5), validStock);
+
+  const badCancelArg = (value: unknown) =>
+    ({ outcome: "cancel_failed", detail: "按钮不可用", writeOutcome: value }) as Parameters<typeof toCancelPickupOutcome>[0];
+  for (const c of malformed) {
+    assert.deepEqual(
+      toCancelPickupOutcome(badCancelArg(c.value)),
+      failedOutcome("按钮不可用", { retryable: false }),
+      `toCancelPickupOutcome must reject ${c.label}`,
+    );
+  }
+  const validCancel = okOutcome({ status: "cancelled" as const, trackingNo: "YT1", detail: "ok" });
+  assert.equal(toCancelPickupOutcome(badCancelArg(validCancel)), validCancel);
 });

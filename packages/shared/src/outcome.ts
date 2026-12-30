@@ -1,3 +1,4 @@
+import { isRecord } from "./clientPrimitives.ts";
 import { AppError, ERROR_CODES } from "./errors.ts";
 
 export type OkOutcome<T> = { readonly status: "ok"; readonly value: T };
@@ -16,6 +17,19 @@ export type UnknownOutcome = {
 };
 
 export type Outcome<T> = OkOutcome<T> | FailedOutcome | UnknownOutcome;
+
+export function isOutcome<T = unknown>(v: unknown, isValue?: (value: unknown) => value is T): v is Outcome<T> {
+  if (!isRecord(v)) return false;
+  if (v.status === "ok") return Object.hasOwn(v, "value") && (isValue ? isValue(v.value) : true);
+  if (v.status === "failed") {
+    return typeof v.retryable === "boolean" && typeof v.reason === "string" && v.reason.trim().length > 0 &&
+      (v.faultCode === undefined || typeof v.faultCode === "string");
+  }
+  if (v.status === "unknown") {
+    return v.reconcileRequired === true && typeof v.reason === "string" && v.reason.trim().length > 0;
+  }
+  return false;
+}
 
 export function okOutcome<T>(value: T): OkOutcome<T> { return { status: "ok", value }; }
 
