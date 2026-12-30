@@ -700,9 +700,12 @@
       "id": "BP14-D7",
       "title": "reserveUniqueKeyTx 跨实体唯一性预留与 HARD_PREFIX_CATEGORY 补齐（Closes #228, Closes #227）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 91,
+      "cloudBundleBytes": 940963,
+      "note": "Extracted UNIQUE_KEY_PREFIXES, uniqueConfigLockKey, reserveUniqueKeyTx (with same-owner insert-conflict re-read), and releaseUniqueKeyTx in kit/config.ts and registered weaverPhone_, wxTx_, buyerOpenid_, and weaverOpenid_ in HARD_PREFIX_CATEGORY (Closes #227 item 2; HD-D3-03 keeps dirty_addr_changed auto-sync only). Enforced wxTx_ reservation in handleWxPaySuccessWebhook (buyerMall.ts) only when transitionPaymentStatus updates PaymentDoc (avoiding orphan locks on paid/refunded/absent payments), and upgraded synthetic wx_heal_ payments/locks atomically on delayed real webhooks. Hardened kit/auth.ts (Closes #228) with buyerOpenid_/weaverOpenid_ tx reservation, trimmed openid normalization, rotation release with whitespace guard, mismatched-phone rejection on both existing byOpenid and all racedByOpenid catch paths (including tx.insert uk_phone rollback). Removed manual PHONE_LOCK_PREFIX special-casing and phoneLockKey/ownerOf/denyCfgKey in catalogAdmin.ts while releasing normalized/raw legacy phones safely. Fixed phoneUniqueDb tx.insert wrapping and added 12 #228/#227//interrogate regression checks in transaction_races.test.ts (explicit COLLECTIONS.CONFIG keys, no bare *_ regex). Pre-existing wxCloudAdapter.ts plain { errCode, errMsg } duplicate-key gap tracked in #306. netProdLines=+91 (config +37, auth +34, buyerMall +23, catalogAdmin -3); dist/cloud/wxtz-api=940,963 B (918.91 KiB, headroom=72,797 B / 71.09 KiB); smoke:cloud ok (coldStartMs=0.94ms); all 4 formal models + 19/19 mutants PASS.",
       "dependsOn": [
         "BP14-D6"
       ],

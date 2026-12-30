@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import crypto from "node:crypto";
 import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, asNotificationId, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type NotificationDoc, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
+import type { DbAdapter, TxDbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
 export interface WarehouseAddressValue {
@@ -195,11 +196,47 @@ const HARD_EXACT_CATEGORY: Readonly<Record<string, ReservedConfigCategory>> = {
   settlementBatchLock: "lease", dispatchTickLock: "lease",
   ledgerReconcileCheckpoint: SYS, analyticsSnapshot: SYS, alertWebhook: SYS,
 };
+export const UNIQUE_KEY_PREFIXES = ["weaverPhone_", "wxTx_", "buyerOpenid_", "weaverOpenid_"] as const;
+export type UniqueKeyPrefix = (typeof UNIQUE_KEY_PREFIXES)[number];
 const HARD_PREFIX_CATEGORY: ReadonlyArray<readonly [string, ReservedConfigCategory]> = [
   [ADMIN_DEVICE_SESSION_PREFIX, "device_session"],
   ["weaverNo_", "sequence"], ["weaverSeq_", "sequence"], ["yarn_prepaid_", "legacy_capital"],
+  ...UNIQUE_KEY_PREFIXES.map((p) => [p, SYS] as const),
   ["bag_sticker_replenish:", SYS], ["yarnExport_", SYS], ["samplePickupResched_", SYS], ["outboundBlast_", SYS],
 ];
+export const uniqueConfigLockKey = (prefix: UniqueKeyPrefix, value: string): string => {
+  const clean = typeof value === "string" ? value.trim() : "";
+  if (!clean) badCfg(`唯一性预留键 ${prefix} 值不能为空`);
+  return `${prefix}${crypto.createHash("sha256").update(clean).digest("hex").slice(0, 32)}`;
+};
+const readUniqueLockOwner = (doc: SystemConfigDoc | null): string | undefined =>
+  readConfigValue<string | undefined>(doc, "ownerId", undefined) ?? readConfigValue<string | undefined>(doc, "ownerUserId", undefined);
+export async function reserveUniqueKeyTx(
+  tx: TxDbAdapter, prefix: UniqueKeyPrefix, value: string, ownerId: string,
+  opts?: { conflictMessage?: string; nowUtcMs?: number },
+): Promise<string> {
+  const cleanOwner = typeof ownerId === "string" ? ownerId.trim() : "";
+  if (!cleanOwner) badCfg(`唯一性预留键 ${prefix} ownerId 不能为空`);
+  const lockKey = uniqueConfigLockKey(prefix, value);
+  const conflict = () => new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, opts?.conflictMessage ?? `唯一键 ${prefix} 已被其他记录占用`);
+  const existing = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, lockKey);
+  if (existing) {
+    if (readUniqueLockOwner(existing) !== cleanOwner) throw conflict();
+    return lockKey;
+  }
+  const payload = prefix === "weaverPhone_" ? { ownerId: cleanOwner, ownerUserId: cleanOwner } : { ownerId: cleanOwner };
+  if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: lockKey, ...payload, value: payload, updatedAt: opts?.nowUtcMs ?? Date.now() })).inserted) {
+    const raced = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, lockKey);
+    if (raced && readUniqueLockOwner(raced) === cleanOwner) return lockKey;
+    throw conflict();
+  }
+  return lockKey;
+}
+export async function releaseUniqueKeyTx(tx: TxDbAdapter, prefix: UniqueKeyPrefix, value: string, ownerId: string): Promise<void> {
+  const lockKey = uniqueConfigLockKey(prefix, value);
+  const existing = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, lockKey);
+  if (existing && readUniqueLockOwner(existing) === ownerId.trim()) await tx.remove(COLLECTIONS.CONFIG, lockKey);
+}
 const SCOPED_EXACT_WRITERS: Readonly<Record<string, readonly string[]>> = {
   dailyReconcile: CRON_WRITERS, recruitGate: CRON_WRITERS, workstationHeartbeat: ["workstation", "system_cron"],
 };

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { CLOUD_INDEX_SPEC, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asWeaverAccountId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, listOpenDeadLetters, loginOrMergeUser, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertReviewerAccount, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, classifyReservedConfigKey, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, getSystemConfig, handleWxPaySuccessWebhook, holdPackageByAdmin, isHardProtectedConfigKey, ledgerKeyPay, listOpenDeadLetters, loginOrMergeUser, mergeSystemConfig, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, reserveUniqueKeyTx, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertConfigDocAtomic, upsertReviewerAccount, upsertSystemConfig, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -1039,27 +1040,38 @@ test("#207: degraded sparse+unique inventory and app-layer concurrency-safe dupl
 
   // 3) Same-entity concurrency checks for users.buyerOpenid, users.weaverOpenid, and payments.wxTransactionId.
   //    CloudBase enforces non-sparse users.uk_phone (MgoIsUnique:true), so emulate that constraint for
-  //    same-phone loginOrMergeUser recovery; cross-phone / cross-order gaps are tracked in #228.
+  //    same-phone loginOrMergeUser recovery; cross-phone / cross-order guards are verified in the #228 test below.
   const claimedPhones = new Set<string>();
+  const wrapInsert = (insertFn: DbAdapter["insert"], pendingPhones?: string[]): DbAdapter["insert"] => async (col, doc) => {
+    let addedPhone: string | undefined;
+    if (col === COLLECTIONS.USERS) {
+      const phone = (doc as UserDoc).phone;
+      if (phone && (claimedPhones.has(phone) || pendingPhones?.includes(phone))) return { inserted: false };
+      if (phone) { if (pendingPhones) pendingPhones.push(phone); else claimedPhones.add(phone); addedPhone = phone; }
+    }
+    const res = await insertFn(col, doc);
+    if (!res.inserted && addedPhone) {
+      if (pendingPhones) { const idx = pendingPhones.indexOf(addedPhone); if (idx >= 0) pendingPhones.splice(idx, 1); }
+      else claimedPhones.delete(addedPhone);
+    }
+    return res;
+  };
   const phoneUniqueDb: DbAdapter = {
-    get: db.get.bind(db),
-    find: db.find.bind(db),
-    findWhere: db.findWhere.bind(db),
-    put: db.put.bind(db),
-    atomicUpdate: db.atomicUpdate.bind(db),
-    remove: db.remove.bind(db),
-    transaction: db.transaction.bind(db),
-    insert: async (col, doc) => {
-      let addedPhone: string | undefined;
-      if (col === COLLECTIONS.USERS) {
-        const phone = (doc as UserDoc).phone;
-        if (phone && claimedPhones.has(phone)) return { inserted: false };
-        if (phone) { claimedPhones.add(phone); addedPhone = phone; }
-      }
-      const res = await db.insert(col, doc);
-      if (!res.inserted && addedPhone) claimedPhones.delete(addedPhone);
-      return res;
-    },
+    get: db.get.bind(db), find: db.find.bind(db), findWhere: db.findWhere.bind(db),
+    put: db.put.bind(db), atomicUpdate: db.atomicUpdate.bind(db), remove: db.remove.bind(db),
+    insert: wrapInsert(db.insert.bind(db)),
+    transaction: <T>(fn: (tx: TxDbAdapter) => Promise<T>) => db.transaction(async (realTx) => {
+      const pendingPhones: string[] = [];
+      const wrappedTx: TxDbAdapter = {
+        isTransaction: true, get: realTx.get.bind(realTx), put: realTx.put.bind(realTx),
+        atomicUpdate: realTx.atomicUpdate.bind(realTx), remove: realTx.remove.bind(realTx),
+        transaction: async (inner) => inner(wrappedTx),
+        insert: wrapInsert(realTx.insert.bind(realTx), pendingPhones),
+      };
+      const out = await fn(wrappedTx);
+      for (const p of pendingPhones) claimedPhones.add(p);
+      return out;
+    }),
   };
   const bLogin = await Promise.all([
     loginOrMergeUser(phoneUniqueDb, { app: "mp-buyer", openid: "oid_i207_buyer", phone: "13982070201", nowUtcMs: T0 + 50 }),
@@ -1083,4 +1095,225 @@ test("#207: degraded sparse+unique inventory and app-layer concurrency-safe dupl
   ]);
   assert.equal((await db.find<PaymentDoc>(COLLECTIONS.PAYMENTS, (p) => p.wxTransactionId === "WX_TX_I207_SAME")).length, 1);
   assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e._id === ledgerKeyPay(ord._id))).length, 1);
+});
+
+test("#228 & #227: cross-entity unique reservations serialize openid/wxTransactionId/phone locks and register HARD_PREFIX_CATEGORY", async () => {
+  const sha32 = (v: string) => crypto.createHash("sha256").update(v).digest("hex").slice(0, 32);
+  const db = new InMemoryDb();
+  const { mtoProductId } = await seedCatalog(db, { now: T0, products: true });
+
+  // 1) #227 item 2 + #228: all 4 lock prefixes are hard-protected across config APIs
+  for (const key of ["weaverPhone_testkey", "wxTx_testkey", "buyerOpenid_testkey", "weaverOpenid_testkey"] as const) {
+    assert.deepEqual(classifyReservedConfigKey(key), { category: "system_internal", hardProtected: true });
+    assert.equal(isHardProtectedConfigKey(key), true);
+    await assert.rejects(() => upsertConfigDocAtomic(db, key, () => ({ _id: key, value: { spoof: 1 }, updatedAt: T0 })), (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => mergeSystemConfig(db, key, { spoof: 1 }, T0, undefined, "system_cron"), (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => upsertSystemConfig(db, key, { spoof: 1 }, "usr_admin_01", T0), (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => getSystemConfig(db, key), (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN);
+  }
+
+  // 2) Concurrent loginOrMergeUser with same openid and distinct phones yields strictly 1 winner
+  for (const [app, openidField, oid, phoneA, phoneB] of [
+    ["mp-buyer", "buyerOpenid", "oid_dup_buyer", "13911110001", "13911110002"],
+    ["mp-weaver", "weaverOpenid", "oid_dup_weaver", "13922220001", "13922220002"],
+  ] as const) {
+    const race = await Promise.allSettled([
+      loginOrMergeUser(db, { app, openid: oid, phone: phoneA, nowUtcMs: T0 + 100 }),
+      loginOrMergeUser(db, { app, openid: oid, phone: phoneB, nowUtcMs: T0 + 100 }),
+    ]);
+    const ok = race.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof loginOrMergeUser>>> => r.status === "fulfilled");
+    const err = race.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    assert.deepEqual([ok.length, ok[0]?.value.created, err.length, (err[0]?.reason as { code?: string })?.code], [1, true, 1, ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY]);
+    assert.equal((await db.find<UserDoc>(COLLECTIONS.USERS, (u) => u[openidField] === oid)).length, 1);
+  }
+
+  // 3) mergeExistingUserByPhone: concurrent bind rejects loser; allowOpenidRebind releases old lock & blocks stealing active lock
+  await putMany(db, [
+    [COLLECTIONS.USERS, mkWeaver("usr_228_m1", { phone: "13933330001", roles: ["buyer"], buyerOpenid: undefined })],
+    [COLLECTIONS.USERS, mkWeaver("usr_228_m2", { phone: "13933330002", roles: ["buyer"], buyerOpenid: undefined })],
+  ]);
+  const mergeRace = await Promise.allSettled([
+    loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_merge_shared", phone: "13933330001", nowUtcMs: T0 + 110 }),
+    loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_merge_shared", phone: "13933330002", nowUtcMs: T0 + 110 }),
+  ]);
+  const mOk = mergeRace.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof loginOrMergeUser>>> => r.status === "fulfilled");
+  const mErr = mergeRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([mOk.length, mErr.length, (mErr[0]?.reason as { code?: string })?.code], [1, 1, ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY]);
+  const boundUserId = mOk[0]!.value.user._id;
+  const boundPhone = mOk[0]!.value.user.phone;
+  const otherPhone = boundPhone === "13933330001" ? "13933330002" : "13933330001";
+  const otherUserId = boundUserId === "usr_228_m1" ? asUserId("usr_228_m2") : asUserId("usr_228_m1");
+  await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_merge_other", phone: otherPhone, nowUtcMs: T0 + 120 });
+  // Attempting to rebind boundUser onto otherUser's active openid must fail without dropping oid_merge_shared lock
+  await assert.rejects(
+    () => loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_merge_other", phone: boundPhone, allowOpenidRebind: true, nowUtcMs: T0 + 130 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  assert.ok(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `buyerOpenid_${sha32("oid_merge_shared")}`));
+  // Rotating boundUser to a fresh openid releases oid_merge_shared so otherUser can later claim it
+  await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_merge_rotated", phone: boundPhone, allowOpenidRebind: true, nowUtcMs: T0 + 140 });
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `buyerOpenid_${sha32("oid_merge_shared")}`), null);
+  const reclaimed = await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_merge_shared", phone: otherPhone, allowOpenidRebind: true, nowUtcMs: T0 + 150 });
+  assert.equal(reclaimed.user._id, otherUserId);
+
+  // 4) Duplicate-phone tx insert failure rolls back losing openid lock (no orphan lock in CONFIG)
+  const phoneTaken = "13944440001";
+  let blockSecondInsert = true;
+  const conflictInsertDb: DbAdapter = {
+    get: db.get.bind(db), find: db.find.bind(db), findWhere: db.findWhere.bind(db),
+    put: db.put.bind(db), atomicUpdate: db.atomicUpdate.bind(db), remove: db.remove.bind(db),
+    insert: db.insert.bind(db),
+    transaction: <T>(fn: (tx: TxDbAdapter) => Promise<T>) => db.transaction(async (realTx) => {
+      const wrappedTx: TxDbAdapter = {
+        isTransaction: true,
+        get: realTx.get.bind(realTx), put: realTx.put.bind(realTx),
+        atomicUpdate: realTx.atomicUpdate.bind(realTx), remove: realTx.remove.bind(realTx),
+        transaction: async (inner) => inner(wrappedTx),
+        insert: async (col, doc) => {
+          if (col === COLLECTIONS.USERS && blockSecondInsert && (doc as UserDoc).phone === phoneTaken) {
+            blockSecondInsert = false;
+            return { inserted: false };
+          }
+          return realTx.insert(col, doc);
+        },
+      };
+      return fn(wrappedTx);
+    }),
+  };
+  await assert.rejects(
+    () => loginOrMergeUser(conflictInsertDb, { app: "mp-buyer", openid: "oid_rollback_clean", phone: phoneTaken, nowUtcMs: T0 + 160 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `buyerOpenid_${sha32("oid_rollback_clean")}`), null);
+
+  // 5) Concurrent handleWxPaySuccessWebhook for two distinct orders with same wxTransactionId yields strictly 1 winner
+  const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_228_pay_b", phone: "13955550001", nowUtcMs: T0 + 170 })).user;
+  const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_228_pay_w", phone: "13955550002", nowUtcMs: T0 + 170 })).user;
+  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaver._id, () => true, (u) => ({ ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300 }));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("addr_228_pay", buyer._id, "buyer_recv"));
+  const o1 = (await createMpBuyerOrder(db, { buyerUserId: buyer._id, productId: mtoProductId, receiverAddrId: "addr_228_pay", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 + 180 })).order;
+  const o2 = (await createMpBuyerOrder(db, { buyerUserId: buyer._id, productId: mtoProductId, receiverAddrId: "addr_228_pay", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 + 180 })).order;
+  const payRace = await Promise.allSettled([
+    handleWxPaySuccessWebhook(db, { orderId: o1._id, wxTransactionId: "WX_TX_CROSS_ORDER_DUP", nowUtcMs: T0 + 190 }),
+    handleWxPaySuccessWebhook(db, { orderId: o2._id, wxTransactionId: "WX_TX_CROSS_ORDER_DUP", nowUtcMs: T0 + 190 }),
+  ]);
+  const pOk = payRace.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof handleWxPaySuccessWebhook>>> => r.status === "fulfilled");
+  const pErr = payRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([pOk.length, pOk[0]?.value.alreadyProcessed, pErr.length, (pErr[0]?.reason as { code?: string })?.code], [1, false, 1, ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY]);
+  assert.equal((await db.find<PaymentDoc>(COLLECTIONS.PAYMENTS, (p) => p.wxTransactionId === "WX_TX_CROSS_ORDER_DUP")).length, 1);
+  const [ord1After, ord2After] = await Promise.all([db.get<OrderDoc>(COLLECTIONS.ORDERS, o1._id), db.get<OrderDoc>(COLLECTIONS.ORDERS, o2._id)]);
+  assert.deepEqual([ord1After?.status, ord2After?.status].sort(), ["paid", "unpaid"]);
+
+  // 6) Legacy weaverPhone_ lock with only ownerUserId is honored and released on phone change
+  const legacyPhone = "13966660001";
+  const legacyKey = `weaverPhone_${sha32(legacyPhone)}`;
+  const legUid = asUserId("usr_228_leg_w");
+  await putMany(db, [
+    [COLLECTIONS.CONFIG, { _id: legacyKey, ownerUserId: legUid, value: { ownerUserId: legUid }, updatedAt: T0 }],
+    [COLLECTIONS.USERS, mkWeaver(legUid, { phone: legacyPhone, weaverNo: "ZJ26881", pool: "mp" })],
+  ]);
+  await assert.rejects(
+    () => upsertWeaverProfileService(db, { userId: asUserId("usr_228_other_w"), phone: legacyPhone, realName: "冒领", weaverNo: "ZJ26882", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "测试路1号" } }, { now: T0 + 200 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  await upsertWeaverProfileService(db, { userId: legUid, phone: "13966660002", realName: "已换号", weaverNo: "ZJ26881", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "测试路2号" } }, { now: T0 + 210 });
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, legacyKey), null);
+
+  // 7) Orphan wxTx_ lock is NOT leaked when PaymentDoc is already paid/refunded or absent
+  const oPaidPay = (await createMpBuyerOrder(db, { buyerUserId: buyer._id, productId: mtoProductId, receiverAddrId: "addr_228_pay", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 + 220 })).order;
+  await patchDoc(db, COLLECTIONS.PAYMENTS, paymentId(oPaidPay._id), (p) => ({ ...p, status: "paid" as const, wxTransactionId: "WX_REAL_KEEP", paidAt: T0 + 220 }));
+  await handleWxPaySuccessWebhook(db, { orderId: oPaidPay._id, wxTransactionId: "WX_NO_LEAK_PAID", nowUtcMs: T0 + 225 });
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `wxTx_${sha32("WX_NO_LEAK_PAID")}`), null);
+
+  const oMissingPay = mkOrder("ord_228_nopay", { buyerUserId: buyer._id, status: "unpaid", skuCode: "TZ-SASA-01" });
+  await db.insert(COLLECTIONS.ORDERS, oMissingPay);
+  await handleWxPaySuccessWebhook(db, { orderId: oMissingPay._id, wxTransactionId: "WX_NO_LEAK_ABSENT", nowUtcMs: T0 + 227 });
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `wxTx_${sha32("WX_NO_LEAK_ABSENT")}`), null);
+
+  // 8) Delayed real webhook upgrades synthetic wx_heal_<ordId> payment & swaps wxTx_ lock atomically
+  const oHeal = (await createMpBuyerOrder(db, { buyerUserId: buyer._id, productId: mtoProductId, receiverAddrId: "addr_228_pay", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 + 230 })).order;
+  await sweepExpiredUnpaidOrders(db, T0 + 230 + 30 * MINUTE_MS, { paymentPort: { queryOrder: async () => ({ tradeState: "SUCCESS" as const }) } });
+  const oSteal = (await createMpBuyerOrder(db, { buyerUserId: buyer._id, productId: mtoProductId, receiverAddrId: "addr_228_pay", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 + 230 + 31 * MINUTE_MS })).order;
+  const healPayKey = `wx_heal_${oHeal._id}`;
+  assert.equal((await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(oHeal._id)))?.wxTransactionId, healPayKey);
+  const realAfterHeal = await handleWxPaySuccessWebhook(db, { orderId: oHeal._id, wxTransactionId: "42000099990001", nowUtcMs: T0 + 230 + 31 * MINUTE_MS });
+  assert.equal(realAfterHeal.alreadyProcessed, true);
+  assert.equal((await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(oHeal._id)))?.wxTransactionId, "42000099990001");
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `wxTx_${sha32(healPayKey)}`), null);
+  await assert.rejects(
+    () => handleWxPaySuccessWebhook(db, { orderId: oSteal._id, wxTransactionId: "42000099990001", nowUtcMs: T0 + 230 + 32 * MINUTE_MS }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, oSteal._id))?.status, "unpaid");
+
+  // 9) isInsertConflict rejects mismatched phone when racing caller bound openid to another phone
+  let injectedRace = true;
+  const raceInsertDb: DbAdapter = {
+    get: db.get.bind(db), find: db.find.bind(db), findWhere: db.findWhere.bind(db),
+    put: db.put.bind(db), atomicUpdate: db.atomicUpdate.bind(db), remove: db.remove.bind(db),
+    insert: db.insert.bind(db),
+    transaction: <T>(fn: (tx: TxDbAdapter) => Promise<T>) => db.transaction(async (realTx) => {
+      const wrappedTx: TxDbAdapter = {
+        isTransaction: true, get: realTx.get.bind(realTx), put: realTx.put.bind(realTx),
+        atomicUpdate: realTx.atomicUpdate.bind(realTx), remove: realTx.remove.bind(realTx),
+        transaction: async (inner) => inner(wrappedTx),
+        insert: async (col, doc) => {
+          if (col === COLLECTIONS.USERS && injectedRace && (doc as UserDoc).phone === "13977770002") {
+            injectedRace = false;
+            await db.insert(COLLECTIONS.USERS, mkWeaver("usr_228_racer", { phone: "13977770001", roles: ["buyer"], buyerOpenid: "oid_insert_race_mismatch" }));
+            return { inserted: false };
+          }
+          return realTx.insert(col, doc);
+        },
+      };
+      return fn(wrappedTx);
+    }),
+  };
+  await assert.rejects(
+    () => loginOrMergeUser(raceInsertDb, { app: "mp-buyer", openid: "oid_insert_race_mismatch", phone: "13977770002", nowUtcMs: T0 + 240 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+
+  // 10) Openid trimming matches legacy user, blocks padded hijack, and trims on signup/rebind
+  await db.insert(COLLECTIONS.USERS, mkWeaver("usr_228_pad_leg", { phone: "13988880001", roles: ["buyer"], buyerOpenid: "oid_pad_leg" }));
+  await assert.rejects(
+    () => loginOrMergeUser(db, { app: "mp-buyer", openid: " oid_pad_leg ", phone: "13988880002", nowUtcMs: T0 + 250 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  const padSignup = await loginOrMergeUser(db, { app: "mp-buyer", openid: " oid_pad_new ", phone: "13988880003", nowUtcMs: T0 + 251 });
+  assert.equal(padSignup.user.buyerOpenid, "oid_pad_new");
+  assert.equal((await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_pad_new", nowUtcMs: T0 + 252 })).user._id, padSignup.user._id);
+
+  // 11) Legacy whitespace/unnormalized phone & openid release safely without VALIDATION_ERROR or orphan lock
+  const wsUid = asUserId("usr_228_ws_phone");
+  await db.insert(COLLECTIONS.USERS, mkWeaver(wsUid, { phone: "   ", weaverNo: "ZJ26883", pool: "mp" }));
+  await upsertWeaverProfileService(db, { userId: wsUid, phone: "13988880011", realName: "补号", weaverNo: "ZJ26883", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "测试路3号" } }, { now: T0 + 260 });
+  const unnormUid = asUserId("usr_228_unnorm_phone");
+  const normOldKey = `weaverPhone_${sha32("13988880012")}`;
+  await putMany(db, [
+    [COLLECTIONS.CONFIG, { _id: normOldKey, ownerUserId: unnormUid, value: { ownerUserId: unnormUid }, updatedAt: T0 }],
+    [COLLECTIONS.USERS, mkWeaver(unnormUid, { phone: "+86 139-8888-0012", weaverNo: "ZJ26885", pool: "mp" })],
+  ]);
+  await upsertWeaverProfileService(db, { userId: unnormUid, phone: "13988880013", realName: "归一化换号", weaverNo: "ZJ26885", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", detail: "测试路4号" } }, { now: T0 + 265 });
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, normOldKey), null);
+  await db.insert(COLLECTIONS.USERS, mkWeaver("usr_228_ws_oid", { phone: "13988880014", roles: ["buyer"], buyerOpenid: "   ", unionid: "u_ws_oid" }));
+  const wsOidRes = await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_ws_clean", phone: "13988880014", unionid: "u_ws_oid", nowUtcMs: T0 + 270 });
+  assert.equal(wsOidRes.user.buyerOpenid, "oid_ws_clean");
+
+  // 12) reserveUniqueKeyTx re-reads lock owner on insert conflict so same-owner races succeed idempotently
+  await db.insert(COLLECTIONS.CONFIG, { _id: `wxTx_${sha32("WX_SAME_OWNER")}`, ownerId: "ord_same", value: { ownerId: "ord_same" }, updatedAt: T0 });
+  const sameOwnerKey = await db.transaction(async (realTx) => {
+    let readOnce = false;
+    const staleTx: TxDbAdapter = {
+      isTransaction: true,
+      get: async (col, id) => {
+        if (id === `wxTx_${sha32("WX_SAME_OWNER")}` && !readOnce) { readOnce = true; return null; }
+        return realTx.get(col, id);
+      },
+      insert: realTx.insert.bind(realTx), put: realTx.put.bind(realTx), atomicUpdate: realTx.atomicUpdate.bind(realTx), remove: realTx.remove.bind(realTx),
+      transaction: async (inner) => inner(staleTx),
+    };
+    return reserveUniqueKeyTx(staleTx, "wxTx_", "WX_SAME_OWNER", "ord_same", { nowUtcMs: T0 + 280 });
+  });
+  assert.equal(sameOwnerKey, `wxTx_${sha32("WX_SAME_OWNER")}`);
 });
