@@ -2,6 +2,7 @@ import { DOUDIAN_PAGE_URLS } from "./doudian/urls.ts";
 import { DOUDIAN_FORBIDDEN_TITLE_WORDS, computeDoudianTitleByteLength, findForbiddenTitleWords } from "./doudian/rulesCore.ts";
 import { AppError, ERROR_CODES } from "./errors.ts";
 import type { DoudianOutboundOrderId } from "./doudian/orderIdentity.ts";
+import type { EscalationDecision } from "./doudian/autonomy.ts";
 import type { OrderFulfillmentCard } from "./doudian/types.ts";
 import type { DoudianShopProfile } from "./envStage.ts";
 export type ChannelDriverKind = "ego_cdp" | "doudian_openapi";
@@ -79,11 +80,12 @@ export interface OrdersPullResult {
 export interface DispatchWaveOptions {
   singleWeaverId?: string; mode?: "assist_fill" | "confirm_once" | "full_auto"; overrideMaxFreightFen?: number;
 }
+export type DispatchWaveBlockKind = Extract<EscalationDecision, { route: "escalate_l3" }>["kind"] | "blast_breaker_open" | "partial_dispatch_failed";
 export interface DispatchWaveDetail {
   weaverId: string; weaverNo: string;
   outcome: "submitted" | "awaiting_confirm" | "assist_filled" | "blocked" | "skipped";
   reason?: string; trackingNos?: string[];
-  failedOrderIds?: string[]; suggestedFreightFen?: number; blockKind?: string;
+  failedOrderIds?: string[]; suggestedFreightFen?: number; blockKind?: DispatchWaveBlockKind | (string & {});
 }
 export interface DispatchWaveResult {
   driver: ChannelDriverKind; dispatchedWeavers: number; capturedWaybills: number;

@@ -27,14 +27,15 @@ export interface Kuaidi100Config {
 }
 export interface Kuaidi100AckResponse { result: boolean; returnCode: string; message: string }
 export interface NormalizedKuaidi100Webhook {
-  packageId?: string; thirdOrderId?: string; taskId?: string; orderId?: string; state: string;
+  packageId?: string; thirdOrderId?: string; taskId?: string; orderId?: string; state: Kuaidi100WebhookState;
   trackingNo?: string; carrierCode?: string; courierName?: string; courierPhone?: string; pickupCode?: string;
   shippingCostFen?: Fen; rawStatusCode?: string;
 }
+export const CANONICAL_WEBHOOK_STATES = ["in_progress", "in_transit", "picked_up", "pickup_failed", "transit_alert", "signed", "settled_fee", "cancelled", "lost"] as const;
+export type Kuaidi100WebhookState = (typeof CANONICAL_WEBHOOK_STATES)[number];
 const IN_PROGRESS_STATUS_CODES = new Set(["0", "1", "2", "3", "4", "5", "6", "7", "8", "16", "100", "101", "102", "103", "200", "201", "202", "203", "400", "600", "601"]);
-const SPECIAL_STATUS_TO_STATE: Readonly<Record<string, string>> = { "9": "cancelled", "10": "picked_up", "11": "pickup_failed", "12": "transit_alert", "13": "signed", "14": "transit_alert", "15": "settled_fee", "99": "cancelled", "610": "pickup_failed" };
-const CANONICAL_WEBHOOK_STATES = new Set(["in_progress", "in_transit", "picked_up", "pickup_failed", "transit_alert", "signed", "settled_fee", "cancelled", "lost"]);
-const FREIGHT_BEARING_STATES = new Set(["picked_up", "signed", "settled_fee"]);
+const SPECIAL_STATUS_TO_STATE: Readonly<Record<string, Kuaidi100WebhookState>> = { "9": "cancelled", "10": "picked_up", "11": "pickup_failed", "12": "transit_alert", "13": "signed", "14": "transit_alert", "15": "settled_fee", "99": "cancelled", "610": "pickup_failed" };
+const FREIGHT_BEARING_STATES: ReadonlySet<Kuaidi100WebhookState> = new Set(["picked_up", "signed", "settled_fee"]);
 function formatFullAddress(addr: Pick<AddressDoc, "province" | "city" | "district" | "detail">): string {
   const detail = addr.detail.trim();
   if (!detail) return "";
@@ -124,7 +125,7 @@ export function parseKuaidi100FormBody(rawBody: string): { paramRaw: string; sig
 export const formatKuaidi100Ack = (ok: boolean, message?: string, returnCode?: string): Kuaidi100AckResponse =>
   ({ result: ok, returnCode: returnCode ?? (ok ? "200" : "500"), message: message ?? (ok ? "成功" : "失败") });
 const POLL_WEBHOOK_STATUSES = new Set(["polling", "shutdown", "abort", "updateall"]);
-const POLL_LAST_RESULT_STATE_MAP: Readonly<Record<string, string>> = {
+const POLL_LAST_RESULT_STATE_MAP: Readonly<Record<string, Kuaidi100WebhookState>> = {
   "0": "in_transit", "1": "picked_up", "2": "transit_alert", "3": "signed",
   "4": "transit_alert", "5": "in_transit", "6": "transit_alert", "7": "in_transit",
   "8": "in_transit", "14": "transit_alert",
@@ -132,9 +133,11 @@ const POLL_LAST_RESULT_STATE_MAP: Readonly<Record<string, string>> = {
 export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): NormalizedKuaidi100Webhook {
   const dataObj = isPlainRecord(raw.data) ? raw.data : undefined;
   const lastResultObj = isPlainRecord(raw.lastResult) ? raw.lastResult : undefined;
-  let state = pickNonEmptyString(raw.state), rawStatusCode: string | undefined;
-  if (state) {
-    if (!CANONICAL_WEBHOOK_STATES.has(state)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `不支持的快递100回调状态 state: ${state}`, { state });
+  const rawState = pickNonEmptyString(raw.state);
+  let state: Kuaidi100WebhookState | undefined, rawStatusCode: string | undefined;
+  if (rawState) {
+    state = CANONICAL_WEBHOOK_STATES.find((s) => s === rawState);
+    if (!state) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `不支持的快递100回调状态 state: ${rawState}`, { state: rawState });
   } else {
     const sv = dataObj?.status ?? raw.status;
     if (typeof sv === "number" && Number.isInteger(sv)) rawStatusCode = String(sv);
