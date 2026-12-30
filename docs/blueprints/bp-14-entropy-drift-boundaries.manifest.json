@@ -635,9 +635,12 @@
       "id": "BP14-D5",
       "title": "sweepOffers 与 sweepPhotoReviewSla 单实体毒丸隔离与同事务 SLA 告警票据",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 63,
+      "cloudBundleBytes": 1002627,
+      "note": "Wrapped dispatch.ts:857 expiredOffers (service=dispatch, operation=sweep_expired_offer, no onHoldPackage so stale offers cannot hold healthy making packages) and photoReviewOps.ts:263 overdue reviews (service=fulfillment_qc, operation=sweep_photo_review_sla) in runQuarantinedEntityStep + BatchSystemicFaultTracker. Moved slaAlertedAt CAS, ensureIdempotentAlertTicket, emitAdminSystemAlert, and freshPkg cancelled check into one transaction to eliminate lost SLA alerts and cancel TOCTOU. Added BatchSystemicFaultTracker to fulfillment.ts:301 sweepUnscheduledMpPickups while preserving single-error DLQ/alert behavior below threshold (rootcause_a1.test.ts). Hardened after 2-way /interrogate: mapped TxAbortSentinel and isRetryableTxConflictError (DATABASE_TRANSACTION_CONFLICT) to AppError(CAS_CONFLICT) so faultTracker is not reset and contended offers/reviews are not quarantined; validated shipment_qc targetIds before getManyByIds and quarantined invalid targetIds inside runQuarantinedEntityStep; skipped already-alerted non-cancelled valid-target reviews before runQuarantinedEntityStep so zero-IO skips never reset faultTracker; guarded recordDeadLetter/emitFulfillmentAlert in fulfillment.ts against systemic DB IO errors after a systemic DB IO failure in scheduleMpPickupForShipment. Out-of-scope kit/resilience.ts, kit/concurrency.ts, and pre-existing fulfillment.ts fall-through tracked in #295. Updated legacy assertions in transaction_races.test.ts:358 and wave2a_t10a_dispatch_dual_tier.test.ts:244; added BP14-D5.1..4 in bp10_04_quarantine_and_blast_breaker.test.ts. netProdLines=+63 (dispatch +10, photoReviewOps +43, fulfillment +10); dist/cloud/wxtz-api=1,002,627 B (+1,838 B vs 1,000,789 B; headroom vs 990 KiB=11,133 B / 10.87 KiB); formal:blind-qc-sla main (6,975 gen / 1,877 distinct / 0 deadlocks) + 4/4 mutants PASS; smoke:cloud ok (coldStartMs=0.9ms).",
       "dependsOn": [
         "BP14-D4"
       ],

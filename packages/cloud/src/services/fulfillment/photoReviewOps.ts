@@ -1,16 +1,17 @@
 import {
   COLLECTIONS, AppError, ERROR_CODES, REVIEW_REJECT_PART_TAGS, addAwakeHoursCst, asPackageId, asPhotoReviewId, asReviewerAccountId, formatCstYmd,
-  type OrderPackageDoc, type PhotoReviewDoc, type RecruitFunnelId, type ReviewDecisionDoc, type ReviewerAccountDoc,
+  type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type RecruitFunnelId, type ReviewDecisionDoc, type ReviewerAccountDoc,
   type ReviewVerdict, type StyleDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { runBounded } from "../../kit/concurrency.ts";
 import { hashReviewerPassword, sanitizeReviewerForClient, verifyReviewerPasswordAsync, type ClientSafeReviewerDoc } from "../../kit/crypto.ts";
-import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
+import { getManyByIds, isRetryableTxConflictError, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { applyFunnelReviewOutcomeTx, approveFunnelReviewTx } from "../../kit/funnelTransition.ts";
 import { newReviewId, recruitFunnelId, reviewDecisionId, reviewerAccountId } from "../../kit/ids.ts";
 import { casPatchDoc, closeOpenQcReviewsTx, formatPackageItemsSummary, hasActiveAftersaleFreeze, isCancelledNonKeptStockPkg, isKeptStockQcPkg } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
+import { BatchSystemicFaultTracker, runQuarantinedEntityStep } from "../../kit/resilience.ts";
 import { applyQcOutcomeToWeaverUser } from "../../kit/speed.ts";
 import { mustTransitionDoc, transitionPhotoReviewTx } from "../../kit/transition.ts";
 import type { NotificationPort } from "../../ports/index.ts";
@@ -262,24 +263,66 @@ export async function sweepPhotoReviewSla(
 ): Promise<{ autoApproved: number; escalatedToAdmin: number; autoClosedCancelled?: number }> {
   const overdue = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending", slaDeadlineAt: { $lte: nowUtcMs } });
   if (overdue.length === 0) return { autoApproved: 0, escalatedToAdmin: 0, autoClosedCancelled: 0 };
-  const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, overdue.filter((r) => r.scene === "shipment_qc").map((r) => asPackageId(String(r.targetId))));
-  let escalatedToAdmin = 0, autoClosedCancelled = 0;
-  await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
-    if (rev.scene === "shipment_qc" && isCancelledNonKeptStockPkg(pkgMap.get(rev.targetId))) {
-      autoClosedCancelled += await db.transaction((tx) =>
-        closeOpenQcReviewsTx(tx, [rev._id], { decidedBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", nowUtcMs, expectedTargetId: rev.targetId, requireCancelledPending: true }),
-      );
-    } else if (!rev.slaAlertedAt && (await casPatchDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, { slaAlertedAt: nowUtcMs }, nowUtcMs, (cur) => cur.status === "pending" && !cur.slaAlertedAt)).updated) {
-      escalatedToAdmin++;
-      await ensureIdempotentAlertTicket(db, {
-        _id: `tkt_qc_sla_${rev._id}`, userId: rev.weaverId || "admin", role: "weaver", type: "order_issue", relatedId: rev.targetId, nowUtcMs, alertSeverity: "critical",
-        content: `审照单 ${rev._id}（目标 ${rev.targetId}，场景 ${rev.scene}）超过审核 SLA 未完成，已强告警运营并保留审核员队列开放，请尽快跟进`,
-      });
-      await emitAdminSystemAlert(db, {
-        alertId: `alert_qc_sla_${rev._id}`, scene: "photo_review_sla_escalated", nowUtcMs,
-        payload: { reviewId: rev._id, targetId: rev.targetId, scene: rev.scene, weaverId: rev.weaverId },
-      });
+  const validPkgIds: PackageId[] = [];
+  const invalidTargetReviewIds = new Set<string>();
+  for (const r of overdue) {
+    if (r.scene !== "shipment_qc") continue;
+    try { validPkgIds.push(asPackageId(String(r.targetId))); }
+    catch (err: unknown) {
+      invalidTargetReviewIds.add(r._id);
+      console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepPhotoReviewSla.invalidTargetId", reviewId: r._id, targetId: r.targetId, message: err instanceof Error ? err.message : String(err) }));
     }
+  }
+  const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, validPkgIds);
+  let escalatedToAdmin = 0, autoClosedCancelled = 0;
+  const faultTracker = new BatchSystemicFaultTracker();
+  await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
+    const isInvalidTarget = invalidTargetReviewIds.has(rev._id);
+    const isCancelledCandidate = !isInvalidTarget && rev.scene === "shipment_qc" && isCancelledNonKeptStockPkg(pkgMap.get(rev.targetId));
+    if (!isInvalidTarget && !isCancelledCandidate && rev.slaAlertedAt) return;
+    const step = await runQuarantinedEntityStep({
+      db, service: "fulfillment_qc", operation: "sweep_photo_review_sla", entityId: rev._id,
+      ...(rev.scene === "shipment_qc" ? { packageId: rev.targetId } : {}), nowUtcMs, tracker: faultTracker,
+    }, async () => {
+      try {
+        if (isInvalidTarget) {
+          asPackageId(String(rev.targetId));
+          return { kind: "none" as const };
+        }
+        if (isCancelledCandidate) {
+          const closed = await db.transaction((tx) =>
+            closeOpenQcReviewsTx(tx, [rev._id], { decidedBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", nowUtcMs, expectedTargetId: rev.targetId, requireCancelledPending: true }),
+          );
+          return { kind: "closed" as const, closed };
+        }
+        return await db.transaction(async (tx) => {
+          if (rev.scene === "shipment_qc") {
+            const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(String(rev.targetId)));
+            if (isCancelledNonKeptStockPkg(freshPkg)) {
+              const closed = await closeOpenQcReviewsTx(tx, [rev._id], { decidedBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", nowUtcMs, expectedTargetId: rev.targetId, requireCancelledPending: true });
+              return { kind: "closed" as const, closed };
+            }
+          }
+          const upd = await casPatchDoc(tx, COLLECTIONS.PHOTO_REVIEWS, rev, { slaAlertedAt: nowUtcMs }, nowUtcMs, (cur) => cur.status === "pending" && !cur.slaAlertedAt);
+          if (!upd.updated) return { kind: "none" as const };
+          await ensureIdempotentAlertTicket(tx, {
+            _id: `tkt_qc_sla_${rev._id}`, userId: rev.weaverId || "admin", role: "weaver", type: "order_issue", relatedId: rev.targetId, nowUtcMs, alertSeverity: "critical",
+            content: `审照单 ${rev._id}（目标 ${rev.targetId}，场景 ${rev.scene}）超过审核 SLA 未完成，已强告警运营并保留审核员队列开放，请尽快跟进`,
+          });
+          await emitAdminSystemAlert(tx, {
+            alertId: `alert_qc_sla_${rev._id}`, scene: "photo_review_sla_escalated", nowUtcMs,
+            payload: { reviewId: rev._id, targetId: rev.targetId, scene: rev.scene, weaverId: rev.weaverId },
+          });
+          return { kind: "escalated" as const };
+        });
+      } catch (err: unknown) {
+        if (isRetryableTxConflictError(err)) throw new AppError(ERROR_CODES.CAS_CONFLICT, "审照单 SLA 巡检事务并发冲突");
+        throw err;
+      }
+    });
+    if (step.status !== "ok") return;
+    if (step.value.kind === "closed") autoClosedCancelled += step.value.closed;
+    else if (step.value.kind === "escalated") escalatedToAdmin++;
   });
   return { autoApproved: 0, escalatedToAdmin, autoClosedCancelled };
 }
