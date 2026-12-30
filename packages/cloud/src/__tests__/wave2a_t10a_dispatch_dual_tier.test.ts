@@ -91,7 +91,8 @@ test("T10a.1: check-dispatch-reship.mjs retires SYNC_COMMIT/SYNC_COVERED_SHA256/
   assert.equal("UNRELATED_HUB_IMPORTS" in mod, false);
   assert.equal(/\b(?:SYNC_COMMIT|SYNC_COVERED_SHA256|TIER2_SHELL_GUARDS)\b/.test(codeNoComments), false);
 
-  const live = mod.evaluateFormalDrift({ rootDir: ROOT });
+  // SANY is enforced unconditionally by check:formal-drift (Gate 7); skip here so check-fix-feedback runs before TLA+ bootstrap (#297).
+  const live = mod.evaluateFormalDrift({ rootDir: ROOT, skipSany: true });
   assert.equal(live.ok, true, `Clean ROOT must pass evaluateFormalDrift: ${JSON.stringify(live)}`);
 
   const covered = mod.collectEffectiveCoveredFiles(ROOT);

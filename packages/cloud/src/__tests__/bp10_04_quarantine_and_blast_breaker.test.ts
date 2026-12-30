@@ -674,21 +674,46 @@ test("BP14-D5.4 (/interrogate): preserves faultTracker on TxAbortSentinel & alre
   }) as typeof dbSkip2.findWhere;
   let s2Started = 0;
   let s2ReadyRes: (() => void) | undefined;
+  let s2FourDoneRes: (() => void) | undefined;
   const s2Ready = new Promise<void>((r) => { s2ReadyRes = r; });
+  const s2FourDone = new Promise<void>((r) => { s2FourDoneRes = r; });
   const s2Gates = new Map<number, () => void>();
-  dbSkip2.transaction = (async () => {
-    const idx = s2Started++;
-    if (s2Started === 16) s2ReadyRes?.();
-    await new Promise<void>((r) => { s2Gates.set(idx, r); });
-    if (idx < 8) throw Object.assign(new Error(`ECONNRESET_${idx}`), { code: "ECONNRESET" });
-    throw new AppError(ERROR_CODES.CAS_CONFLICT, "cas");
-  }) as typeof dbSkip2.transaction;
-  const s2Promise = sweepPhotoReviewSla(dbSkip2, T0);
-  await s2Ready;
-  for (let i = 0; i < 4; i++) s2Gates.get(i)?.();
-  for (let i = 0; i < 20; i++) await Promise.resolve();
-  for (let i = 4; i < 16; i++) s2Gates.get(i)?.();
-  await assert.rejects(() => s2Promise, /ECONNRESET_4/);
+  const releaseAllGates = () => { for (const release of s2Gates.values()) release(); s2Gates.clear(); };
+  const raceBound = <T>(p: Promise<T>, label: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      p,
+      new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`BP14-D5.4 timeout waiting for ${label} (s2Started=${s2Started})`)), 3000); }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  };
+  let s2Skipped = 0;
+  const prevS2Warn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    const line = args.map(String).join(" ");
+    if (line.includes("rev_d5_s2_") && line.includes("systemicDbErrorSkipped")) {
+      s2Skipped++;
+      if (s2Skipped === 4) s2FourDoneRes?.();
+    }
+    prevS2Warn(...args);
+  };
+  try {
+    dbSkip2.transaction = (async () => {
+      const idx = s2Started++;
+      if (s2Started === 16) s2ReadyRes?.();
+      await new Promise<void>((r) => { s2Gates.set(idx, r); });
+      if (idx < 8) throw Object.assign(new Error(`ECONNRESET_${idx}`), { code: "ECONNRESET" });
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "cas");
+    }) as typeof dbSkip2.transaction;
+    const s2Promise = sweepPhotoReviewSla(dbSkip2, T0);
+    await raceBound(s2Ready, "16 concurrent transactions");
+    for (let i = 0; i < 4; i++) s2Gates.get(i)?.();
+    await raceBound(s2FourDone, "4 systemicDbErrorSkipped logs");
+    for (let i = 4; i < 16; i++) s2Gates.get(i)?.();
+    await assert.rejects(() => raceBound(s2Promise, "sweepPhotoReviewSla rejection"), /ECONNRESET_4/);
+  } finally {
+    console.warn = prevS2Warn;
+    releaseAllGates();
+  }
 
   // 5) fulfillment.ts: 2-call transient db.transaction outage survives entity #1 inside recordDeadLetter and completes healthy shipments
   const dbPu = new InMemoryDb();
