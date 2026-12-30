@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -764,7 +765,11 @@ def _strip_js_comments_rough(src: str) -> str:
     return re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", " ", src)
 
 
-def discover_formal_model_coverage(repo_root: Path) -> dict[str, set[str]]:
+def discover_formal_model_coverage(
+    repo_root: Path,
+    *,
+    include_empty: bool = False,
+) -> dict[str, set[str]]:
     formal_dir = repo_root / "scripts" / "formal"
     if not formal_dir.is_dir():
         return {}
@@ -836,7 +841,7 @@ def discover_formal_model_coverage(repo_root: Path) -> dict[str, set[str]]:
                     if any(target_rel.startswith(prefix) for prefix in prefixes):
                         files.add(target_rel)
                         queue.append(target_rel)
-        if files:
+        if files or include_empty:
             coverage[slug] = files
     return coverage
 
@@ -1729,3 +1734,35 @@ def format_ketchup_summary(
     else:
         lines.append("- 停止原因：当前无可执行就绪卡（可能被前置依赖或筛选条件阻塞）。")
     return "\n".join(lines)
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Blueprint planner utilities")
+    parser.add_argument(
+        "--dump-formal-coverage",
+        action="store_true",
+        help="Dump formal model file coverage map derived from scripts/formal/check-*.mjs",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root directory (defaults to current working directory)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output",
+    )
+    args = parser.parse_args(argv)
+    if args.dump_formal_coverage and args.json:
+        root = Path(args.repo_root).resolve() if args.repo_root else Path.cwd().resolve()
+        coverage = discover_formal_model_coverage(root, include_empty=True)
+        payload = {slug: sorted(files) for slug, files in sorted(coverage.items())}
+        print(json.dumps(payload, indent=2))
+        return 0
+    parser.error("Usage: planner.py --dump-formal-coverage --json [--repo-root <dir>]")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
