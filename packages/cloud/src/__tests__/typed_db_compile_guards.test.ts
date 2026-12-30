@@ -377,6 +377,14 @@ async function _compileTimeNegativeProofs(
   await tx.put<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, legacyExtIdx);
   // @ts-expect-error BP14-D8: resale_dedup cannot omit returnStationResale
   const _badExt7: ExternalOrderIndexWriteDoc = { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "resale_dedup", resaleRefundId: resaleRefId, createdAt: T0 };
+  // @ts-expect-error BP14-D8: single-member fulfillment insert rejects returnStationResale: true
+  await tx.insert<FulfillmentExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "fulfillment", returnStationResale: true, createdAt: T0 });
+  // @ts-expect-error BP14-D8: single-member fulfillment put rejects resaleRefundId
+  await tx.put<FulfillmentExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "fulfillment", resaleRefundId: resaleRefId, createdAt: T0 });
+  // @ts-expect-error BP14-D8: single-member resale_dedup insert rejects parentExternalOrderId
+  await tx.insert<ResaleDedupExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: extIdxId, orderId: ord._id, packageId: pkg._id, parentExternalOrderId: "DY_D8_P", indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: resaleRefId, createdAt: T0 });
+  // @ts-expect-error BP14-D8: single-member resale_dedup put requires resaleRefundId
+  await tx.put<ResaleDedupExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: extIdxId, orderId: ord._id, packageId: pkg._id, indexPurpose: "resale_dedup", returnStationResale: true, createdAt: T0 });
   const _insFulfillRet: Promise<{ inserted: boolean; doc?: FulfillmentExternalOrderIndex }> = insertFulfillmentExternalOrderIndex(tx, { externalOrderId: "DY_D8_1", orderId: ord._id, packageId: pkg._id, createdAt: T0 });
   const _rebindRet: Promise<FulfillmentExternalOrderIndex | null> = rebindFulfillmentExternalOrderIndexTx(tx, { externalOrderId: "DY_D8_1", packageId: pkg._id });
   const _claimResaleRet: Promise<ResaleDedupExternalOrderIndex> = claimResaleDedupExternalOrderIndexTx(tx, { externalOrderId: "DY_D8_1", orderId: ord._id, packageId: pkg._id, resaleRefundId: resaleRefId, createdAt: T0, onExistingFulfillment: async () => undefined });

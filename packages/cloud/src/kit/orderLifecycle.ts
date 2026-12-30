@@ -1,6 +1,6 @@
 import {
   AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asUserId, asYarnCode, buildNormalizedPackageAftersalePatch, canTransition, computeBomConsumedG, extractOrderAftersaleMap, mulFen, type BagStickerDoc,
-  type ExternalOrderIndexDoc, type ExternalOrderIndexWriteDoc, type Fen, type FulfillmentExternalOrderIndex, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageId, type PackageItemSnapshot,
+  type ExternalOrderIndexDoc, type Fen, type FulfillmentExternalOrderIndex, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageId, type PackageItemSnapshot,
   type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type RefundId, type ResaleDedupExternalOrderIndex, type ShipmentDoc, type StyleDoc, type UserId, type WeaverStockDoc
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
@@ -695,7 +695,7 @@ export async function insertFulfillmentExternalOrderIndex(
   p: { externalOrderId: string; orderId: OrderId; packageId: PackageId; parentExternalOrderId?: string; createdAt: number },
 ): Promise<{ inserted: boolean; doc?: FulfillmentExternalOrderIndex }> {
   const doc: FulfillmentExternalOrderIndex = buildFulfillmentIdx(externalOrderIndexId("douyin_online", p.externalOrderId.trim()), p.orderId, p.packageId, p.parentExternalOrderId, p.createdAt);
-  return (await db.insert<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, doc)).inserted ? { inserted: true, doc } : { inserted: false };
+  return (await db.insert<FulfillmentExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, doc)).inserted ? { inserted: true, doc } : { inserted: false };
 }
 
 export async function rebindFulfillmentExternalOrderIndexTx(
@@ -716,7 +716,7 @@ export async function rebindFulfillmentExternalOrderIndexTx(
     throw new AppError(ERROR_CODES.CAS_CONFLICT, "外部订单索引归属与原包裹不匹配，拒绝跨包裹重指", { packageId: p.expectedPackageId, extId: p.externalOrderId, actualPackageId: idx.packageId, actualOrderId: idx.orderId });
   }
   const next: FulfillmentExternalOrderIndex = buildFulfillmentIdx(idx._id, idx.orderId, p.packageId, idx.parentExternalOrderId, idx.createdAt);
-  await tx.put<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, next);
+  await tx.put<FulfillmentExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, next);
   return next;
 }
 
@@ -732,7 +732,7 @@ export async function claimResaleDedupExternalOrderIndexTx(
     createdAt: existing?.createdAt ?? p.createdAt,
   };
   if (!existing) {
-    if (!(await tx.insert<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被并发登记，请刷新重试`);
+    if (!(await tx.insert<ResaleDedupExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被并发登记，请刷新重试`);
     return resaleDoc;
   }
   const cls = classifyExternalOrderIndex(existing);
@@ -740,6 +740,6 @@ export async function claimResaleDedupExternalOrderIndexTx(
   if (cls.kind === "resale_dedup") {
     if (existing.resaleRefundId !== p.resaleRefundId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被其他退货重售单占用`);
   } else await p.onExistingFulfillment(existing);
-  await tx.put<ExternalOrderIndexWriteDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc);
+  await tx.put<ResaleDedupExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc);
   return resaleDoc;
 }
