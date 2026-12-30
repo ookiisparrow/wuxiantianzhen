@@ -349,6 +349,7 @@ test("BP11-04 (#154 F02/F03, BP14-D10): sendDedupAdminUrgentSms forbids TxDbAdap
   );
   assert.equal(sentCount, 0);
   assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("tx_sms_forbidden")), null);
+  assert.equal(await db.get(COLLECTIONS.CONFIG, outboundBlastDocId("urgent_sms")), null);
 
   for (let i = 0; i < DEFAULT_OUTBOUND_BLAST_RULES.urgent_sms.maxCount15m; i++) {
     const ok = await sendDedupAdminUrgentSms(db, {
@@ -799,11 +800,20 @@ test("BP14-D10: recordBlastDeadLetterAndAlert atomically increments retryCount u
     }
     return res;
   }) as typeof dbCold.atomicUpdate;
-  const coldRes = await Promise.allSettled(
-    Array.from({ length: 5 }, () =>
-      consumeOutboundBlastBudget(dbCold, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "race_cold", nowUtcMs: T0 }),
-    ),
-  );
+  let coldRes: PromiseSettledResult<unknown>[];
+  try {
+    coldRes = await Promise.allSettled(
+      Array.from({ length: 5 }, () =>
+        consumeOutboundBlastBudget(dbCold, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "race_cold", nowUtcMs: T0 })
+          .catch((err: unknown) => {
+            if (!(err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN)) releaseColdBarrier();
+            throw err;
+          }),
+      ),
+    );
+  } finally {
+    releaseColdBarrier();
+  }
   assert.ok(coldRes.every(isBlastOpen));
   assert.equal(nullHits, 5);
   assert.equal((await dbCold.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, coldDlqId))?.payload?.retryCount, 5);
@@ -837,7 +847,7 @@ test("BP14-D10: recordBlastDeadLetterAndAlert atomically increments retryCount u
   assert.equal(mmDoc?.status, "sent");
   assert.equal(mmDoc?.payload?.keep, true);
 
-  // 4) Corrupted non-positive / non-integer retryCount recovers from baseline 1 -> 2
+  // 4) Corrupted non-positive / non-integer retryCount recovers from baseline 1 -> 2, and MAX_SAFE_INTEGER saturates
   const dbBad = new InMemoryDb();
   await seedOpen(dbBad);
   const badId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_bad_retry");
@@ -852,6 +862,21 @@ test("BP14-D10: recordBlastDeadLetterAndAlert atomically increments retryCount u
   const badAfter = await dbBad.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, badId);
   assert.equal(badAfter?.status, "queued");
   assert.equal(badAfter?.payload?.retryCount, 2);
+
+  const maxId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_max_retry");
+  await dbBad.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: maxId, userId: "usr_admin", channel: "system_alert", scene: "dlq_external_call", status: "sent",
+    payload: { retryCount: Number.MAX_SAFE_INTEGER }, createdAt: T0 - 1000, updatedAt: T0 - 1000,
+  });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(
+      () => consumeOutboundBlastBudget(dbBad, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "max_retry", nowUtcMs: T0 + i }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+    );
+  }
+  const maxAfter = await dbBad.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, maxId);
+  assert.equal(maxAfter?.payload?.retryCount, Number.MAX_SAFE_INTEGER);
+  assert.equal(Number.isSafeInteger(maxAfter?.payload?.retryCount), true);
 
   // 5) Exhausted DLQ retry loop logs outboundBlast.recordDlqFailed and still throws OUTBOUND_BLAST_BREAKER_OPEN
   const dbEx = new InMemoryDb();
@@ -891,5 +916,31 @@ test("BP14-D10: recordBlastDeadLetterAndAlert atomically increments retryCount u
   }
   assert.equal(exAuCalls, 8);
   assert.ok(errLogs.some((l) => l.includes("outboundBlast.recordDlqFailed") && l.includes(exId)));
+
+  // 6) Transient CAS_CONFLICT / DATABASE_TRANSACTION_CONFLICT thrown by atomicUpdate retries within loop
+  const dbCas = new InMemoryDb();
+  await seedOpen(dbCas);
+  const casId = asNotificationId("dlq_wx_refund_auto_outbound_blast_breaker_cas_retry");
+  let casAuCalls = 0;
+  const origCasAu = dbCas.atomicUpdate.bind(dbCas);
+  dbCas.atomicUpdate = (async (
+    col: Parameters<typeof dbCas.atomicUpdate>[0],
+    id: Parameters<typeof dbCas.atomicUpdate>[1],
+    guard: Parameters<typeof dbCas.atomicUpdate>[2],
+    mutate: Parameters<typeof dbCas.atomicUpdate>[3],
+  ) => {
+    if (col === COLLECTIONS.NOTIFICATIONS && id === casId) {
+      casAuCalls++;
+      if (casAuCalls === 1) throw new AppError(ERROR_CODES.CAS_CONFLICT, "transient cas");
+      if (casAuCalls === 2) throw Object.assign(new Error("DATABASE_TRANSACTION_CONFLICT"), { code: "DATABASE_TRANSACTION_CONFLICT" });
+    }
+    return origCasAu(col, id, guard, mutate);
+  }) as typeof dbCas.atomicUpdate;
+  await assert.rejects(
+    () => consumeOutboundBlastBudget(dbCas, { channel: "wx_refund_auto", amountFen: 100, dedupKey: "cas_retry", nowUtcMs: T0 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+  );
+  assert.equal(casAuCalls, 3);
+  assert.equal((await dbCas.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, casId))?.payload?.retryCount, 1);
 });
 
