@@ -15,7 +15,7 @@ import { redactSensitiveText } from "../ego/riskForensics.ts";
 import { errMsg, isRecord } from "../fsUtils.ts";
 
 export interface CloudEndpointCallResult<T = unknown> {
-  ok?: boolean;
+  ok: boolean;
   data?: T;
   code?: string;
   message?: string;
@@ -85,7 +85,18 @@ export async function callCloudEndpointOnce<T = unknown>(
       message: typeof parsed.message === "string" ? parsed.message : `Cloud HTTP ${res.status}`,
     };
   }
-  return parsed as CloudEndpointCallResult<T>;
+  if (typeof parsed.ok !== "boolean") {
+    throw new Error(`Cloud HTTP ${res.status}: invalid envelope missing boolean ok`);
+  }
+  if (!res.ok && parsed.ok) {
+    throw new Error(`Cloud HTTP ${res.status}: contradictory ok=true on HTTP error`);
+  }
+  return {
+    ok: parsed.ok,
+    ...(Object.hasOwn(parsed, "data") ? { data: parsed.data as T } : {}),
+    ...(typeof parsed.code === "string" ? { code: parsed.code } : {}),
+    ...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
+  };
 }
 
 export function extractCloudErrorInfo(err: unknown): { code?: string; message: string } {

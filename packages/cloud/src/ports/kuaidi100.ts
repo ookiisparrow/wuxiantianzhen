@@ -187,6 +187,37 @@ interface Kuaidi100ApiEnvelope {
   result?: boolean; returnCode?: string | number; message?: string;
   data?: { taskId?: string; orderId?: string; kuaidinum?: string | null; nu?: string | null; kuaidicom?: string | null; com?: string | null; pickupCode?: string | null };
 }
+function parseKuaidi100ApiEnvelope(raw: Record<string, unknown> | null, method: string): Kuaidi100ApiEnvelope {
+  const bad = (detail: string) =>
+    new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100接口响应${detail} (${method})`, { provider: "kuaidi100", method, parseError: true });
+  if (!isPlainRecord(raw)) throw bad("结构非法");
+  if (raw.result !== undefined && typeof raw.result !== "boolean") throw bad(" result 字段非法");
+  const rcRaw = raw.returnCode;
+  if (rcRaw !== undefined && rcRaw !== null && typeof rcRaw !== "string" && (typeof rcRaw !== "number" || !Number.isFinite(rcRaw))) {
+    throw bad(" returnCode 字段非法");
+  }
+  let data: Kuaidi100ApiEnvelope["data"];
+  if (raw.data !== undefined && raw.data !== null) {
+    if (!isPlainRecord(raw.data)) throw bad(" data 结构非法");
+    const optStr = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+    const optNullableStr = (v: unknown): string | null | undefined => (typeof v === "string" || v === null ? v : undefined);
+    data = {
+      ...(optStr(raw.data.taskId) !== undefined ? { taskId: optStr(raw.data.taskId) } : {}),
+      ...(optStr(raw.data.orderId) !== undefined ? { orderId: optStr(raw.data.orderId) } : {}),
+      ...(optNullableStr(raw.data.kuaidinum) !== undefined ? { kuaidinum: optNullableStr(raw.data.kuaidinum) } : {}),
+      ...(optNullableStr(raw.data.nu) !== undefined ? { nu: optNullableStr(raw.data.nu) } : {}),
+      ...(optNullableStr(raw.data.kuaidicom) !== undefined ? { kuaidicom: optNullableStr(raw.data.kuaidicom) } : {}),
+      ...(optNullableStr(raw.data.com) !== undefined ? { com: optNullableStr(raw.data.com) } : {}),
+      ...(optNullableStr(raw.data.pickupCode) !== undefined ? { pickupCode: optNullableStr(raw.data.pickupCode) } : {}),
+    };
+  }
+  return {
+    ...(typeof raw.result === "boolean" ? { result: raw.result } : {}),
+    ...(typeof rcRaw === "string" || typeof rcRaw === "number" ? { returnCode: rcRaw } : {}),
+    ...(typeof raw.message === "string" ? { message: raw.message } : {}),
+    ...(data ? { data } : {}),
+  };
+}
 export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { fetchImpl?: typeof fetch; nowUtcMs?: () => number }): LogisticsPort {
   if ([config.key, config.secret, config.callbackUrl, config.webhookSalt].some((v) => !v?.trim())) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递100适配器缺少 key/secret/callbackUrl/webhookSalt");
@@ -200,7 +231,7 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
   async function postSignedForm(endpointUrl: string, method: "bOrder" | "cOrder" | "cancel", paramObj: Record<string, unknown>, idempotent: boolean, opts?: { allowAlreadyCancelled?: boolean }): Promise<Kuaidi100ApiEnvelope> {
     const t = String(nowUtcMs()), paramJson = JSON.stringify(paramObj);
     const form = new URLSearchParams({ method, key: config.key, sign: computeKuaidi100ApiSign(paramJson, t, config.key, config.secret), t, param: paramJson });
-    const env = (await fetchJsonChecked(fetchImpl, endpointUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: form.toString() }, { provider: "kuaidi100", label: method, errorPrefix: "快递100接口", detailKey: "method", timeoutMs, idempotent })) as Kuaidi100ApiEnvelope;
+    const env = parseKuaidi100ApiEnvelope(await fetchJsonChecked(fetchImpl, endpointUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: form.toString() }, { provider: "kuaidi100", label: method, errorPrefix: "快递100接口", detailKey: "method", timeoutMs, idempotent }), method);
     const rawCode = typeof env.returnCode === "string" || typeof env.returnCode === "number" ? String(env.returnCode).trim() : "";
     const returnCode = rawCode || (env.result === true && env.returnCode === undefined ? "200" : "");
     if (env.result !== true || returnCode !== "200") {
@@ -274,9 +305,9 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
           parameters: { callbackurl: config.callbackUrl, salt: config.webhookSalt, ...(params.phone?.trim() ? { phone: params.phone.trim() } : {}), resultv2: "4" },
         }),
       });
-      const env = (await fetchJsonChecked(fetchImpl, "https://poll.kuaidi100.com/poll", {
+      const env = parseKuaidi100ApiEnvelope(await fetchJsonChecked(fetchImpl, "https://poll.kuaidi100.com/poll", {
         method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: body.toString(),
-      }, { provider: "kuaidi100", label: "poll_subscribe", errorPrefix: "快递100轨迹订阅", detailKey: "method", timeoutMs, idempotent: true })) as Kuaidi100ApiEnvelope;
+      }, { provider: "kuaidi100", label: "poll_subscribe", errorPrefix: "快递100轨迹订阅", detailKey: "method", timeoutMs, idempotent: true }), "poll_subscribe");
       const rc = env.returnCode !== undefined ? String(env.returnCode).trim() : "";
       return { subscribed: env.result === true || rc === "501" };
     },

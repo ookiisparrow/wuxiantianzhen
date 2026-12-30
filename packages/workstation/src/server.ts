@@ -16,7 +16,6 @@ import {
   type ChannelDriverKind,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
-  type DoudianListingDraftSpec,
   type DoudianShopProfile,
 } from "@wxtz/shared";
 import { deriveWorktreePorts } from "@wxtz/shared/worktreePorts";
@@ -45,6 +44,8 @@ import {
 import {
   createWorkstationRoutes,
   parseDispatchOptions,
+  parseDoudianListingDraftSpec,
+  parseShareWeights,
   parseWeaverAddressSyncAction,
   sendJson,
 } from "./server/httpRouteHandlers.ts";
@@ -704,11 +705,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       switch (task.kind) {
         case "sync_orders":
           return engine.runOrdersAndStockCruise({ pullOnly: p.pullOnly === true });
-        case "sync_stock":
+        case "sync_stock": {
+          const weights = parseShareWeights(p.shareWeights);
+          if (!weights.ok) throw new Error(weights.message);
           return engine.runSafeStockCruise({
             ...(typeof p.horizonDays === "number" ? { horizonDays: p.horizonDays } : {}),
-            ...(isRecord(p.shareWeights) ? { shareWeights: p.shareWeights as Record<string, number> } : {}),
+            ...(weights.value ? { shareWeights: weights.value } : {}),
           });
+        }
         case "dispatch":
           return engine.executeDispatchWave(parseDispatchOptions(p, true));
         case "reconcile":
@@ -719,11 +723,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
           return engine.prepareWeaverAddressSync(parsed.action);
         }
         case "create_product": {
-          const rawSpec = (p.spec ?? p) as unknown as DoudianListingDraftSpec;
-          if (!rawSpec || typeof rawSpec !== "object" || !Array.isArray(rawSpec.skus)) {
-            throw new Error("建品任务缺少合法的 spec 与 skus 数组");
-          }
-          const spec = engine.resolveListingDraftTemplate(rawSpec);
+          const parsedSpec = parseDoudianListingDraftSpec(p.spec ?? p);
+          if (!parsedSpec.ok) throw new Error(parsedSpec.message);
+          const spec = engine.resolveListingDraftTemplate(parsedSpec.spec);
           const check = validateDoudianListingDraft(spec);
           if (!check.valid) throw new Error(check.errors.join("；"));
           return engine.createProductFromTemplate(spec);

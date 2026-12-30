@@ -346,12 +346,18 @@ export function createWorkstationClient(deps) {
       ws.addEventListener("message", (ev) => {
         if (!isCurrent() || state.envSwitching) return;
         try {
-          const msg = JSON.parse(String(ev.data || "{}"));
-          if (msg.type !== "workstation_state" || !msg.data) return;
+          if (typeof ev.data !== "string" || !ev.data.trim()) return;
+          const msg = JSON.parse(ev.data);
+          if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+          if (msg.type !== "workstation_state" || !msg.data || typeof msg.data !== "object" || Array.isArray(msg.data)) return;
           state.wsSnapshot = msg.data;
-          if (msg.data.lastSelfCheck) state.selfCheckReport = msg.data.lastSelfCheck;
-          const modeKey = typeof msg.data.config?.autopilotMode === "string" ? msg.data.config.autopilotMode : "";
-          if (modeKey && MODE_FROM_WS[modeKey]) state.mode = MODE_FROM_WS[modeKey];
+          if (msg.data.lastSelfCheck && typeof msg.data.lastSelfCheck === "object" && !Array.isArray(msg.data.lastSelfCheck)) {
+            state.selfCheckReport = msg.data.lastSelfCheck;
+          }
+          const cfg = msg.data.config && typeof msg.data.config === "object" && !Array.isArray(msg.data.config) ? msg.data.config : null;
+          const modeKey = typeof cfg?.autopilotMode === "string" ? cfg.autopilotMode : "";
+          const mappedMode = modeKey && Object.prototype.hasOwnProperty.call(MODE_FROM_WS, modeKey) ? MODE_FROM_WS[modeKey] : undefined;
+          if (mappedMode) state.mode = mappedMode;
           wsUpdateSubscriber?.();
         } catch (err) {
           console.warn("[admin] ws message parse failed:", errMsgLocal(err));

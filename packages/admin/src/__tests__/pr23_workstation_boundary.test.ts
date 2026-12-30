@@ -770,3 +770,102 @@ test("PR-23 (6): Stale switch-env never resurrects after logout, mode double-cli
     resetAdminState();
   }
 });
+
+test("BP14-C6: connectWorkstationWs ignores malformed WebSocket payloads and prototype mode keys", () => {
+  const prevWs = (globalThis as any).WebSocket;
+  const prevLoc = (globalThis as any).location;
+  const prevFetch = globalThis.fetch;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const scheduled = new Map<number, () => void>();
+  let nextTimerId = 1;
+  const sockets: Array<{ readyState: number; emit: (t: string, e?: unknown) => void; close: () => void }> = [];
+  class FakeWs {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    readyState = 1;
+    listeners = new Map<string, Array<(e?: unknown) => void>>();
+    constructor() { sockets.push(this); }
+    addEventListener(type: string, fn: (e?: unknown) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    emit(type: string, ev?: unknown) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    close() { this.readyState = 3; }
+  }
+  try {
+    resetSensitiveAdminState();
+    STATE.envSwitching = false;
+    STATE.mode = "assist";
+    STATE.wsSnapshot = null;
+    STATE.selfCheckReport = null;
+    (globalThis as any).location = { hostname: "127.0.0.1", protocol: "http:", origin: "http://127.0.0.1:3880", href: "http://127.0.0.1:3880/", search: "" };
+    (globalThis as any).WebSocket = FakeWs;
+    globalThis.fetch = (async () => jsonResp({ ok: true, data: {} })) as typeof fetch;
+    (globalThis as any).setTimeout = ((fn: () => void, ms?: number) => {
+      if (typeof ms === "number" && ms >= 3000) {
+        const id = nextTimerId++;
+        scheduled.set(id, fn);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
+      return prevSetTimeout(fn, ms);
+    }) as typeof setTimeout;
+    (globalThis as any).clearTimeout = ((id: any) => {
+      if (typeof id === "number" && scheduled.has(id)) { scheduled.delete(id); return; }
+      prevClearTimeout(id);
+    }) as typeof clearTimeout;
+
+    let updates = 0;
+    connectWorkstationWs(() => { updates++; }, { forceReconnect: true });
+    const ws = sockets[0]!;
+    ws.emit("open");
+    updates = 0;
+
+    for (const raw of [
+      null,
+      123,
+      { binary: true },
+      "",
+      "null",
+      "[]",
+      JSON.stringify({ type: "workstation_state", data: null }),
+      JSON.stringify({ type: "workstation_state", data: "oops" }),
+      JSON.stringify({ type: "workstation_state", data: [] }),
+    ]) {
+      ws.emit("message", { data: raw });
+    }
+    assert.equal(updates, 0);
+    assert.equal(STATE.wsSnapshot, null);
+
+    ws.emit("message", {
+      data: JSON.stringify({
+        type: "workstation_state",
+        data: { running: true, lastSelfCheck: "not-an-object", config: { autopilotMode: "toString" } },
+      }),
+    });
+    assert.equal(updates, 1);
+    assert.equal(STATE.wsSnapshot?.running, true);
+    assert.equal(STATE.selfCheckReport, null);
+    assert.equal(STATE.mode, "assist");
+
+    ws.emit("message", {
+      data: JSON.stringify({
+        type: "workstation_state",
+        data: { running: false, lastSelfCheck: { ok: true }, config: { autopilotMode: "confirm_once" } },
+      }),
+    });
+    assert.equal(updates, 2);
+    assert.deepEqual(STATE.selfCheckReport, { ok: true });
+    assert.equal(STATE.mode, "confirm");
+  } finally {
+    connectWorkstationWs(() => {}, { forceReconnect: true });
+    globalThis.fetch = prevFetch;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    if (prevWs === undefined) delete (globalThis as any).WebSocket; else (globalThis as any).WebSocket = prevWs;
+    if (prevLoc === undefined) delete (globalThis as any).location; else (globalThis as any).location = prevLoc;
+    resetSensitiveAdminState();
+  }
+});
+
