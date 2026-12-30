@@ -16,6 +16,7 @@ import {
   type TicketDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
+  ALERT_OUTBOX_SCENE,
   InMemoryDb,
   acquireConfigLease,
   alertOutboxDocId,
@@ -548,7 +549,7 @@ test("L5-10: persistent alert outbox uses exponential backoff over 24h and survi
   const ymd = formatCstCompactYmd(t0);
   await saveCloudAlertWebhookConfig(db, { url: "https://open.feishu.cn/open-apis/bot/v2/hook/a3-l5-10", enabled: true }, t0);
 
-  // Seed pending dailyReconcileWebhook_<ymd> that initially failed at t0
+  // Seed pending dailyReconcileWebhook_<ymd> in NOTIFICATIONS outbox (with matching CONFIG doc for settle sync) that initially failed at t0
   const outboxKey = `dailyReconcileWebhook_${ymd}`;
   await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
     _id: outboxKey,
@@ -568,6 +569,30 @@ test("L5-10: persistent alert outbox uses exponential backoff over 24h and survi
     updatedBy: "system_cron",
     updatedAt: t0,
   });
+  await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: alertOutboxDocId(outboxKey),
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: ALERT_OUTBOX_SCENE,
+    status: "queued",
+    payload: {
+      eventKey: outboxKey,
+      dedupKey: outboxKey,
+      legacyConfigKey: outboxKey,
+      sent: false,
+      pending: true,
+      kind: "daily_reconcile_mismatch",
+      payload: { kind: "daily_reconcile_mismatch", severity: "critical", title: "对账差异", message: "1 位织女差异", ts: t0 },
+      attempts: 1,
+      firstFailedAt: t0,
+      lastAttemptAt: t0,
+      nextRetryAt: t0 + 5 * MINUTE_MS,
+      retryClaimedAt: 0,
+      lastError: "HTTP 502",
+    },
+    createdAt: t0,
+    updatedAt: t0,
+  });
 
   let webhookOk = false;
   let attemptsMade = 0;
@@ -583,10 +608,8 @@ test("L5-10: persistent alert outbox uses exponential backoff over 24h and survi
     for (let m = 5; m <= 120; m += 5) {
       await dispatchCloudAction(makeCloudCtx(db, t0 + m * MINUTE_MS, { envStage: "local" }), "cron.fiveMinuteWatchdog", {});
     }
-    const midCfgDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, outboxKey);
     const midNotifDoc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(outboxKey));
-    assert.equal(midCfgDoc?.value?.migratedToNotificationId, alertOutboxDocId(outboxKey));
-    assert.equal(midNotifDoc?.status, "queued", "Migrated NOTIFICATIONS outbox must still be queued after 2h outage");
+    assert.equal(midNotifDoc?.status, "queued", "NOTIFICATIONS outbox must still be queued after 2h outage");
     assert.equal(midNotifDoc?.payload?.pending, true, "Outbox must still be pending after 2h outage");
     assert.ok(attemptsMade < 12, `Exponential backoff must throttle attempts across 2h (made ${attemptsMade} attempts, not 24)`);
 
@@ -601,6 +624,7 @@ test("L5-10: persistent alert outbox uses exponential backoff over 24h and survi
     const finalDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, outboxKey);
     assert.equal(finalDoc?.value?.sent, true, "Legacy CONFIG record must also sync to sent=true after 6h recovery");
     assert.equal(finalDoc?.value?.pending, false);
+    assert.equal(finalDoc?.value?.migratedToNotificationId, alertOutboxDocId(outboxKey));
   } finally {
     globalThis.fetch = origFetch;
   }

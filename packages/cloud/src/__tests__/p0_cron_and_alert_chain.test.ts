@@ -37,7 +37,6 @@ import {
   drainAlertOutbox,
   listOpenDeadLetters,
   mergeSystemConfig,
-  migrateLegacyConfigAlertOutbox,
   readMaskedCloudAlertWebhook,
   recordCronWatchdogStatus,
   releaseConfigLease,
@@ -908,7 +907,7 @@ test("PR-01d: sendOperatorAlert writes new outbox to NOTIFICATIONS (never creati
   }
 });
 
-test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-flight lease recovery, and snapshot-gated cleanup", async () => {
+test("PR-01d: retired legacy CONFIG scan skips CONFIG, snapshot-gated cleanup & restore work, DLQ replay, and mid-flight lease recovery", async () => {
   const db = new InMemoryDb();
   const prevFetch = globalThis.fetch;
   const prevSimOnly = process.env.WXTZ_SIM_ONLY;
@@ -924,7 +923,7 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
   try {
     await saveCloudAlertWebhookConfig(db, { url: "http://127.0.0.1:19992/hook", enabled: true }, T0);
 
-    // Scenario 1: Legacy CONFIG-only pending record preserves attempts, firstFailedAt, dedupKey & delivers once
+    // Scenario 1: Legacy CONFIG-only pending record is NOT migrated or sent after migration retirement
     const legacyOnlyKey = "dailyReconcileWebhook_20261217";
     await mergeSystemConfig(db, legacyOnlyKey, {
       alertOutbox: true,
@@ -942,7 +941,7 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
       dlqId: `dlq_${legacyOnlyKey}`,
     }, T0, undefined, "system_cron");
 
-    // Scenario 2a: Dual pending records (CONFIG + NOTIFICATIONS) reconcile max(attempts) & earliest(firstFailedAt), send ONCE
+    // Scenario 2a: Dual pending records use NOTIFICATIONS state only (no legacy CONFIG attempt merge)
     const dualKey = "dailyDueWebhook_20261217";
     await mergeSystemConfig(db, dualKey, {
       alertOutbox: true,
@@ -981,7 +980,7 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
       updatedAt: T0 - 5 * MINUTE_MS,
     });
 
-    // Scenario 2b: Dual where legacy CONFIG is already sent=true while NOTIFICATIONS is still queued -> settle with 0 sends
+    // Scenario 2b: Dual where legacy CONFIG is already sent=true while NOTIFICATIONS is still queued -> point-get checkExternalSent settles with 0 sends
     const dualSentCfgKey = "cronExhaustedWebhook_weeklyGovernance_20261214";
     await mergeSystemConfig(db, dualSentCfgKey, {
       alertOutbox: true,
@@ -1013,51 +1012,42 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
       updatedAt: T0 - 5 * MINUTE_MS,
     });
 
-    // Cleanup MUST refuse while legacy CONFIG queue is not drained
+    // Cleanup MUST refuse while legacy CONFIG queue or queued NOTIFICATIONS docs are not drained
     await assert.rejects(
       () => cleanupLegacyConfigAlertOutbox(db, T0),
       (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
     );
-
-    // Migrate first, verify cleanup STILL refuses while migrated NOTIFICATIONS docs remain queued
-    const mig = await migrateLegacyConfigAlertOutbox(db, T0);
-    assert.equal(mig.migratedCount, 1);
-    assert.equal(mig.reconciledDualCount, 1);
-    assert.equal(mig.alreadySentSettledCount, 1);
-
-    const dualAfterMig = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(dualKey));
-    assert.equal(dualAfterMig?.status, "queued");
-    assert.equal(dualAfterMig?.payload?.attempts, 3, "dual reconciliation must keep max(attempts)=3");
-    assert.equal(dualAfterMig?.payload?.firstFailedAt, T0 - 20 * MINUTE_MS, "dual reconciliation must keep earliest firstFailedAt");
-    assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(dualSentCfgKey)))?.status, "sent");
-
     const dryBlocked = await cleanupLegacyConfigAlertOutbox(db, T0, { dryRun: true });
     assert.equal(dryBlocked.drained, false);
+    assert.deepEqual(dryBlocked.pendingConfigKeys.sort(), [dualKey, legacyOnlyKey].sort());
     assert.equal(dryBlocked.pendingNotificationIds.length, 2);
-    await assert.rejects(
-      () => cleanupLegacyConfigAlertOutbox(db, T0),
-      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
-    );
     assert.ok(await db.get(COLLECTIONS.CONFIG, legacyOnlyKey), "refused cleanup must not delete legacy CONFIG docs");
 
-    // Drain delivers legacy-only and dual-pending strictly ONCE each (and 0 for dual-already-sent)
+    // drainAlertOutbox performs ZERO findWhere scans on COLLECTIONS.CONFIG even BEFORE cleanup
+    let configFindWhereCalls = 0;
+    const origFindWhere = db.findWhere.bind(db);
+    db.findWhere = (async (col: any, filter: any, refine: any, opts: any) => {
+      if (col === COLLECTIONS.CONFIG) configFindWhereCalls += 1;
+      return origFindWhere(col, filter, refine, opts);
+    }) as typeof db.findWhere;
     const drained = await drainAlertOutbox(db, T0);
-    assert.equal(drained.deliveredCount, 2);
-    assert.equal(sentTitles.filter((b) => b.includes("legacy-only-event")).length, 1);
+    db.findWhere = origFindWhere;
+    assert.equal(configFindWhereCalls, 0, "drainAlertOutbox must not scan COLLECTIONS.CONFIG after migration retirement");
+    assert.equal(drained.migratedCount, 0);
+    assert.equal(drained.deliveredCount, 1);
+    assert.equal(sentTitles.filter((b) => b.includes("legacy-only-event")).length, 0);
+    assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacyOnlyKey)), null);
     assert.equal(sentTitles.filter((b) => b.includes("dual-pending-event")).length, 1);
     assert.equal(sentTitles.filter((b) => b.includes("dual-already-sent-event")).length, 0);
 
-    const legacyNotifDone = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacyOnlyKey));
-    assert.equal(legacyNotifDone?.status, "sent");
-    assert.equal(legacyNotifDone?.payload?.attempts, 3, "preserved 2 attempts + 1 delivery = 3");
-    assert.equal(legacyNotifDone?.payload?.firstFailedAt, T0 - 15 * MINUTE_MS);
     const dualNotifDone = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(dualKey));
     assert.equal(dualNotifDone?.status, "sent");
-    assert.equal(dualNotifDone?.payload?.attempts, 4, "preserved max 3 attempts + 1 delivery = 4");
-    assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, legacyOnlyKey))?.value?.sent, true);
-    assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dualKey))?.value?.sent, true);
+    assert.equal(dualNotifDone?.payload?.attempts, 2, "retired migration does not merge legacy CONFIG attempts=3");
+    assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(dualSentCfgKey)))?.status, "sent");
 
-    // Now legacy queue is drained -> cleanup persists verified recovery snapshot, deletes legacy CONFIG docs, disables legacy scan
+    // Once legacy pending flags are cleared, cleanup persists verified recovery snapshot, deletes legacy CONFIG docs, and disables legacy scan flag
+    await mergeSystemConfig(db, legacyOnlyKey, { pending: false }, T0 + 1000, undefined, "system_cron");
+    await mergeSystemConfig(db, dualKey, { pending: false }, T0 + 1000, undefined, "system_cron");
     const cleaned = await cleanupLegacyConfigAlertOutbox(db, T0 + MINUTE_MS);
     assert.equal(cleaned.drained, true);
     assert.equal(cleaned.deletedKeys.length, 3);
@@ -1071,21 +1061,10 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
     const stateDoc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, ALERT_OUTBOX_LEGACY_STATE_DOC_ID);
     assert.equal(stateDoc?.payload?.legacyScanDisabled, true);
 
-    // Subsequent drainAlertOutbox performs ZERO scans on COLLECTIONS.CONFIG
-    let configFindWhereCalls = 0;
-    const origFindWhere = db.findWhere.bind(db);
-    db.findWhere = (async (col: any, filter: any, refine: any, opts: any) => {
-      if (col === COLLECTIONS.CONFIG) configFindWhereCalls += 1;
-      return origFindWhere(col, filter, refine, opts);
-    }) as typeof db.findWhere;
-    await drainAlertOutbox(db, T0 + 2 * MINUTE_MS);
-    db.findWhere = origFindWhere;
-    assert.equal(configFindWhereCalls, 0, "drainAlertOutbox must not scan COLLECTIONS.CONFIG after drained cleanup");
-
     // Snapshot restore recovers archived CONFIG docs cleanly
     const restored = await restoreLegacyConfigAlertOutboxSnapshot(db, cleaned.snapshotId, T0 + 3 * MINUTE_MS);
     assert.equal(restored.restoredKeys.length, 3);
-    assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, legacyOnlyKey))?.value?.sent, true);
+    assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dualSentCfgKey))?.value?.sent, true);
 
     // Scenario 5: Restart / mid-flight claim lease & external claim state verification
     const crashRecoverKey = "dailyReconcileWebhook_20261218";
@@ -1169,7 +1148,29 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
     assert.equal(sentTitles.filter((b) => b.includes("claim-already-sent-event")).length, 0);
     assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(claimAlreadySentKey)))?.status, "sent");
 
-    // Scenario 4: Legacy CONFIG-only DLQ replay fails closed on 500, delivers once on 200 without scanning CONFIG
+    // Scenario 4: CONFIG-only legacy doc is NOT migrated on DLQ replay; NOTIFICATIONS DLQ replay fails closed on 500, delivers once on 200
+    const legacyConfigOnlyDlqKey = "cronFailWebhook_legacy_only_20261219";
+    await mergeSystemConfig(db, legacyConfigOnlyDlqKey, {
+      alertOutbox: true,
+      dedupKey: legacyConfigOnlyDlqKey,
+      sent: false,
+      pending: true,
+      kind: "cron_job_failed",
+      payload: { kind: "cron_job_failed", severity: "critical", title: "legacy-config-only-dlq", message: "skip", ts: T0 },
+      attempts: 1,
+      firstFailedAt: T0,
+      dlqId: `dlq_${legacyConfigOnlyDlqKey}`,
+    }, T0, undefined, "system_cron");
+    const skippedLegacyDlq = await replayOrClearAlertOutboxDeadLetter(db, {
+      dlqId: `dlq_${legacyConfigOnlyDlqKey}`,
+      operation: legacyConfigOnlyDlqKey,
+      targetId: legacyConfigOnlyDlqKey,
+      resolvedBy: "usr_admin",
+      nowUtcMs: T0 + 5_000,
+    });
+    assert.equal(skippedLegacyDlq.mode, "verified_terminal");
+    assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacyConfigOnlyDlqKey)), null);
+
     const legacyDlqKey = "cronFailWebhook_dailyDueAndStockAlert_20261219";
     await mergeSystemConfig(db, legacyDlqKey, {
       alertOutbox: true,
@@ -1177,12 +1178,33 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
       sent: false,
       pending: true,
       kind: "cron_job_failed",
-      payload: { kind: "cron_job_failed", severity: "critical", title: "legacy-dlq-replay-event", message: "dlq", ts: T0 },
       attempts: 2,
       firstFailedAt: T0,
-      nextRetryAt: T0 + 5 * MINUTE_MS,
       dlqId: `dlq_${legacyDlqKey}`,
     }, T0, undefined, "system_cron");
+    await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+      _id: alertOutboxDocId(legacyDlqKey),
+      userId: "usr_admin",
+      channel: "system_alert",
+      scene: ALERT_OUTBOX_SCENE,
+      status: "queued",
+      payload: {
+        eventKey: legacyDlqKey,
+        dedupKey: legacyDlqKey,
+        legacyConfigKey: legacyDlqKey,
+        sent: false,
+        pending: true,
+        kind: "cron_job_failed",
+        payload: { kind: "cron_job_failed", severity: "critical", title: "legacy-dlq-replay-event", message: "dlq", ts: T0 },
+        attempts: 2,
+        firstFailedAt: T0,
+        nextRetryAt: T0 + 5 * MINUTE_MS,
+        retryClaimedAt: 0,
+        dlqId: `dlq_${legacyDlqKey}`,
+      },
+      createdAt: T0,
+      updatedAt: T0,
+    });
 
     status = 500;
     await assert.rejects(

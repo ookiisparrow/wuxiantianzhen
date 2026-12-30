@@ -9,7 +9,6 @@ import {
   alertOutboxDocId,
   cleanupLegacyConfigAlertOutbox,
   drainAlertOutbox,
-  migrateLegacyConfigAlertOutbox,
   sendOperatorAlert,
 } from "../kit/alertExit.ts";
 import { computePasscodeFingerprint } from "../runtime/routes/guards.ts";
@@ -506,7 +505,7 @@ test("PR-01b: legacy missing-kind and flat-field device sessions recover via ide
   }
 });
 
-test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dual pending records sends strictly once and respects backoff on restart", async () => {
+test("PR-01d: concurrent drainAlertOutbox sends NOTIFICATIONS outbox strictly once, respects backoff, and skips legacy CONFIG", async () => {
   const h = createHarness();
   await h.admin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/pr01d-concurrent", enabled: true });
 
@@ -551,12 +550,34 @@ test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dua
     updatedAt: h.now - 5 * MINUTE_MS,
   });
 
-  // Also seed a backoff-gated legacy CONFIG record whose nextRetryAt is in the future (must not fire early)
-  const backoffKey = "dailyDueWebhook_20261221";
+  // Legacy CONFIG-only pending doc is ignored after migration retirement; NOTIFICATIONS backoff record fires after nextRetryAt
+  const legacyOnlyKey = "dailyDueWebhook_20261221";
   await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: backoffKey,
+    _id: legacyOnlyKey,
     value: {
       alertOutbox: true,
+      dedupKey: legacyOnlyKey,
+      sent: false,
+      pending: true,
+      kind: "tax_redline",
+      payload: { kind: "tax_redline", severity: "critical", title: "legacy-only-ignored", message: "skip", ts: h.now },
+      attempts: 2,
+      firstFailedAt: h.now - 10 * MINUTE_MS,
+      lastAttemptAt: h.now - MINUTE_MS,
+      nextRetryAt: h.now,
+    },
+    updatedBy: "system_cron",
+    updatedAt: h.now - MINUTE_MS,
+  });
+  const backoffKey = "dailyDueWebhook_20261221_notif";
+  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: alertOutboxDocId(backoffKey),
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: ALERT_OUTBOX_SCENE,
+    status: "queued",
+    payload: {
+      eventKey: backoffKey,
       dedupKey: backoffKey,
       sent: false,
       pending: true,
@@ -566,8 +587,9 @@ test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dua
       firstFailedAt: h.now - 10 * MINUTE_MS,
       lastAttemptAt: h.now - MINUTE_MS,
       nextRetryAt: h.now + 4 * MINUTE_MS,
+      retryClaimedAt: 0,
     },
-    updatedBy: "system_cron",
+    createdAt: h.now - 10 * MINUTE_MS,
     updatedAt: h.now - MINUTE_MS,
   });
 
@@ -583,13 +605,14 @@ test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dua
 
   try {
     await Promise.all([drainAlertOutbox(h.db, h.now), drainAlertOutbox(h.db, h.now)]);
-    assert.equal(webhookHits, 1, "concurrent drain over dual records must send strictly 1 webhook");
+    assert.equal(webhookHits, 1, "concurrent drain over NOTIFICATIONS outbox must send strictly 1 webhook");
     assert.ok(bodies[0]?.includes("concurrent-dual-alert"));
     const deliveredNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(eventKey));
     assert.equal(deliveredNotif?.status, "sent");
-    assert.equal(deliveredNotif?.payload?.attempts, 3, "attempts must continue from max(2,1)+1=3");
+    assert.equal(deliveredNotif?.payload?.attempts, 2, "retired migration must not merge legacy CONFIG attempts=2");
+    assert.equal(await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacyOnlyKey)), null);
 
-    // Backoff record migrated to NOTIFICATIONS with preserved attempts=2 and still queued until nextRetryAt
+    // Backoff record stays queued until nextRetryAt
     const backoffNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(backoffKey));
     assert.equal(backoffNotif?.status, "queued");
     assert.equal(backoffNotif?.payload?.attempts, 2);
@@ -605,11 +628,11 @@ test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dua
   }
 });
 
-test("PR-01d review regressions: legacy sent CONFIG is materialized into NOTIFICATIONS before cleanup, and older sentAttempt does not close newer open DLQ", async () => {
+test("PR-01d review regressions: cleanup drops legacy sent CONFIG without migration, and older sentAttempt does not close newer open DLQ", async () => {
   const h = createHarness();
   await h.admin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/pr01d-review-reg", enabled: true });
 
-  // 1. Legacy sent=true CONFIG with no NOTIFICATIONS doc must materialize into NOTIFICATIONS before cleanup deletes CONFIG
+  // 1. Legacy sent=true CONFIG is deleted by cleanup without materializing into NOTIFICATIONS
   const legacySentKey = "cronFailWebhook_dailySettleAndReconcile_20261220";
   await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
     _id: legacySentKey,
@@ -628,18 +651,23 @@ test("PR-01d review regressions: legacy sent CONFIG is materialized into NOTIFIC
     updatedAt: h.now - 10 * MINUTE_MS,
   });
 
-  const mig = await migrateLegacyConfigAlertOutbox(h.db, h.now);
-  assert.equal(mig.alreadySentSettledCount, 1);
-  const materialized = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacySentKey));
-  assert.equal(materialized?.status, "sent");
-  assert.equal(materialized?.payload?.sent, true);
-  assert.equal(materialized?.payload?.sentAttempt, 2);
-  assert.equal(materialized?.payload?.legacyConfigKey, legacySentKey);
-
-  // Cleanup removes legacy CONFIG doc; subsequent sendOperatorAlert with sentAttempt <= 2 must still dedup!
   const cleaned = await cleanupLegacyConfigAlertOutbox(h.db, h.now + 1000);
   assert.deepEqual(cleaned.deletedKeys, [legacySentKey]);
   assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, legacySentKey), null);
+  assert.equal(await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacySentKey)), null);
+
+  // When NOTIFICATIONS already records sentAttempt=2 as sent, sendOperatorAlert still dedups
+  const dedupKey = "cronFailWebhook_notif_sent_20261220";
+  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: alertOutboxDocId(dedupKey),
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: ALERT_OUTBOX_SCENE,
+    status: "sent",
+    payload: { eventKey: dedupKey, dedupKey: `${dedupKey}_a2`, sent: true, pending: false, sentAt: h.now, sentAttempt: 2, channel: "primary" },
+    createdAt: h.now,
+    updatedAt: h.now,
+  });
 
   let webhookCalls = 0;
   const origFetch = globalThis.fetch;
@@ -651,8 +679,8 @@ test("PR-01d review regressions: legacy sent CONFIG is materialized into NOTIFIC
     const dupRes = await sendOperatorAlert({
       db: h.db,
       nowUtcMs: h.now + 2000,
-      dedupKey: `${legacySentKey}_a2`,
-      outboxConfigKey: legacySentKey,
+      dedupKey: `${dedupKey}_a2`,
+      outboxConfigKey: dedupKey,
       outboxExtra: { sentAttempt: 2 },
       persistOutbox: true,
       payload: { kind: "cron_job_failed", severity: "critical", title: "dup-after-cleanup", message: "must dedup", ts: h.now + 2000 },
@@ -714,7 +742,7 @@ test("PR-01d review regressions: legacy sent CONFIG is materialized into NOTIFIC
     nowUtcMs: h.now - MINUTE_MS,
   });
 
-  await migrateLegacyConfigAlertOutbox(h.db, h.now + 5000);
+  await drainAlertOutbox(h.db, h.now + 2000);
   const queuedNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(newerKey));
   const dlqDoc = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(sharedDlqId));
   assert.equal(queuedNotif?.status, "queued", "newer queued sentAttempt=2 must stay queued");
@@ -778,11 +806,11 @@ test("PR-01b review regressions: assertAdminDeviceSessionActive rejects NaN expi
   );
 });
 
-test("PR-01d adversarial regressions: PR#28-stamped sent CONFIG materializes on direct cleanup, and 24h-expired newer sentAttempt keeps DLQ open & replays once", async () => {
+test("PR-01d adversarial regressions: direct cleanup drops stamped legacy CONFIG without migration, and 24h-expired newer sentAttempt keeps DLQ open & replays once", async () => {
   const h = createHarness();
   await h.admin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/pr01d-adv", enabled: true });
 
-  // 1. PR #28-stamped sent=true CONFIG (migratedToNotificationId already set, NOTIFICATIONS doc missing) + direct cleanup without manual migrate
+  // 1. PR #28-stamped sent=true CONFIG (migratedToNotificationId already set, NOTIFICATIONS doc missing) + direct cleanup drops it without migration
   const stampedKey = "cronFailWebhook_dailySettleAndReconcile_20261219";
   await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
     _id: stampedKey,
@@ -806,10 +834,7 @@ test("PR-01d adversarial regressions: PR#28-stamped sent CONFIG materializes on 
   const cleaned = await cleanupLegacyConfigAlertOutbox(h.db, h.now);
   assert.deepEqual(cleaned.deletedKeys, [stampedKey]);
   assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, stampedKey), null);
-  const materialized = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(stampedKey));
-  assert.equal(materialized?.status, "sent");
-  assert.equal(materialized?.payload?.sent, true);
-  assert.equal(materialized?.payload?.sentAttempt, 2);
+  assert.equal(await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(stampedKey)), null);
 
   let webhookCalls = 0;
   let failWebhook = false;
@@ -820,20 +845,7 @@ test("PR-01d adversarial regressions: PR#28-stamped sent CONFIG materializes on 
   }) as typeof fetch;
 
   try {
-    const dupRes = await sendOperatorAlert({
-      db: h.db,
-      nowUtcMs: h.now + 1000,
-      dedupKey: `${stampedKey}_a2`,
-      outboxConfigKey: stampedKey,
-      outboxExtra: { sentAttempt: 2 },
-      persistOutbox: true,
-      payload: { kind: "cron_job_failed", severity: "critical", title: "dup-after-pr28-cleanup", message: "no dup", ts: h.now + 1000 },
-    });
-    assert.equal(dupRes.deduped, true);
-    assert.equal(dupRes.sent, false);
-    assert.equal(webhookCalls, 0);
-
-    // 2. Older legacy sentAttempt=1 + newer attempt 2 expires after 24h -> DLQ stays open across migrate & replays via admin.resolveDeadLetter
+    // 2. Older legacy sentAttempt=1 + newer attempt 2 expires after 24h -> DLQ stays open across drain & replays via admin.resolveDeadLetter
     const expKey = "cronFailWebhook_dailyDueAndStockAlert_20261219";
     const expDlqId = `dlq_${expKey}`;
     await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
@@ -869,9 +881,9 @@ test("PR-01d adversarial regressions: PR#28-stamped sent CONFIG materializes on 
     const dlqAfterExpire = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
     assert.equal(dlqAfterExpire?.status, "queued", "24h-expired attempt 2 must keep DLQ open");
 
-    await migrateLegacyConfigAlertOutbox(h.db, h.now + 2000 + DAY_MS + HOUR_MS + 1000);
-    const dlqAfterMigrate = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
-    assert.equal(dlqAfterMigrate?.status, "queued", "legacy sentAttempt=1 must NOT close open DLQ of 24h-expired attempt 2");
+    await drainAlertOutbox(h.db, h.now + 2000 + DAY_MS + HOUR_MS + 1000);
+    const dlqAfterSecondDrain = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
+    assert.equal(dlqAfterSecondDrain?.status, "queued", "legacy sentAttempt=1 must NOT close open DLQ of 24h-expired attempt 2");
 
     const callsBeforeReplay = webhookCalls;
     const resolved = await h.admin<{ status: string; resolutionNote?: string }>(
