@@ -22,7 +22,7 @@ async function loadLexer(): Promise<JsLexerModule> {
   return (await import(pathToFileURL(LEXER_PATH).href)) as JsLexerModule;
 }
 
-test("T14.1: stateful_wal_crash_conformance.test.ts exists and is wired into package.json test:fuzz with FC_NUM_RUNS=500", () => {
+test("T14.1: stateful_wal_crash_conformance.test.ts exists and is wired into package.json test:fuzz with default FC_NUM_RUNS=500", () => {
   assert.equal(
     fs.existsSync(CONFORMANCE_ABS_PATH),
     true,
@@ -35,8 +35,8 @@ test("T14.1: stateful_wal_crash_conformance.test.ts exists and is wired into pac
   const fuzzScript = pkgJson.scripts?.["test:fuzz"] ?? "";
   assert.match(
     fuzzScript,
-    /\bFC_NUM_RUNS=500\b/,
-    `Expected package.json test:fuzz to set FC_NUM_RUNS=500, got: ${fuzzScript}`,
+    /\bFC_NUM_RUNS=\$\{FC_NUM_RUNS:-500\}/,
+    `Expected package.json test:fuzz to default FC_NUM_RUNS to 500 while honoring caller override, got: ${fuzzScript}`,
   );
   assert.ok(
     fuzzScript.includes(CONFORMANCE_REL_PATH),
