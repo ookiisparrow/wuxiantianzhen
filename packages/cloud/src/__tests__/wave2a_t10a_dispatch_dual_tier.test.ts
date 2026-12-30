@@ -40,6 +40,7 @@ const REQUIRED_TIER1_FILES = [
   "packages/shared/src/shippingSchedule.ts",
   "packages/workstation/src/ego/bookingOutcome.ts",
   "packages/workstation/src/kernel/dispatchReship.kernel.ts",
+  "packages/workstation/src/drivers/dispatchWalReconciler.ts",
   "packages/cloud/src/services/douyinCsv/reshipAndReset.ts",
   "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
   "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
@@ -161,11 +162,28 @@ test("T10a.2: structural AST boundary blocks unlisted sidecars, bare '.', cross-
       fs.writeFileSync(schedAbs, origSched, "utf8");
     }
 
+    const reconcilerRogueAbs = path.join(tmpRoot, "packages/workstation/src/drivers/unlistedReconcilerSidecar.ts");
+    const reconcilerAbs = path.join(tmpRoot, "packages/workstation/src/drivers/dispatchWalReconciler.ts");
+    const origReconciler = fs.readFileSync(reconcilerAbs, "utf8");
+    try {
+      fs.writeFileSync(reconcilerRogueAbs, "export const reconcilerRogue = 1;\n", "utf8");
+      fs.writeFileSync(
+        reconcilerAbs,
+        `import { reconcilerRogue } from "./unlistedReconcilerSidecar.ts";\nvoid reconcilerRogue;\n${origReconciler}`,
+        "utf8",
+      );
+      const afterReconcilerSidecar = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(afterReconcilerSidecar.ok, false);
+      assert.ok(afterReconcilerSidecar.sidecarMismatches.some((m) => m.includes("unlistedReconcilerSidecar.ts")));
+    } finally {
+      fs.writeFileSync(reconcilerAbs, origReconciler, "utf8");
+      fs.rmSync(reconcilerRogueAbs, { force: true });
+    }
+
     const benignTargets = [
       "packages/workstation/src/server.ts",
       "packages/cloud/src/services/buyerMall.ts",
       "packages/workstation/src/ego/riskForensics.ts",
-      "packages/workstation/src/drivers/dispatchWalReconciler.ts",
       "packages/workstation/src/writers/dispatchWriter.ts",
       "packages/workstation/src/server/cloudHttpClient.ts",
     ] as const;

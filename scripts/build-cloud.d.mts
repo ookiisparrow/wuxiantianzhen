@@ -13,6 +13,7 @@ export interface CloudBundleDirBreakdownItem {
 export const CLOUD_BUNDLE_BLACKLIST_PATTERNS: readonly RegExp[];
 export const CLOUD_ARTIFACT_BLACKLIST_FILENAMES: readonly RegExp[];
 export const EXPECTED_ROUTE_CHUNK_NAMES: readonly string[];
+export const CLOUD_BUNDLE_HARD_CAP_BYTES: number;
 
 export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
   ok: boolean;

@@ -20,7 +20,11 @@ import {
   type UserDoc,
 } from "@wxtz/shared";
 import { encryptBankCard, signAdminJwt } from "../index.ts";
-import { buildCloudArtifact, EXPECTED_ROUTE_CHUNK_NAMES } from "../../../../scripts/build-cloud.mjs";
+import {
+  buildCloudArtifact,
+  CLOUD_BUNDLE_HARD_CAP_BYTES,
+  EXPECTED_ROUTE_CHUNK_NAMES,
+} from "../../../../scripts/build-cloud.mjs";
 import {
   TEST_BANK_KEY,
   TEST_SECRET,
@@ -740,11 +744,12 @@ test("PR-00 build & smoke: esbuild cloud bundle stays under 990 KiB, cold-starts
   const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr00-build-"));
   try {
     const bundle = buildCloudArtifact({ outDir: tmpOutDir, maxColdStartMs: 500 });
-    const maxBytes = Math.floor(1.5 * 1024 * 1024);
+    const maxBytes = CLOUD_BUNDLE_HARD_CAP_BYTES;
+    assert.equal(maxBytes, 990 * 1024);
     assert.equal(bundle.ok, true);
     assert.equal(bundle.collections, 30);
     assert.equal(bundle.maxBytes, maxBytes);
-    assert.ok(bundle.totalBytes <= 990 * 1024, `totalBytes ${bundle.totalBytes} exceeded 990 KiB`);
+    assert.ok(bundle.totalBytes <= maxBytes, `totalBytes ${bundle.totalBytes} exceeded ${maxBytes / 1024} KiB`);
     assert.equal(bundle.headroomBytes, maxBytes - bundle.totalBytes);
     assert.ok(
       Number.isSafeInteger(bundle.eagerColdStartBytes) && bundle.eagerColdStartBytes > 0 && bundle.eagerColdStartBytes < bundle.totalBytes,

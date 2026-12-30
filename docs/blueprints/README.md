@@ -40,7 +40,7 @@
 | `HUMAN_GATE_REQUIRED` | 卡片设 `requiresHumanGate: true`，或回执为 `needs_human_merge` / `needs_human_decision`（如审核误报假 blocker 或远端清单损坏） | 按汇报链接与 `decisions.tsv` 人工拍板或点合并，再继续跑 |
 | `CARD_RETRY_EXHAUSTED` | 同一张卡失败次数达到 `maxAttemptsPerCard`（默认 `2`），含 Preflight 选卡前显式拦截 | 排查最后一次失败分支与 PR 日志，修复或拆分后再续跑 |
 | `SCOPE_DRIFT_EXCEEDED` | PR 实际改动了不在 `touchPaths` 且非测试/契约/文档（及声明形式化目录）白名单内的无关生产源码 | 核查越界文件是否需回滚或拆分独立卡片，再继续跑 |
-| `CLOUD_BUNDLE_HEADROOM_LOW` | 云函数包体距 `1536 KiB` 上限余量低于 `minCloudBundleHeadroomKiB`（默认 `15 KiB`） | 单开瘦身卡或由维护者调整本轮阈值 |
+| `CLOUD_BUNDLE_HEADROOM_LOW` | 云函数包体距 `990 KiB` 上限余量低于 `minCloudBundleHeadroomKiB`（默认 `15 KiB`） | 单开瘦身卡或由维护者调整本轮阈值 |
 | `CONSECUTIVE_NET_LINE_GROWTH` | 连续 `maxConsecutiveNetLineGrowth`（默认 `2`）张未标 `allowNetGrowth: true` 的合入卡 `netProdLines > 0` | 人工复核是否存在膨胀趋势，必要时先单开收口卡再续跑 |
 | `RUN_CARD_LIMIT_REACHED` | 本轮已合入必做卡数达到 `maxCardsPerRun`（默认 `5`） | 正常收尾，确认汇总后可再次触发下一批 |
 

@@ -47,6 +47,8 @@ export const EXPECTED_ROUTE_CHUNK_NAMES = Object.freeze([
   "system",
 ]);
 
+export const CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024;
+
 function isSafeSubpathSegments(rel) {
   return Boolean(rel) && !rel.includes("\\") && !rel.includes("*") && !rel.split("/").some((seg) => !seg || seg === "." || seg === "..");
 }
@@ -253,6 +255,7 @@ export function buildCloudArtifact(opts = {}) {
     format: "esm",
     platform: "node",
     target: "node20.19",
+    charset: "utf8",
     outdir: outDir,
     outExtension: { ".js": ".mjs" },
     chunkNames: "chunks/[name]-[hash]",
@@ -308,8 +311,8 @@ exports.main = async function main(event, context) { return (await loadEntry()).
 
   const { totalBytes, dirBreakdown } = computeDirBreakdown(outDir);
   const { eagerColdStartBytes, glueBytes } = computeMetafileTelemetry(result.metafile);
-  const maxBytes = Math.floor(1.5 * 1024 * 1024);
-  if (totalBytes > maxBytes) throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds 1.5 MB limit (${maxBytes} bytes)`);
+  const maxBytes = CLOUD_BUNDLE_HARD_CAP_BYTES;
+  if (totalBytes > maxBytes) throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds ${CLOUD_BUNDLE_HARD_CAP_BYTES / 1024} KiB limit (${maxBytes} bytes)`);
   const headroomBytes = maxBytes - totalBytes;
 
   const probeEnv = { ...process.env, NODE_ENV: process.env.NODE_ENV === "production" ? "test" : (process.env.NODE_ENV ?? "test") };
