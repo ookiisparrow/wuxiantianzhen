@@ -384,6 +384,64 @@ test("stitch-intake-insights manifest export and CLI output conform to blueprint
     },
   ).trim();
   assert.deepEqual(JSON.parse(pyValidatorOut), [], `planner.validate_manifest rejected manifest: ${pyValidatorOut}`);
+
+  // Issue #245: default brakes.maxCardsPerRun stays capped at 5 even with >5 cards
+  const manyInsights = Array.from({ length: 7 }, (_, i) => ({
+    id: `batch-${i + 1}`,
+    title: `Polish view ${i + 1}`,
+    files: ["packages/admin/src/views/settingsViews.js"],
+    category: "a11y",
+  }));
+  const defaultCapped = buildBlueprintManifestFromInsights(ROOT, manyInsights);
+  assert.equal(defaultCapped.cards.length, 7);
+  assert.equal(defaultCapped.brakes.maxCardsPerRun, 5);
+  const explicitOverride = buildBlueprintManifestFromInsights(ROOT, manyInsights, {
+    brakes: { maxCardsPerRun: 9 },
+  });
+  assert.equal(explicitOverride.brakes.maxCardsPerRun, 9);
+});
+
+test("stitch-intake-insights and planner.py formal coverage match across all 6 models via --dump-formal-coverage --json", () => {
+  const cliOut = execFileSync(
+    "python3",
+    [path.join(ROOT, "scripts/blueprint/planner.py"), "--dump-formal-coverage", "--json"],
+    { cwd: ROOT, encoding: "utf8" },
+  );
+  const cliCoverage = JSON.parse(cliOut);
+
+  const pyLibOut = execFileSync(
+    "python3",
+    [
+      "-c",
+      [
+        "import json, sys",
+        "from pathlib import Path",
+        "sys.path.insert(0, 'scripts/blueprint')",
+        "import planner",
+        "cov = planner.discover_formal_model_coverage(Path('.').resolve())",
+        "print(json.dumps({k: sorted(v) for k, v in sorted(cov.items())}))",
+      ].join("\n"),
+    ],
+    { cwd: ROOT, encoding: "utf8" },
+  );
+  const pyLibCoverage = JSON.parse(pyLibOut);
+
+  const jsMap = loadFormalModelFileMap(ROOT);
+  const jsCoverage = Object.fromEntries(
+    [...jsMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, [...v].sort()]),
+  );
+
+  const expectedSlugs = [
+    "blind-qc-sla",
+    "cron-lease-watchdog",
+    "dispatch-reship",
+    "order-split-stock",
+    "payout-settlement",
+    "webhook-out-of-order",
+  ];
+  assert.deepEqual(Object.keys(cliCoverage).sort(), expectedSlugs);
+  assert.deepEqual(cliCoverage, pyLibCoverage);
+  assert.deepEqual(jsCoverage, cliCoverage);
 });
 
 test("stitch-intake-insights deduplicates ids/branches, fails closed on zero-path formal scripts, and preserves normalized category", () => {

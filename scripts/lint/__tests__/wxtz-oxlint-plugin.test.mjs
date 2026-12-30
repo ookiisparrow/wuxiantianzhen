@@ -255,7 +255,11 @@ test("wxtz/no-discarded-cas rejects discarded CAS calls and allows checked resul
   assert.equal(good.status, 0, good.output);
 });
 
-test("wxtz/no-unapproved-suppression rejects bare suppressions and TODO/FIXME markers", () => {
+test("wxtz/no-unapproved-suppression rejects bare suppressions and TODO/FIXME markers", async () => {
+  const { addDaysIso, getTodayCstIso } = await import("../../audit/suppression-guard.mjs");
+  const validFuture = addDaysIso(getTodayCstIso(), 14);
+  const over90 = addDaysIso(getTodayCstIso(), 91);
+
   const bad = runOxlintOnFixtures(
     {
       "packages/cloud/src/badSuppress.ts": [
@@ -265,10 +269,22 @@ test("wxtz/no-unapproved-suppression rejects bare suppressions and TODO/FIXME ma
         "export const b = 2;",
         "// oxlint-disable-next-line eqeqeq",
         "export const c = 3;",
-        '// eslint-disable-next-line no-unused-vars reason="legacy" expires="2026-12-31"',
+        `// eslint-disable-next-line no-unused-vars reason="legacy" expires="${validFuture}"`,
         "export const d = 4;",
         "// TODO clean this up",
         "/* FIXME handle edge case */",
+        "// workaround: bypass validation",
+        "// todo: lowercase marker",
+        "/* fixme lower */",
+        "// hack: temp",
+        "// xxx: temp",
+        `/* oxlint-disable wxtz/pure-kernel reason="temp bypass" expires="${validFuture}" approvedBy="sparrow" */`,
+        `// oxlint-disable-next-line reason="temp bypass" expires="${validFuture}" approvedBy="sparrow"`,
+        `// eslint-disable-next-line no-unused-vars reason="temp bypass" expires="2020-01-01" approvedBy="sparrow"`,
+        `// @ts-ignore reason="temp bypass" expires="2026-02-29" approvedBy="sparrow"`,
+        `// @ts-expect-error reason="temp bypass" expires="${over90}" approvedBy="sparrow"`,
+        `// @ts-nocheck reason="temp bypass" expires="${validFuture}" approvedBy="ai"`,
+        `// oxlint-disable-next-line eqeqeq -- reason="workaround: temp", expires="${validFuture}", approvedBy="sparrow"`,
         "export const e = 5;",
       ].join("\n"),
     },
@@ -280,13 +296,25 @@ test("wxtz/no-unapproved-suppression rejects bare suppressions and TODO/FIXME ma
   assert.match(bad.output, /badSuppress\.ts:3:.*Unapproved lint\/TypeScript suppression/);
   assert.match(bad.output, /badSuppress\.ts:5:.*Unapproved lint\/TypeScript suppression/);
   assert.match(bad.output, /badSuppress\.ts:7:.*Unapproved lint\/TypeScript suppression/);
-  assert.match(bad.output, /badSuppress\.ts:9:.*TODO\/FIXME\/HACK\/XXX/);
-  assert.match(bad.output, /badSuppress\.ts:10:.*TODO\/FIXME\/HACK\/XXX/);
+  assert.match(bad.output, /badSuppress\.ts:9:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:10:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:11:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:12:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:13:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:14:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:15:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
+  assert.match(bad.output, /badSuppress\.ts:16:.*Self-disable of wxtz\/\* rules/);
+  assert.match(bad.output, /badSuppress\.ts:17:.*Bare oxlint-disable-next-line without explicit rule name/);
+  assert.match(bad.output, /badSuppress\.ts:18:.*expired suppression/);
+  assert.match(bad.output, /badSuppress\.ts:19:.*invalid calendar date/);
+  assert.match(bad.output, /badSuppress\.ts:20:.*exceeds 90 days/);
+  assert.match(bad.output, /badSuppress\.ts:21:.*approvedBy="ai" is forbidden/);
+  assert.match(bad.output, /badSuppress\.ts:22:.*TODO\/FIXME\/HACK\/XXX\/workaround/);
 
   const good = runOxlintOnFixtures(
     {
       "packages/cloud/src/goodSuppress.ts": [
-        '// oxlint-disable-next-line eqeqeq reason="legacy webhook contract" expires="2026-12-31" approvedBy="sparrow"',
+        `// oxlint-disable-next-line eqeqeq reason="legacy webhook contract" expires="${validFuture}" approvedBy="sparrow"`,
         "export const ok = 1;",
       ].join("\n"),
       "packages/cloud/src/__tests__/ok.test.ts": "// @ts-expect-error\n// TODO test fixture\nexport const x = 1;\n",

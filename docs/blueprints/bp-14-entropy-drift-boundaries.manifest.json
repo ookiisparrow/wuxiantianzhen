@@ -849,9 +849,12 @@
       "id": "BP14-F1",
       "title": "移除 typecheck 冗余 workstation tsconfig 与修复 FC_NUM_RUNS（Closes #246）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": 0,
+      "cloudBundleBytes": 1000789,
+      "note": "Closes #246. Removed redundant `&& tsc -p packages/workstation/tsconfig.json --noEmit` from package.json:34 (TS7 verified root=444, ws=281, wsOnly=[], only configFilePath differs; file kept on disk for bypass-range, verify-changed, and wave4c), changed both FC_NUM_RUNS=500 occurrences in package.json:51 to FC_NUM_RUNS=${FC_NUM_RUNS:-500}, wrapped CmdRestartAndReconcileWal in try/finally resetting world.nextParcelFault='none' in stateful_wal_crash_conformance.test.ts, and updated wave3_t14_wal_crash_conformance_guard.test.ts T14.1 regex to enforce FC_NUM_RUNS=${FC_NUM_RUNS:-500}. Measured: typecheck 22,559.1 ms -> 14,192.2 ms (-8,366.9 ms; standalone ws tsc 9,012.0 ms), FC_NUM_RUNS=3 npm run test:fuzz 20/20 (6,109.6 ms), FC_NUM_RUNS=2000 stateful_wal_crash_conformance.test.ts failed at test #1040 before fix and passed 3/3 (266.6s) after fix; cloudBundleBytes unchanged at 1,000,789 B (smoke:cloud ok).",
       "dependsOn": [
         "BP14-D1"
       ],
@@ -878,9 +881,11 @@
       "id": "BP14-F2",
       "title": "suppression-guard 与 oxlint 规则单一真源及 AGENTS.md §5 阈值同步",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -49,
+      "cloudBundleBytes": 1000789,
       "dependsOn": [
         "BP14-C7"
       ],
@@ -901,15 +906,18 @@
       "branch": "refactor/bp14-f2-suppression-plugin-ssot",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F2",
-      "acceptanceSummary": "对应 D1-05（已合并 D2-07），等待 BP13-04（wxtz-oxlint-plugin.mjs / AGENTS.md）合入后启用：从 suppression-guard.mjs / guard-constants.mjs 导出 WORKAROUND_MARKER_RE、抑制校验器及 WORKSPACE_PACKAGES 常量供 wxtz-oxlint-plugin.mjs 等 4 脚本共用（消除 oxlint 漏检 workaround 漂移），并将 AGENTS.md §5 的 <= 1200 / <= 39 同步为基线实值 1050 / 31。"
+      "acceptanceSummary": "对应 D1-05（已合并 D2-07），等待 BP13-04（wxtz-oxlint-plugin.mjs / AGENTS.md）合入后启用：从 suppression-guard.mjs / guard-constants.mjs 导出 WORKAROUND_MARKER_RE、抑制校验器及 WORKSPACE_PACKAGES 常量供 wxtz-oxlint-plugin.mjs 等 4 脚本共用（消除 oxlint 漏检 workaround 漂移），并将 AGENTS.md §5 的 <= 1200 / <= 39 同步为基线实值 1050 / 31。",
+      "note": "Exported WORKSPACE_PACKAGES, LINT_DISABLE_TEST_RE, TS_SUPPRESSION_RE, WORKAROUND_MARKER_RE, inspectLintDisableComment, inspectSuppressionMetadata, and inspectSuppressionComment from existing scripts/audit/suppression-guard.mjs (no guard-constants.mjs created per #259 F-bc543b8d). Reused in wxtz-oxlint-plugin.mjs (closing workaround/lowercase/B01/calendar/90d/forbidden-approver drift), ratchet.mjs (also reusing PROD_PACKAGE_DIRS, addDaysIso, isValidCalendarIsoDate), and check-fix-feedback.mjs. Switched standalone link-workspaces.mjs to discover @wxtz/* from packages/*/package.json so zero-node_modules detached release worktrees (manage-daemons.mjs / release_deploy_interlock.test.ts) stay intact without duplicating package names. Synced AGENTS.md §5 to <= 1050 / <= 31. netProdLines=-49 (suppression-guard -24, ratchet -17, wxtz-oxlint-plugin -17, check-fix-feedback 0, link-workspaces +9); cloudBundleBytes=1,000,789 B (unchanged, smoke:cloud ok)."
     },
     {
       "id": "BP14-F3",
       "title": "stitch-intake-insights 与 planner.py 形式化覆盖映射单一真源",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": -64,
+      "cloudBundleBytes": 1000789,
       "dependsOn": [
         "BP14-E1"
       ],
@@ -926,7 +934,8 @@
       "branch": "refactor/bp14-f3-formal-coverage-ssot",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F3",
-      "acceptanceSummary": "对应 D2-03（BP13-02a 已合入并移除 TIER1_ALLOWED_SUPPORT_IMPORTS）：暴露 planner.py --dump-formal-coverage --json 作为唯一真源并让 stitch-intake-insights.mjs 委托调用，在 stitch_territory_hard_wall.test.mjs 补跨语言 6/6 模型零差异奇偶断言；并核查/收口 #245 默认 brakes.maxCardsPerRun 上限 5。"
+      "acceptanceSummary": "对应 D2-03（BP13-02a 已合入并移除 TIER1_ALLOWED_SUPPORT_IMPORTS）：暴露 planner.py --dump-formal-coverage --json 作为唯一真源并让 stitch-intake-insights.mjs 委托调用，在 stitch_territory_hard_wall.test.mjs 补跨语言 6/6 模型零差异奇偶断言；并核查/收口 #245 默认 brakes.maxCardsPerRun 上限 5。",
+      "note": "Closes #245. Added include_empty=False and --dump-formal-coverage --json [--repo-root] CLI entrypoint in scripts/blueprint/planner.py (+39/-2); deleted duplicated FORMAL_SCRIPT_RE/stripJsCommentsRough/resolveLocalJsTsModule and JS graph walker from scripts/stitch-intake-insights.mjs, delegating loadFormalModelFileMap to planner.py with fail-closed JSON validation, and capped default brakes.maxCardsPerRun at DEFAULT_BRAKES.maxCardsPerRun (5) (+20/-121). Added 6/6 cross-language parity and #245 tests in stitch_territory_hard_wall.test.mjs and CLI/include_empty test in test_planner.py (47/47 pass). netProdLines=-64; cloud code untouched, dist/cloud/wxtz-api=1,000,789 B (smoke:cloud ok, coldStartMs=1.15)."
     },
     {
       "id": "BP14-F4",

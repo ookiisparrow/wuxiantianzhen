@@ -8,8 +8,9 @@ import {
   EXACT_SYNCED_GENERATED_FILE_SET,
   SRC_SCOPED_PACKAGE_SET,
 } from "../audit/test-hygiene.mjs";
+import { MAX_SUPPRESSION_EXEMPTION_DAYS, WORKSPACE_PACKAGES, addDaysIso, getTodayCstIso, inspectSuppressionComment } from "../audit/suppression-guard.mjs";
 
-const ALL_PACKAGES = new Set(["shared", "cloud", "workstation", "admin", "mp-weaver", "mp-buyer"]);
+const ALL_PACKAGES = new Set(WORKSPACE_PACKAGES);
 const CLIENT_PACKAGES = new Set(["admin", "mp-weaver", "mp-buyer"]);
 
 const IN_PAGE_FORBIDDEN_NODE_BUILTINS = new Set([
@@ -103,12 +104,6 @@ const CAS_RESULT_FIELDS = new Set(["moved", "updated", "doc"]);
 const PROMISE_AGGREGATOR_METHODS = new Set(["all", "allSettled", "race", "any"]);
 const ARRAY_INSPECT_METHODS = new Set(["every", "some", "map", "filter", "find", "findIndex", "flatMap", "reduce", "reduceRight"]);
 
-const SUPPRESSION_RE =
-  /\b(?:oxlint-disable(?:-next-line|-line)?|eslint-disable(?:-next-line|-line)?)\b|@ts-(?:ignore|expect-error|nocheck)\b/;
-const REASON_FIELD_RE = /\breason="[^"\r\n]+"/;
-const EXPIRES_FIELD_RE = /\bexpires="\d{4}-\d{2}-\d{2}"/;
-const APPROVED_BY_FIELD_RE = /\bapprovedBy="[^"\r\n]+"/;
-const WORKAROUND_MARKER_RE = /\b(?:TODO|FIXME|HACK|XXX)\b/;
 const RAW_HTML_WRITE_PROPS = new Set(["innerHTML", "outerHTML", "srcdoc"]);
 const JSDOC_ANY_TAG_RE =
   /(?:^|[^\w$])@(type|param|returns|return|typedef|property|prop|satisfies|augments|implements|template)\b/g;
@@ -2577,7 +2572,7 @@ const noUnapprovedSuppressionRule = {
   meta: {
     type: "problem",
     docs: {
-      description: "Forbid unapproved lint/TypeScript suppression comments and TODO/FIXME/HACK/XXX markers in production packages.",
+      description: "Forbid unapproved lint/TypeScript suppression comments and todo/fixme/hack/xxx/workaround markers in production packages.",
     },
     schema: [],
   },
@@ -2589,31 +2584,19 @@ const noUnapprovedSuppressionRule = {
 
     return {
       Program() {
+        const todayIso = getTodayCstIso();
+        const maxExpiresIso = addDaysIso(todayIso, MAX_SUPPRESSION_EXEMPTION_DAYS);
         const comments = context.sourceCode.getAllComments();
         for (const comment of comments) {
           if (comment.type === "Shebang") continue;
-          const text = comment.value || "";
-
-          if (SUPPRESSION_RE.test(text)) {
-            const hasApprovedMeta =
-              REASON_FIELD_RE.test(text) &&
-              EXPIRES_FIELD_RE.test(text) &&
-              APPROVED_BY_FIELD_RE.test(text);
-            if (!hasApprovedMeta) {
-              context.report({
-                loc: comment.loc,
-                message:
-                  'Unapproved lint/TypeScript suppression comment. Fix the underlying issue, or include reason="...", expires="YYYY-MM-DD", and approvedBy="...".',
-              });
-            }
-          }
-
-          if (WORKAROUND_MARKER_RE.test(text)) {
-            context.report({
-              loc: comment.loc,
-              message:
-                "Unresolved TODO/FIXME/HACK/XXX comment in production code. Resolve it or move tracking out of production files.",
-            });
+          const text = comment.type === "Block" ? `/*${comment.value || ""}*/` : `//${comment.value || ""}`;
+          for (const hit of inspectSuppressionComment(text, todayIso, maxExpiresIso, true)) {
+            const message = hit.ruleId === "B02_workaround_marker"
+              ? "Unresolved TODO/FIXME/HACK/XXX/workaround comment in production code. Resolve it or move tracking out of production files."
+              : hit.ruleId === "B02_metadata"
+                ? `Unapproved lint/TypeScript suppression comment: ${hit.message}. Fix the underlying issue, or include reason="...", expires="YYYY-MM-DD", and approvedBy="...".`
+                : `Unapproved lint/TypeScript suppression comment: ${hit.message}.`;
+            context.report({ loc: comment.loc, message });
           }
         }
       },

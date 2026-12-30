@@ -38,7 +38,7 @@
 | 跨端版本号与 `CHANGELOG.md` 同步 | `npm run check:version`（[bump-version.mjs](scripts/bump-version.mjs)） |
 | 跨版本接口契约只增不删（兼容窗口禁删 Action/输入字段或收窄枚举，TS7 133/133 响应字段全覆盖对账、禁必选变可选与开放字典逃逸） | `npm run check:contract-compat`（[check-contract-compat.mjs](scripts/check-contract-compat.mjs)，纳入 `verify` / `verify:fast`） |
 | 抖店规则与 CSV 解析三端同源 | `npm run check:shared-browser`（[sync-shared-browser.mjs](scripts/sync-shared-browser.mjs)） |
-| 吞错计数、单文件 `<= 1200` 行、叙事注释 `<= 39` 行、R6 禁用类 | `npm run audit:ratchet`（[ratchet.mjs](scripts/audit/ratchet.mjs)） |
+| 吞错计数、单文件 `<= 1050` 行、叙事注释 `<= 31` 行、R6 禁用类 | `npm run audit:ratchet`（[ratchet.mjs](scripts/audit/ratchet.mjs)） |
 | 禁跳过/弱化/现状固化测试与无 CI 分档裸墙钟超时断言 | `npm run check:test-hygiene`（[test-hygiene.mjs](scripts/audit/test-hygiene.mjs)） |
 | 禁 `as any`/循环依赖/丢弃基础与包装 CAS/路由 `DbAdapter` 越界直连 DB/Admin `index.html` 内联事件与外链脚本/账本非仅追加/客户端直连 DB/工作站与共享包生产零外部 npm 依赖/坏链接/高危依赖/未注册云端 action | `npm run lint`（[.oxlintrc.json](.oxlintrc.json)、[wxtz-oxlint-plugin.mjs](scripts/lint/wxtz-oxlint-plugin.mjs)、[ts7-semantic-guards.mjs](scripts/lint/ts7-semantic-guards.mjs)）、`npm run test`（[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)、[edgePackSchema.ts](packages/shared/src/doudian/edgePackSchema.ts)） |
 | 云库集合索引与防冲突 | `npm run check:indexes`（[ensure-indexes.mjs](scripts/ensure-indexes.mjs)） |

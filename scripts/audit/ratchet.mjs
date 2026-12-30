@@ -12,7 +12,14 @@ import {
   unwrapAstExpr,
   walkAst,
 } from "./js-lexer.mjs";
-import { checkSuppressionGuard, isForbiddenApprover } from "./suppression-guard.mjs";
+import {
+  PROD_PACKAGE_DIRS,
+  WORKSPACE_PACKAGES,
+  addDaysIso,
+  checkSuppressionGuard,
+  isForbiddenApprover,
+  isValidCalendarIsoDate,
+} from "./suppression-guard.mjs";
 import {
   CANONICAL_REPRO_DIR_SET,
   CANONICAL_TEST_DIR_SET,
@@ -24,15 +31,8 @@ export const BASELINE_REL_PATH = "scripts/audit/ratchet-baseline.json";
 export const BASELINE_PATH = path.join(ROOT, BASELINE_REL_PATH);
 export const DEFAULT_MAX_FILE_LINES = 1200;
 
-export const RATCHET_PACKAGES = Object.freeze(["shared", "cloud", "workstation", "admin", "mp-weaver", "mp-buyer"]);
-export const ALL_LINE_GUARD_PACKAGES = Object.freeze([
-  { name: "shared", relDir: "packages/shared/src" },
-  { name: "cloud", relDir: "packages/cloud/src" },
-  { name: "workstation", relDir: "packages/workstation/src" },
-  { name: "admin", relDir: "packages/admin/src" },
-  { name: "mp-weaver", relDir: "packages/mp-weaver" },
-  { name: "mp-buyer", relDir: "packages/mp-buyer" },
-]);
+export const RATCHET_PACKAGES = WORKSPACE_PACKAGES;
+export const ALL_LINE_GUARD_PACKAGES = PROD_PACKAGE_DIRS;
 
 export const WATCHED_FILES = Object.freeze([]);
 
@@ -61,23 +61,6 @@ export function countLines(src) {
  */
 export function stripComments(src) {
   return lexJsTs(src).codeNoComments;
-}
-
-function isValidCalendarIsoDate(iso) {
-  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return false;
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  const d = Number(m[3]);
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
-  const dt = new Date(Date.UTC(y, mo - 1, d));
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
-}
-
-function addDaysIso(iso, days) {
-  const [y, mo, d] = iso.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, mo - 1, d + days));
-  return dt.toISOString().slice(0, 10);
 }
 
 const NOOP_HANDLER_NAME_RE = /^(?:noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i;
