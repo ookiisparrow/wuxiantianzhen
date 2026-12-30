@@ -144,7 +144,8 @@ async function mergeExistingUserByPhone(
     let prevOpenid: string | undefined;
     const upd = await patchUserFieldsAtomic(tx, existing._id, (cur) => {
       prevOpenid = cur[openidField];
-      const nextLegacyOpenids = prevOpenid && prevOpenid !== input.openid ? [...new Set([...(cur[legacyField] ?? []), prevOpenid])] : cur[legacyField];
+      const prevTrimmed = prevOpenid?.trim() ?? "";
+      const nextLegacyOpenids = prevTrimmed && prevTrimmed !== input.openid ? [...new Set([...(cur[legacyField] ?? []), prevTrimmed])] : cur[legacyField];
       const nextLegacyUnionids = cur.unionid && input.unionid && cur.unionid !== input.unionid ? [...new Set([...(cur.legacyUnionids ?? []), cur.unionid])] : cur.legacyUnionids;
       const resolvedUnionid = input.unionid ?? cur.unionid;
       return {
@@ -168,18 +169,22 @@ async function mergeExistingUserByPhone(
     });
     if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.FORBIDDEN, rejectedReason);
     await reserveUniqueKeyTx(tx, openidPrefix, input.openid, upd.doc._id, { conflictMessage: OPENID_OCCUPIED_MSG, nowUtcMs: now });
-    if (prevOpenid && prevOpenid.trim() !== input.openid.trim()) await releaseUniqueKeyTx(tx, openidPrefix, prevOpenid, upd.doc._id);
+    const prevTrimmed = prevOpenid?.trim() ?? "";
+    if (prevTrimmed && prevTrimmed !== input.openid) await releaseUniqueKeyTx(tx, openidPrefix, prevTrimmed, upd.doc._id);
     return upd.doc;
   });
   return { user, created: false, mergedByPhone: true };
 }
 export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promise<{ user: UserDoc; created: boolean; mergedByPhone: boolean }> {
   const now = input.nowUtcMs ?? Date.now();
-  const openidField = input.app === "mp-buyer" ? "buyerOpenid" : "weaverOpenid";
-  const openidPrefix: UniqueKeyPrefix = input.app === "mp-buyer" ? "buyerOpenid_" : "weaverOpenid_";
-  const defaultRole: UserRole = input.app === "mp-buyer" ? "buyer" : "weaver";
-  const rawPhone = input.phone?.trim();
-  const byOpenid = await findOneUserBy(db, openidField, input.openid);
+  const cleanOpenid = input.openid.trim();
+  if (!cleanOpenid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "openid 不能为空");
+  const normInput: LoginInput = cleanOpenid === input.openid ? input : { ...input, openid: cleanOpenid };
+  const openidField = normInput.app === "mp-buyer" ? "buyerOpenid" : "weaverOpenid";
+  const openidPrefix: UniqueKeyPrefix = normInput.app === "mp-buyer" ? "buyerOpenid_" : "weaverOpenid_";
+  const defaultRole: UserRole = normInput.app === "mp-buyer" ? "buyer" : "weaver";
+  const rawPhone = normInput.phone?.trim();
+  const byOpenid = await findOneUserBy(db, openidField, cleanOpenid);
   if (byOpenid) {
     if (rawPhone) {
       const cleaned = stripPhone(rawPhone);
@@ -187,8 +192,8 @@ export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promis
         throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, OPENID_OCCUPIED_MSG);
       }
     }
-    if (input.unionid && !byOpenid.unionid) {
-      const upd = await patchUserFieldsAtomic(db, byOpenid._id, () => ({ unionid: input.unionid }), { guard: (c) => !c.unionid, nowUtcMs: now });
+    if (normInput.unionid && !byOpenid.unionid) {
+      const upd = await patchUserFieldsAtomic(db, byOpenid._id, () => ({ unionid: normInput.unionid }), { guard: (c) => !c.unionid, nowUtcMs: now });
       return { user: upd.doc ?? byOpenid, created: false, mergedByPhone: false };
     }
     return { user: byOpenid, created: false, mergedByPhone: false };
@@ -196,14 +201,14 @@ export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promis
   if (!rawPhone) throw new AppError(ERROR_CODES.PHONE_REQUIRED, "Phone authorization is required to bind or create unified account");
   const normalizedPhone = normalizeChinaMobilePhone(rawPhone);
   const byPhone = await findOneUserBy(db, "phone", normalizedPhone);
-  if (byPhone) return mergeExistingUserByPhone(db, byPhone, input, openidField, openidPrefix, defaultRole, now);
+  if (byPhone) return mergeExistingUserByPhone(db, byPhone, normInput, openidField, openidPrefix, defaultRole, now);
   const created = buildNewUserDoc({
-    _id: newUserId(), [openidField]: input.openid, phone: normalizedPhone, roles: [defaultRole],
-    ...(input.unionid !== undefined ? { unionid: input.unionid } : {}), ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
+    _id: newUserId(), [openidField]: cleanOpenid, phone: normalizedPhone, roles: [defaultRole],
+    ...(normInput.unionid !== undefined ? { unionid: normInput.unionid } : {}), ...(normInput.nickname !== undefined ? { nickname: normInput.nickname } : {}),
   }, now);
   try {
     await db.transaction(async (tx) => {
-      await reserveUniqueKeyTx(tx, openidPrefix, input.openid, created._id, { conflictMessage: OPENID_OCCUPIED_MSG, nowUtcMs: now });
+      await reserveUniqueKeyTx(tx, openidPrefix, cleanOpenid, created._id, { conflictMessage: OPENID_OCCUPIED_MSG, nowUtcMs: now });
       if (!(await tx.insert(COLLECTIONS.USERS, created)).inserted) throw new Error(USER_INSERT_CONFLICT_ERR);
     });
     return { user: created, created: true, mergedByPhone: false };
@@ -211,14 +216,14 @@ export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promis
     const isDupOpenid = err instanceof AppError && err.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY;
     const isInsertConflict = err instanceof Error && err.message === USER_INSERT_CONFLICT_ERR;
     if (!isDupOpenid && !isInsertConflict) throw err;
-    const racedByOpenid = await findOneUserBy(db, openidField, input.openid);
+    const racedByOpenid = await findOneUserBy(db, openidField, cleanOpenid);
     if (racedByOpenid) {
-      if (isDupOpenid && racedByOpenid.phone !== normalizedPhone) throw err;
+      if (racedByOpenid.phone !== normalizedPhone) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, OPENID_OCCUPIED_MSG);
       return { user: racedByOpenid, created: false, mergedByPhone: false };
     }
     if (isDupOpenid) throw err;
     const racedByPhone = await findOneUserBy(db, "phone", normalizedPhone);
-    if (racedByPhone) return mergeExistingUserByPhone(db, racedByPhone, input, openidField, openidPrefix, defaultRole, now);
+    if (racedByPhone) return mergeExistingUserByPhone(db, racedByPhone, normInput, openidField, openidPrefix, defaultRole, now);
     throw new AppError(ERROR_CODES.CAS_CONFLICT, "账号注册并发冲突，请重试");
   }
 }

@@ -10,7 +10,7 @@ import {
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { buildBuyerAntiSelfTokens, buildWeaverAntiSelfTokens, hasAntiSelfTokenOverlap } from "../kit/auth.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
-import { reserveUniqueKeyTx } from "../kit/config.ts";
+import { releaseUniqueKeyTx, reserveUniqueKeyTx } from "../kit/config.ts";
 import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { bagStickerId, ledgerKeyPay, newOrderId, paymentId, refundId, shipmentId } from "../kit/ids.ts";
@@ -271,10 +271,28 @@ export async function handleWxPaySuccessWebhook(
   db: DbAdapter, params: { orderId: string; wxTransactionId: string; nowUtcMs?: number },
 ): Promise<{ packageId: string; alreadyProcessed: boolean; manualHoldReason?: "ready_stock_expired_after_pay" | "late_pay_after_close" }> {
   const now = params.nowUtcMs ?? Date.now(), ordId = asOrderId(params.orderId), deterministicPkgId = asPackageId(`pkg_mp_${ordId}`);
+  const cleanWxTxId = params.wxTransactionId.trim();
+  const wxTxConflictMsg = () => `微信支付流水号 ${cleanWxTxId} 已被其他订单占用`;
   const preOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
   if (!preOrd) throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");
   assertMpChannel(preOrd.channel, "微信支付回调");
-  if (preOrd.status !== "unpaid" && preOrd.status !== "closed") return findExistingMpPackageOrThrow(db, ordId, deterministicPkgId);
+  if (preOrd.status !== "unpaid" && preOrd.status !== "closed") {
+    if (preOrd.status === "paid" && cleanWxTxId && !cleanWxTxId.startsWith("wx_heal_")) {
+      const prePay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(preOrd));
+      if (prePay?.status === "paid" && prePay.wxTransactionId?.startsWith("wx_heal_")) {
+        await db.transaction(async (tx) => {
+          const txPay = await tx.get<PaymentDoc>(COLLECTIONS.PAYMENTS, prePay._id);
+          if (!txPay || txPay.status !== "paid" || !txPay.wxTransactionId?.startsWith("wx_heal_")) return;
+          const prevWxTxId = txPay.wxTransactionId;
+          await reserveUniqueKeyTx(tx, "wxTx_", cleanWxTxId, ordId, { conflictMessage: wxTxConflictMsg(), nowUtcMs: now });
+          const healedUpd = await atomicPatchStateDoc(tx, COLLECTIONS.PAYMENTS, txPay._id, (cur) => cur.status === "paid" && cur.wxTransactionId === prevWxTxId, () => ({ wxTransactionId: cleanWxTxId, rawNotifyAt: now }));
+          if (!healedUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单状态竞争冲突");
+          await releaseUniqueKeyTx(tx, "wxTx_", prevWxTxId, ordId);
+        });
+      }
+    }
+    return findExistingMpPackageOrThrow(db, ordId, deterministicPkgId);
+  }
   const preProd = preOrd.productId ? await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, preOrd.productId) : null;
   const preStockDocId = preOrd.reservedStockDocId ?? (preProd?.saleType === "ready_stock" ? await findStockDocIdForOrderReservation(db, ordId) : undefined);
   const txResult = await db.transaction(async (tx) => {
@@ -286,10 +304,12 @@ export async function handleWxPaySuccessWebhook(
       const existingByDet = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId);
       return existingByDet ? { packageId: existingByDet._id, alreadyProcessed: true } : null;
     }
-    const cleanWxTxId = params.wxTransactionId.trim();
-    await reserveUniqueKeyTx(tx, "wxTx_", cleanWxTxId, ord._id, { conflictMessage: `微信支付流水号 ${cleanWxTxId} 已被其他订单占用`, nowUtcMs: now });
+    if (!cleanWxTxId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付流水号不能为空");
     const payUpd = await transitionPaymentStatus(tx, orderPaymentId(ord), "paid", (cur) => cur.status === "init" || cur.status === "closed", () => ({ wxTransactionId: cleanWxTxId, paidAt: now, rawNotifyAt: now }));
     if (!payUpd.updated && payUpd.doc && (payUpd.doc.status === "init" || payUpd.doc.status === "closed")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单状态竞争冲突");
+    if (payUpd.updated) {
+      await reserveUniqueKeyTx(tx, "wxTx_", cleanWxTxId, ord._id, { conflictMessage: wxTxConflictMsg(), nowUtcMs: now });
+    }
     await postLedgerPair(tx, { _id: ledgerKeyPay(ord._id), eventType: "mp_pay", bizId: ord._id, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, creditAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, amountFen: ord.totalPaidFen, memo: `小程序订单 ${ord._id} 微信支付收款`, createdAt: now });
     const [style, prod, addr, buyerUser] = await Promise.all([
       tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode),

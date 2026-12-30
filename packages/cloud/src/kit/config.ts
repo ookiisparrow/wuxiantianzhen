@@ -226,6 +226,8 @@ export async function reserveUniqueKeyTx(
   }
   const payload = prefix === "weaverPhone_" ? { ownerId: cleanOwner, ownerUserId: cleanOwner } : { ownerId: cleanOwner };
   if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: lockKey, ...payload, value: payload, updatedAt: opts?.nowUtcMs ?? Date.now() })).inserted) {
+    const raced = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, lockKey);
+    if (raced && readUniqueLockOwner(raced) === cleanOwner) return lockKey;
     throw conflict();
   }
   return lockKey;

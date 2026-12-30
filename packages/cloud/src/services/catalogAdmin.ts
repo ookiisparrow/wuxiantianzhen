@@ -945,8 +945,11 @@ export async function upsertWeaverProfileService(
     userId, existingWeaverNo: existing?.weaverNo, explicitWeaverNo: weaverNo, retryOnUserConflict: true, nowUtcMs: now,
   }, async (tx, resolvedWeaverNo, liveUser) => {
     await reserveUniqueKeyTx(tx, "weaverPhone_", phone, userId, { conflictMessage: phoneErr().message, nowUtcMs: now });
-    if (liveUser?.phone && liveUser.phone.trim() !== phone) {
-      await releaseUniqueKeyTx(tx, "weaverPhone_", liveUser.phone, userId);
+    const prevRawPhone = liveUser?.phone?.trim() ?? "";
+    if (prevRawPhone && prevRawPhone !== phone) {
+      const prevNormPhone = prevRawPhone.replace(/^(\+?86)[-\s]*/, "").replace(/[\s-]+/g, "");
+      if (prevNormPhone && prevNormPhone !== phone) await releaseUniqueKeyTx(tx, "weaverPhone_", prevNormPhone, userId);
+      if (prevRawPhone !== prevNormPhone) await releaseUniqueKeyTx(tx, "weaverPhone_", prevRawPhone, userId);
     }
     const resolvedAddrId = liveUser?.defaultSendAddrId ?? preAddrId;
     const addressDoc: AddressDoc = { _id: resolvedAddrId, ownerUserId: userId, type: "weaver_send", contactName, contactPhone, province, city, district, detail, isDefault: true, createdAt: now, updatedAt: now };
