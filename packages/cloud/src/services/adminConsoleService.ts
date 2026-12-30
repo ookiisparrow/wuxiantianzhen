@@ -241,12 +241,32 @@ export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter,
   if (!pkg) throw nfErr(`订单包不存在：${opts.packageId}`);
   if (pkg.channel !== "douyin_online") throw vErr("该操作仅适用于抖店渠道包裹，小程序退款请走 admin.resolveRefund");
   const noteRealIds = typeof pkg.aftersaleNote === "string" ? [...pkg.aftersaleNote.matchAll(/真实退单\s*([A-Za-z0-9_-]+)/g)].map((m) => m[1]!).filter(Boolean) : [];
-  const isAmbigSynth = pkg.externalOrderIds.length > 1 && pkg.externalOrderIds.some((id) => hasSyntheticChildSuffix(id)) && ((typeof pkg.aftersaleNote === "string" && pkg.aftersaleNote.includes("多SKU合成子单")) || (pkg.aftersaleOrderIds !== undefined && pkg.aftersaleOrderIds.length === pkg.externalOrderIds.length));
-  if ((!opts.confirmedExternalOrderIds || opts.confirmedExternalOrderIds.length === 0) && isAmbigSynth) throw vErr("多SKU合成子单局部退单必须通过 confirmedExternalOrderIds 指定要确认退单的子单号，防止误杀健康子单");
+  const hasSynthNote = typeof pkg.aftersaleNote === "string" && pkg.aftersaleNote.includes("多SKU合成子单");
+  const isAmbigSynth = pkg.externalOrderIds.length > 1 && pkg.externalOrderIds.some((id) => hasSyntheticChildSuffix(id)) && (hasSynthNote || (pkg.aftersaleOrderIds !== undefined && pkg.aftersaleOrderIds.length === pkg.externalOrderIds.length));
+  const isSingleSynthHeld = pkg.externalOrderIds.length === 1 && hasSynthNote && hasSyntheticChildSuffix(pkg.externalOrderIds[0]!);
+  if ((!opts.confirmedExternalOrderIds || opts.confirmedExternalOrderIds.length === 0) && (isAmbigSynth || isSingleSynthHeld)) {
+    throw vErr("多SKU合成子单局部退单必须通过 confirmedExternalOrderIds 指定要确认退单的子单号，防止误杀健康子单");
+  }
   let extIds: string[];
+  let alreadySplitIds: string[] = [];
   if (opts.confirmedExternalOrderIds && opts.confirmedExternalOrderIds.length > 0) {
     const allowed = new Set(pkg.externalOrderIds), invalid = opts.confirmedExternalOrderIds.filter((id) => !allowed.has(id));
-    if (invalid.length > 0) throw vErr(`指定退单外部单号不属于该包裹：${invalid.join("、")}`);
+    if (invalid.length > 0) {
+      const survIdxMap = await getExternalOrderIndices(db, pkg.externalOrderIds, "fulfillment");
+      const survParents = new Set([...survIdxMap.values()].map((idx) => idx.parentExternalOrderId?.trim()).filter((p): p is string => Boolean(p)));
+      const rejected: string[] = [];
+      for (const id of invalid) {
+        const rawIdx = await getExternalOrderIndex(db, id, "dedup");
+        const splitPkg = rawIdx && classifyExternalOrderIndex(rawIdx).kind === "fulfillment" && rawIdx.packageId !== pkg._id
+          ? await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, rawIdx.packageId)
+          : null;
+        const parentMatch = Boolean(rawIdx?.parentExternalOrderId?.trim() && survParents.has(rawIdx.parentExternalOrderId.trim()));
+        const isCancelledSibling = Boolean(splitPkg && splitPkg.channel === "douyin_online" && (splitPkg.status === "cancelled_full" || splitPkg.status === "cancelled_made" || splitPkg.status === "returned") && parentMatch);
+        if (!isCancelledSibling) rejected.push(id);
+      }
+      if (rejected.length > 0) throw vErr(`指定退单外部单号不属于该包裹：${rejected.join("、")}`);
+      alreadySplitIds = invalid;
+    }
     extIds = opts.confirmedExternalOrderIds;
   } else if (pkg.aftersaleOrderIds && pkg.aftersaleOrderIds.length > 0) extIds = pkg.aftersaleOrderIds;
   else if (pkg.externalOrderIds.length === 1) extIds = pkg.externalOrderIds;
@@ -261,31 +281,42 @@ export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter,
   }
   const res = await opts.commitRefunds(extIds, opts.reason ?? "运营后台确认已退单");
   const realIds = [...new Set([...opts.resolvedRealRefundIds, ...noteRealIds])].filter((id) => !pkg.externalOrderIds.includes(id));
+  const shouldCheckUnfreeze = isAmbigSynth || (alreadySplitIds.length > 0 && hasSynthNote);
   if (realIds.length > 0) {
-    const raw0 = await getExternalOrderIndex(db, extIds[0]!, "dedup");
-    const cIdx = isFulfillmentExternalOrderIndex(raw0) ? raw0 : null;
-    const allowFallback = !raw0 && pkg.orderIds.length === 1;
-    const resolvedOrderId = cIdx?.orderId ?? (allowFallback ? pkg.orderIds[0] : undefined);
-    const resolvedPkgId = cIdx?.packageId ?? (allowFallback ? pkg._id : undefined);
-    if (resolvedOrderId && resolvedPkgId) {
-      for (const rid of realIds) {
-        await insertFulfillmentExternalOrderIndex(db, {
-          externalOrderId: rid, orderId: resolvedOrderId, packageId: resolvedPkgId,
-          parentExternalOrderId: cIdx?.parentExternalOrderId, createdAt: opts.now,
-        });
+    await db.transaction(async (tx) => {
+      const raw0 = await getExternalOrderIndex(tx, extIds[0]!, "dedup");
+      const cIdx = isFulfillmentExternalOrderIndex(raw0) ? raw0 : null;
+      const allowFallback = !raw0 && pkg.orderIds.length === 1;
+      const resolvedOrderId = cIdx?.orderId ?? (allowFallback ? pkg.orderIds[0] : undefined);
+      const resolvedPkgId = cIdx?.packageId ?? (allowFallback ? pkg._id : undefined);
+      if (resolvedOrderId && resolvedPkgId) {
+        for (const rid of realIds) {
+          const exReal = await getExternalOrderIndex(tx, rid, "dedup");
+          if (exReal) {
+            if (classifyExternalOrderIndex(exReal).kind !== "fulfillment" || exReal.orderId !== resolvedOrderId || exReal.packageId !== resolvedPkgId) {
+              throw new AppError(ERROR_CODES.CAS_CONFLICT, `真实退单号 ${rid} 索引已存在且归属不一致，请人工核查`);
+            }
+            continue;
+          }
+          const ins = await insertFulfillmentExternalOrderIndex(tx, {
+            externalOrderId: rid, orderId: resolvedOrderId, packageId: resolvedPkgId,
+            parentExternalOrderId: cIdx?.parentExternalOrderId, createdAt: opts.now,
+          });
+          if (!ins.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `真实退单号 ${rid} 索引写入并发冲突，请重试`);
+        }
       }
-    }
-    if (isAmbigSynth) {
-      const surv = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
-      if (surv && surv.aftersaleState === "pending_review" && surv.externalOrderIds.length > 0 && extIds.every((id) => !surv.externalOrderIds.includes(id))) {
-        const clearPatch = { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: undefined, aftersaleReturnTrackingNo: undefined };
-        const shouldReleaseHold = surv.status === "manual_hold" && !surv.assignedWeaverId && !surv.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: surv.buyerNote, doudianRiskTags: surv.doudianRiskTags }) !== "hold_for_review";
-        const ok = shouldReleaseHold
-          ? (await transitionDoc(db, C.ORDER_PACKAGES, surv, "waiting_dispatch", clearPatch, opts.now)).moved
-          : (await atomicPatchStateDoc(db, C.ORDER_PACKAGES, pkgId, (c) => c.aftersaleState === "pending_review", (c) => ({ ...clearPatch, version: c.version + 1, updatedAt: opts.now }))).updated;
-        if (!ok) throw new AppError(ERROR_CODES.CAS_CONFLICT, "解冻合成子单健康兄弟包发生并发冲突，请重试");
+      if (shouldCheckUnfreeze) {
+        const surv = await tx.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
+        if (surv && surv.aftersaleState === "pending_review" && surv.externalOrderIds.length > 0 && extIds.every((id) => !surv.externalOrderIds.includes(id))) {
+          const clearPatch = { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: undefined, aftersaleReturnTrackingNo: undefined };
+          const shouldReleaseHold = surv.status === "manual_hold" && !surv.assignedWeaverId && !surv.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: surv.buyerNote, doudianRiskTags: surv.doudianRiskTags }) !== "hold_for_review";
+          const ok = shouldReleaseHold
+            ? (await transitionDoc(tx, C.ORDER_PACKAGES, surv, "waiting_dispatch", clearPatch, opts.now)).moved
+            : (await atomicPatchStateDoc(tx, C.ORDER_PACKAGES, pkgId, (c) => c.aftersaleState === "pending_review", (c) => ({ ...clearPatch, version: c.version + 1, updatedAt: opts.now }))).updated;
+          if (!ok) throw new AppError(ERROR_CODES.CAS_CONFLICT, "解冻合成子单健康兄弟包发生并发冲突，请重试");
+        }
       }
-    }
+    });
   }
   return res;
 }

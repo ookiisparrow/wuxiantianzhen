@@ -1,6 +1,7 @@
+import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen, asPackageId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asTicketId, asUserId,
-  classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
+  classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc, type SkuCode, type UserId
 } from "@wxtz/shared";
@@ -10,7 +11,7 @@ import { runBoundedSettled } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, evaluateLiveRecruitGate, mergeSystemConfig, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
 import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
-import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId } from "../kit/ids.ts";
+import { ledgerKeyDepositOut, newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId } from "../kit/ids.ts";
 import { refundWeaverDeposit } from "../kit/ledger.ts";
 import { callWxInitiateRefund, raiseRefundFailedAlert, reversePackageInTx, saveRefundingWxIdIfPresent, settlePilotDepositRefundTx, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, optionalFiniteNumber, optionalString, requireArray, requireEnum, requireString } from "../kit/parse.ts";
@@ -218,14 +219,33 @@ async function refundLegacyPilotDeposit(
     }
     depRes = await db.transaction((tx) => settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: funnel ? fId : undefined, now }));
   } else {
-    depRes = await refundWeaverDeposit(db, weaverId, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, now);
-    if (depRes.posted && funnel) {
-      const fUpd = await atomicPatchStateDoc(db, C.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
-      if (!fUpd.updated) warnLog("refundLegacyPilotDeposit.markFunnelMissed", { fId });
-    }
+    const priorOuts = await db.findWhere<LedgerEntryDoc>(C.LEDGER_ENTRIES, { bizId: weaverId, eventType: "deposit_out" }, (e) => e.payeeId === weaverId);
+    const entryId = ledgerKeyDepositOut(weaverId, priorOuts.length + 1);
+    depRes = await db.transaction(async (tx) => {
+      const [liveAcc, liveFunnel] = await Promise.all([
+        tx.get<WeaverAccountDoc>(C.WEAVER_ACCOUNTS, weaverAccountId(weaverId)),
+        tx.get<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, asRecruitFunnelId(fId)),
+      ]);
+      if (!liveAcc || liveAcc.depositFen <= 0) return { posted: false, alreadyExists: priorOuts.length > 0 };
+      const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, now, entryId);
+      if (res.posted && liveFunnel) {
+        const fUpd = await atomicPatchStateDoc(tx, C.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
+        if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗保证金状态并发变更，请重试");
+      }
+      return res;
+    });
   }
   return { refundedFen: depRes.posted ? WEAVER_DEPOSIT_FEN : ZERO_FEN, wxRefundId };
 }
+const WEAVER_EXIT_LOCK_TTL_MS = 5 * MINUTE_MS;
+type ExitingUserDoc = UserDoc & { exitingAt?: number; exitLeaseHolderId?: string };
+const isExitingLeaseExpired = (u: ExitingUserDoc, nowMs: number): boolean => {
+  if (u.exitStatus !== "exiting") return false;
+  const anchor = typeof u.exitingAt === "number" && Number.isFinite(u.exitingAt) && u.exitingAt > 0
+    ? u.exitingAt
+    : (typeof u.updatedAt === "number" && Number.isFinite(u.updatedAt) ? u.updatedAt : 0);
+  return nowMs - anchor >= WEAVER_EXIT_LOCK_TTL_MS;
+};
 export async function requestWeaverExit(
   db: DbAdapter, params: { weaverId: string; paymentPort?: Pick<PaymentPort, "initiateRefund">; nowUtcMs?: number },
 ): Promise<{ refundedFen: Fen; wxRefundId?: string }> {
@@ -235,8 +255,17 @@ export async function requestWeaverExit(
   let funnel = await db.get<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, fId);
   if (user.exitStatus !== "exited") {
     await assertExitPreconditions(db, weaverId);
-    const prevExitStatus = user.exitStatus, prevAcceptingOrders = user.acceptingOrders;
-    const phase1 = await db.atomicUpdate<UserDoc>(C.USERS, weaverId, (u) => u.exitStatus !== "exiting" && u.exitStatus !== "exited", (u) => ({ ...u, acceptingOrders: false, exitStatus: "exiting", updatedAt: now }));
+    let prevExitStatus: UserDoc["exitStatus"] = user.exitStatus, prevAcceptingOrders = user.acceptingOrders;
+    const leaseHolderId = crypto.randomBytes(6).toString("hex");
+    const phase1 = await db.atomicUpdate<ExitingUserDoc>(
+      C.USERS, weaverId,
+      (u) => u.exitStatus !== "exited" && (u.exitStatus !== "exiting" || isExitingLeaseExpired(u, now)),
+      (u) => {
+        prevExitStatus = u.exitStatus;
+        prevAcceptingOrders = u.acceptingOrders;
+        return { ...u, acceptingOrders: false, exitStatus: "exiting", exitingAt: now, exitLeaseHolderId: leaseHolderId, updatedAt: now };
+      },
+    );
     if (!phase1.updated) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "退团申请正在处理中或状态已并发变更，请刷新后重试");
     }
@@ -245,18 +274,22 @@ export async function requestWeaverExit(
       funnel = verified.funnel;
       await db.transaction(async (tx) => {
         const [liveUser, liveAcc, liveFunnel] = await Promise.all([
-          tx.get<UserDoc>(C.USERS, weaverId),
+          tx.get<ExitingUserDoc>(C.USERS, weaverId),
           tx.get<WeaverAccountDoc>(C.WEAVER_ACCOUNTS, weaverAccountId(weaverId)),
           tx.get<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, fId),
         ]);
         if (!liveUser) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
         if (liveUser.exitStatus === "exited") return;
+        if (liveUser.exitStatus !== "exiting" || liveUser.exitLeaseHolderId !== leaseHolderId) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, "退团申请租约已被其他请求接管，请刷新后重试");
+        }
         if (liveAcc && liveAcc.payableBalanceFen > 0) throw valErr("仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
         await clearWeaverAvailableStockOnExitTx(tx, verified.availableStocks.map((st) => st._id), now);
-        const userExitUpd = await tx.atomicUpdate<UserDoc>(C.USERS, weaverId, () => true, (u) => ({
-          ...u, acceptingOrders: false, funnelStage: "none", exitStatus: "exited", ...(u.pool === "live" ? { doudianAddrSyncState: "retired" as const } : {}), updatedAt: now,
+        const userExitUpd = await tx.atomicUpdate<ExitingUserDoc>(C.USERS, weaverId, (u) => u.exitStatus === "exiting" && u.exitLeaseHolderId === leaseHolderId, (u) => ({
+          ...u, acceptingOrders: false, funnelStage: "none", exitStatus: "exited", exitingAt: undefined, exitLeaseHolderId: undefined,
+          ...(u.pool === "live" ? { doudianAddrSyncState: "retired" as const } : {}), updatedAt: now,
         }));
-        if (!userExitUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
+        if (!userExitUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "退团申请租约已被其他请求接管，请刷新后重试");
         if (liveFunnel) {
           const funnelExitUpd = await atomicPatchStateDoc(tx, C.RECRUIT_FUNNEL, fId, () => true, (f) => ({ exitedAt: f.exitedAt ?? now, depositStatus: f.depositStatus ?? "abolished", version: f.version + 1, updatedAt: now }));
           if (!funnelExitUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗退出状态并发变更，请重试");
@@ -264,7 +297,18 @@ export async function requestWeaverExit(
       });
     } catch (err) {
       if (phase1.updated) {
-        const rb = await db.atomicUpdate<UserDoc>(C.USERS, weaverId, (u) => u.exitStatus === "exiting", (u) => ({ ...u, acceptingOrders: prevAcceptingOrders, exitStatus: prevExitStatus, updatedAt: now }));
+        const rb = await db.atomicUpdate<ExitingUserDoc>(
+          C.USERS, weaverId,
+          (u) => u.exitStatus === "exiting" && u.exitLeaseHolderId === leaseHolderId,
+          (u) => ({
+            ...u,
+            acceptingOrders: prevExitStatus === "exiting" ? false : prevAcceptingOrders,
+            exitStatus: prevExitStatus === "exiting" ? "active" : prevExitStatus,
+            exitingAt: undefined,
+            exitLeaseHolderId: undefined,
+            updatedAt: now,
+          }),
+        );
         if (!rb.updated) warnLog("requestWeaverExit.rollbackMissed", { weaverId });
       }
       throw err;
