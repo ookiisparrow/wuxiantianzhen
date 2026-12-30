@@ -1,6 +1,7 @@
 ---
 name: verify-order-split-stock-formal
 description: "对「整单毒丸 SKU 隔离 × 合包部分退款拆单 × 现货库存预占」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改抖店导单毒丸隔离（douyinCsv.ts）、合包部分退单拆单与旧运单作废（douyinCsv.ts / logisticsSync.ts / buyerMall/douyinAftersaleOps.ts）、现货库存预占与支付熔断回滚（stockLock.ts / buyerMall.ts / routes/buyer.ts）或相关状态迁移（orderLifecycle.ts / dispatch.ts / catalogAdmin.ts / systemOpsService.ts / routes/system.ts）时，必须读取并运行本技能。"
+disable-model-invocation: true
 ---
 
 # 整单毒丸 SKU 隔离 × 合包部分退款拆单 × 现货库存预占 — 形式化验证技能

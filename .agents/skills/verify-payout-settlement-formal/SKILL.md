@@ -1,6 +1,7 @@
 ---
 name: verify-payout-settlement-formal
 description: "对「14 天网银结款批次 × 5 分钟核销租约 × 作废/部分退票重结 × 复式账本」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改结款建批、5 分钟核销租约与超时接管、整批作废、退票保留余额或复式记账逻辑（packages/cloud/src/services/supplyAndPayout.ts / packages/cloud/src/kit/ledger.ts）时，必须读取并运行本技能。"
+disable-model-invocation: true
 ---
 
 # 14 天批量结款 × 5 分钟核销租约 × 作废/部分退票 × 复式账本 — 形式化验证技能

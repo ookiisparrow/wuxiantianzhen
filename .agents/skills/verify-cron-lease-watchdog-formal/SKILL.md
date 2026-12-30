@@ -1,6 +1,7 @@
 ---
 name: verify-cron-lease-watchdog-formal
 description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTickLock）× 5 分钟巡检补跑竞态」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改 runTrackedCronJob / runDispatchTickCron / runScheduledCronCatchupWatchdog / runFiveMinuteWatchdog（systemOpsService.ts）、acquireDispatchTickLock / releaseDispatchTickLock / dispatchPoolTick（dispatch.ts）、定时触发路由（routes/system.ts）、健康检查超时阈值（resilience.ts）或原子更新适配器（wxCloudAdapter.ts）时，必须读取并运行本技能。"
+disable-model-invocation: true
 ---
 
 # 分布式派单定时任务租约 × 5 分钟巡检恢复 — 形式化验证技能

@@ -1,6 +1,7 @@
 ---
 name: verify-webhook-out-of-order-formal
 description: "对「微信支付/快递100 乱序与重放回调 × 过期 _rN/taskId 并发防护 × 终态单调性」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改微信支付回调、超时关单、退款巡检、快递100 回调或上门取件调度（packages/cloud/src/services/buyerMall.ts / packages/cloud/src/services/buyerMall/sweeps.ts / packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts / packages/cloud/src/services/fulfillment/pickupOps.ts / packages/cloud/src/kit/orderLifecycle.ts）时，必须读取并运行本技能。"
+disable-model-invocation: true
 ---
 
 # 微信支付 × 快递100 乱序回调 × 世代围栏 × 终态单调 — 形式化验证技能
