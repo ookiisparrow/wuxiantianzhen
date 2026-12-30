@@ -599,9 +599,11 @@
       "id": "BP14-B4",
       "title": "post-deploy-probe.mjs 复用 envStage.ts 默认域名并显式传入 apiUrl",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
+      "netProdLines": 2,
+      "cloudBundleBytes": 999940,
       "dependsOn": [
         "BP14-C6"
       ],
@@ -620,7 +622,8 @@
       "branch": "fix/bp14-b4-probe-domain-ssot",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-B4",
-      "acceptanceSummary": "对应 D2-02（HD-D2-01 已拍板统一至 envStage.ts）：post-deploy-probe.mjs 直接从 packages/shared/src/envStage.ts 导入 DEFAULT_PROD_ENV_ID 与 DEFAULT_PROD_API_URL，并在 release-deploy.mjs:556 显式传 apiUrl；Spike 实测 +2 行、两项单测全绿。"
+      "acceptanceSummary": "对应 D2-02（HD-D2-01 已拍板统一至 envStage.ts）：post-deploy-probe.mjs 直接从 packages/shared/src/envStage.ts 导入 DEFAULT_PROD_ENV_ID 与 DEFAULT_PROD_API_URL，并在 release-deploy.mjs:556 显式传 apiUrl；Spike 实测 +2 行、两项单测全绿。",
+      "note": "post-deploy-probe.mjs imports and re-exports DEFAULT_PROD_ENV_ID and DEFAULT_PROD_API_URL from ../packages/shared/src/envStage.ts (+2/-2). release-deploy.mjs imports both from ./post-deploy-probe.mjs, removes the duplicate DEFAULT_PROD_ENV_ID literal, and explicitly forwards apiUrl via process.env.WXTZ_CLOUD_ENDPOINT_URL?.trim() || (envId === DEFAULT_PROD_ENV_ID ? DEFAULT_PROD_API_URL : undefined) on deploy_fn probe calls (+4/-2). netProdLines=2; cloud code untouched, dist/cloud/wxtz-api=999,940 B (smoke:cloud ok, coldStartMs=0.98ms)."
     },
     {
       "id": "BP14-D5",

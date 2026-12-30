@@ -6,6 +6,8 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   COLLECTIONS,
+  DEFAULT_PROD_API_URL,
+  DEFAULT_PROD_ENV_ID,
   HOUR_MS,
   MINUTE_MS,
   asNotificationId,
@@ -23,6 +25,8 @@ const RELEASE_SCRIPT = path.join(ROOT, "scripts/release-deploy.mjs");
 
 type ProbeModule = {
   DEFAULT_PROBE_TIMEOUT_MS: number;
+  DEFAULT_PROD_ENV_ID: string;
+  DEFAULT_PROD_API_URL: string;
   parseProbeCliArgs: (argv: string[]) => Record<string, unknown>;
   runPostDeployProbe: (opts: Record<string, unknown>) => Promise<{
     ok: boolean;
@@ -220,7 +224,9 @@ test("BP10-08: post-deploy-probe verifies zero-write read-only checks and fails 
     assert.equal(rCustomWs.failedCheck, "workstation_health");
     assert.equal(customWsStub.calls.some((c) => JSON.stringify(c).includes("prod-secret-ws")), false);
 
-    // Default prod envId without custom host overrides still loads local prod tokens
+    // Default prod envId without custom host overrides still loads local prod tokens and hits envStage.ts DEFAULT_PROD_API_URL
+    assert.equal(probeMod.DEFAULT_PROD_ENV_ID, DEFAULT_PROD_ENV_ID);
+    assert.equal(probeMod.DEFAULT_PROD_API_URL, DEFAULT_PROD_API_URL);
     const prodFallbackStub = makeStubFetch();
     const rProdFallback = await probeMod.runPostDeployProbe({
       phase: "all",
@@ -230,6 +236,7 @@ test("BP10-08: post-deploy-probe verifies zero-write read-only checks and fails 
       fetchFn: prodFallbackStub.fetchFn,
     });
     assert.equal(rProdFallback.ok, true);
+    assert.equal(prodFallbackStub.calls[0]?.url, `${DEFAULT_PROD_API_URL}/health`);
     assert.equal(prodFallbackStub.calls.some((c) => c.headers.Authorization === "Bearer prod-secret-admin"), true);
     assert.equal(prodFallbackStub.calls.some((c) => c.headers["X-Workstation-Token"] === "prod-secret-ws"), true);
   } finally {

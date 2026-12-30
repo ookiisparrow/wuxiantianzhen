@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { DEFAULT_PROD_API_URL, DEFAULT_PROD_ENV_ID } from "@wxtz/shared";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const RELEASE_SCRIPT = path.join(ROOT, "scripts/release-deploy.mjs");
@@ -65,7 +66,7 @@ type ReleaseDeployModule = {
     tcbBin?: string;
     releaseMeta?: { version: string; gitSha: string; releaseId: string };
     afterFnDeployHook?: (ctx: { envId: string; target: string }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
-    probeFn?: (ctx: { phase: string; envId: string; expectedGitSha?: string; checkHosting?: boolean; checkWorkstation?: boolean }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+    probeFn?: (ctx: { phase: string; envId: string; apiUrl?: string; expectedGitSha?: string; checkHosting?: boolean; checkWorkstation?: boolean }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
     rollbackFn?: (ctx: { target: string; envId: string; confirmRollback: boolean }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
     archiveReleaseFn?: (opts: Record<string, unknown>) => unknown;
     recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
@@ -558,6 +559,68 @@ test("release-deploy executes ordered indexes->fn->hosting->workstation deploy c
       "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-entry /admin -e cloud1-d8g0zdtwsc86f0ed8",
       "node scripts/manage-daemons.mjs deploy-release --ref abc1234000000000 --release-id 1.1.0-abc1234",
     ]);
+
+    // Post-fn probe explicitly forwards apiUrl for default prod env, honors env override, and omits prod apiUrl for custom env
+    const probeCtxs: Array<{ phase: string; envId: string; apiUrl?: string }> = [];
+    const origEndpointEnv = process.env.WXTZ_CLOUD_ENDPOINT_URL;
+    try {
+      delete process.env.WXTZ_CLOUD_ENDPOINT_URL;
+      const rDefaultProbe = await releaseMod.runReleaseDeploy({
+        rootDir: deployTmp,
+        target: "fn",
+        dryRun: false,
+        confirmProdRelease: true,
+        nowUtcMs: daytime,
+        envId: DEFAULT_PROD_ENV_ID,
+        releaseMeta,
+        nodeBin: "node",
+        tcbBin: "tcb",
+        checkDeployConfigExists: () => true,
+        probeFn: (ctx) => { probeCtxs.push(ctx); return { ok: true }; },
+        runCmd: makeFakeRunner().runCmd,
+      });
+      assert.equal(rDefaultProbe.ok, true);
+      assert.equal(probeCtxs[0]?.apiUrl, DEFAULT_PROD_API_URL);
+
+      process.env.WXTZ_CLOUD_ENDPOINT_URL = "  https://override.example.com/wxtz-api  ";
+      const rOverrideProbe = await releaseMod.runReleaseDeploy({
+        rootDir: deployTmp,
+        target: "fn",
+        dryRun: false,
+        confirmProdRelease: true,
+        nowUtcMs: daytime,
+        envId: DEFAULT_PROD_ENV_ID,
+        releaseMeta,
+        nodeBin: "node",
+        tcbBin: "tcb",
+        checkDeployConfigExists: () => true,
+        probeFn: (ctx) => { probeCtxs.push(ctx); return { ok: true }; },
+        runCmd: makeFakeRunner().runCmd,
+      });
+      assert.equal(rOverrideProbe.ok, true);
+      assert.equal(probeCtxs[1]?.apiUrl, "https://override.example.com/wxtz-api");
+
+      delete process.env.WXTZ_CLOUD_ENDPOINT_URL;
+      const rCustomProbe = await releaseMod.runReleaseDeploy({
+        rootDir: deployTmp,
+        target: "fn",
+        dryRun: false,
+        confirmProdRelease: true,
+        nowUtcMs: daytime,
+        envId: "staging-env-123",
+        releaseMeta,
+        nodeBin: "node",
+        tcbBin: "tcb",
+        checkDeployConfigExists: () => true,
+        probeFn: (ctx) => { probeCtxs.push(ctx); return { ok: true }; },
+        runCmd: makeFakeRunner().runCmd,
+      });
+      assert.equal(rCustomProbe.ok, true);
+      assert.equal(probeCtxs[2] !== undefined && "apiUrl" in probeCtxs[2], false);
+    } finally {
+      if (origEndpointEnv === undefined) delete process.env.WXTZ_CLOUD_ENDPOINT_URL;
+      else process.env.WXTZ_CLOUD_ENDPOINT_URL = origEndpointEnv;
+    }
 
     // Post-fn probe failure stops hosting and workstation rollout and auto-rolls back fn
     const probeRunner = makeFakeRunner();

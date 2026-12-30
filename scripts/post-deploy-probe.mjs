@@ -13,11 +13,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { DEFAULT_PROD_API_URL, DEFAULT_PROD_ENV_ID } from "../packages/shared/src/envStage.ts";
 import { isMainModule } from "./verify-receipt.mjs";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 25_000;
-export const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
-export const DEFAULT_PROD_API_URL = "https://cloud1-d8g0zdtwsc86f0ed8.service.tcloudbase.com/wxtz-api";
+export { DEFAULT_PROD_API_URL, DEFAULT_PROD_ENV_ID };
 export const DEFAULT_PROD_ADMIN_URL = "https://cloud1-d8g0zdtwsc86f0ed8-1557746601.tcloudbaseapp.com/admin";
 export const DEFAULT_WORKSTATION_URL = "http://127.0.0.1:3881";
 

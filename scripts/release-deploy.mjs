@@ -19,7 +19,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { runPostDeployProbe } from "./post-deploy-probe.mjs";
+import { DEFAULT_PROD_API_URL, DEFAULT_PROD_ENV_ID, runPostDeployProbe } from "./post-deploy-probe.mjs";
 import {
   appendReleaseLedger,
   authorizeRelease,
@@ -41,7 +41,6 @@ import { ROOT, isMainModule } from "./verify-receipt.mjs";
 const VALID_TARGETS = new Set(["fn", "hosting", "indexes", "workstation", "all"]);
 const PROD_DEPLOY_CONFIG_REL = ".local-dev/cloudbaserc.prod.deploy.json";
 const WINDOW_OVERRIDE_AUDIT_FILE = "window-override-audit.jsonl";
-const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 export const RELEASE_WINDOW_START_HOUR_CST = 10;
 export const RELEASE_WINDOW_END_HOUR_CST = 16;
 
@@ -551,11 +550,14 @@ export async function runReleaseDeploy(opts = {}) {
     if (item.name === "deploy_workstation") deployedStages.push("workstation");
 
     if (item.name === "deploy_fn" && (afterFnDeployHook || probeFn)) {
+      const probeApiUrl = process.env.WXTZ_CLOUD_ENDPOINT_URL?.trim()
+        || (envId === DEFAULT_PROD_ENV_ID ? DEFAULT_PROD_API_URL : undefined);
       const probeRes = await runProbeSafe(() => afterFnDeployHook
         ? afterFnDeployHook({ envId, releaseMeta, target, dryRun })
         : probeFn({
           phase: "fn",
           envId,
+          ...(probeApiUrl ? { apiUrl: probeApiUrl } : {}),
           expectedGitSha: releaseMeta.gitSha,
         }));
       if (probeRes && probeRes.ok === false) {
