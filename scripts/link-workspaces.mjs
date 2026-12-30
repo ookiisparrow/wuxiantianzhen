@@ -7,10 +7,19 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scopeDir = path.join(ROOT, "node_modules", "@wxtz");
 fs.mkdirSync(scopeDir, { recursive: true });
 
-for (const pkg of ["shared", "cloud", "admin", "mp-buyer", "mp-weaver", "workstation"]) {
-  const target = path.join(ROOT, "packages", pkg);
+const packagesDir = path.join(ROOT, "packages");
+const entries = fs.existsSync(packagesDir)
+  ? fs.readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+  : [];
+for (const entry of entries) {
+  if (!entry.isDirectory()) continue;
+  const pkg = entry.name;
+  const target = path.join(packagesDir, pkg);
+  const pkgJsonPath = path.join(target, "package.json");
+  if (!fs.existsSync(pkgJsonPath)) continue;
+  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+  if (pkgJson?.name !== `@wxtz/${pkg}`) continue;
   const linkPath = path.join(scopeDir, pkg);
-  if (!fs.existsSync(target)) continue;
   const relTarget = path.relative(scopeDir, target);
   try {
     const st = fs.lstatSync(linkPath);

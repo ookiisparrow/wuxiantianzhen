@@ -20,6 +20,7 @@ export const PROD_PACKAGE_DIRS = Object.freeze([
   { name: "mp-weaver", relDir: "packages/mp-weaver" },
   { name: "mp-buyer", relDir: "packages/mp-buyer" },
 ]);
+export const WORKSPACE_PACKAGES = Object.freeze(PROD_PACKAGE_DIRS.map((p) => p.name));
 
 export const MAX_SUPPRESSION_EXEMPTION_DAYS = 90;
 export const MIN_SUPPRESSION_REASON_LEN = 4;
@@ -32,11 +33,11 @@ const FORBIDDEN_APPROVER_RE =
   /^(?:ai|bot|agent|llm|gpt|chatgpt|openai|claude|anthropic|gemini|codex|copilot|cursor|antigravity|assistant|auto|automated|self|machine|model|system|robot|script|ci|none|n\/a|na|tbd|todo|unknown)(?:$|[-_./:\s0-9].*)/i;
 
 const LINT_DISABLE_DIRECTIVE_RE = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/g;
-const LINT_DISABLE_TEST_RE = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/;
-const TS_SUPPRESSION_RE = /(?:^|[^A-Za-z0-9_])@ts-(?:ignore|expect-error|nocheck)\b/;
+export const LINT_DISABLE_TEST_RE = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/;
+export const TS_SUPPRESSION_RE = /(?:^|[^A-Za-z0-9_])@ts-(?:ignore|expect-error|nocheck)\b/;
 const WXTZ_RULE_MENTION_RE = /\bwxtz\//i;
 const VALID_RULE_NAME_RE = /^(?:@[a-z0-9-]+\/)?(?:[a-z0-9-]+\/)?[a-z][a-z0-9_-]*$/;
-const WORKAROUND_MARKER_RE = /\b(?:todo|fixme|hack|xxx|workaround)\b/i;
+export const WORKAROUND_MARKER_RE = /\b(?:todo|fixme|hack|xxx|workaround)\b/i;
 const SCRIPT_WORKAROUND_MARKER_RE = /\b(?:fixme|hack|xxx|workaround)\b|\btodo\s*:|(?:\/\/|\/\*+|\*)\s*todo\b/i;
 const SCRIPT_UPPER_TODO_RE = /(?<!#\s)\bTODO\b/;
 
@@ -287,7 +288,7 @@ function findEarliestStopIdx(segment) {
   return candidates.length === 0 ? segment.length : Math.min(...candidates);
 }
 
-function inspectLintDisableComment(commentText) {
+export function inspectLintDisableComment(commentText) {
   const body = stripCommentWrapper(commentText);
   if (WXTZ_RULE_MENTION_RE.test(body)) {
     return {
@@ -342,7 +343,7 @@ export function isForbiddenApprover(approver) {
   return FORBIDDEN_APPROVER_RE.test(trimmed);
 }
 
-function inspectSuppressionMetadata(commentText, todayIso, maxExpiresIso) {
+export function inspectSuppressionMetadata(commentText, todayIso, maxExpiresIso) {
   const problems = [];
 
   const reasonMatch = commentText.match(REASON_ATTR_RE);
@@ -380,6 +381,31 @@ function inspectSuppressionMetadata(commentText, todayIso, maxExpiresIso) {
   return problems;
 }
 
+export function inspectSuppressionComment(commentText, todayIso, maxExpiresIso, isProd = true) {
+  const hits = [];
+  const isLintDisable = LINT_DISABLE_TEST_RE.test(commentText);
+  const isTsSuppression = TS_SUPPRESSION_RE.test(commentText);
+  if (isLintDisable) {
+    const b01 = inspectLintDisableComment(commentText);
+    if (!b01.ok) hits.push({ ruleId: b01.ruleId, message: b01.message });
+  }
+  if (isLintDisable || isTsSuppression) {
+    const metaProblems = inspectSuppressionMetadata(commentText, todayIso, maxExpiresIso);
+    if (metaProblems.length > 0) {
+      hits.push({ ruleId: "B02_metadata", message: `Invalid suppression metadata (${metaProblems.join("; ")})` });
+    }
+    if (!isProd) {
+      hits.push({ ruleId: "RT17_scripts_suppression", message: "Lint/TypeScript suppressions are unconditionally forbidden in scripts/" });
+    }
+  }
+  if (isProd && WORKAROUND_MARKER_RE.test(commentText)) {
+    hits.push({ ruleId: "B02_workaround_marker", message: "Unresolved todo/fixme/hack/xxx/workaround comment is forbidden in production packages" });
+  } else if (!isProd && (SCRIPT_WORKAROUND_MARKER_RE.test(commentText) || SCRIPT_UPPER_TODO_RE.test(commentText))) {
+    hits.push({ ruleId: "B02_workaround_marker", message: "Unresolved TODO/FIXME/HACK/XXX/workaround comment is forbidden in scripts/" });
+  }
+  return hits;
+}
+
 export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) {
   const todayIso = opts.todayIso ?? getTodayCstIso();
   if (!isValidCalendarIsoDate(todayIso)) {
@@ -406,60 +432,10 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
 
   for (const comment of comments) {
     if (comment.text.trimStart().startsWith("#!")) continue;
-
-    const isLintDisable = LINT_DISABLE_TEST_RE.test(comment.text);
-    const isTsSuppression = TS_SUPPRESSION_RE.test(comment.text);
-
-    if (isLintDisable) {
-      const b01 = inspectLintDisableComment(comment.text);
-      if (!b01.ok) {
-        violations.push({
-          relPath,
-          line: comment.line,
-          ruleId: b01.ruleId,
-          message: b01.message,
-        });
-      }
+    for (const hit of inspectSuppressionComment(comment.text, todayIso, maxExpiresIso, isProd)) {
+      violations.push({ relPath, line: comment.line, ruleId: hit.ruleId, message: hit.message });
     }
-
-    if (isLintDisable || isTsSuppression) {
-      const metaProblems = inspectSuppressionMetadata(comment.text, todayIso, maxExpiresIso);
-      if (metaProblems.length > 0) {
-        violations.push({
-          relPath,
-          line: comment.line,
-          ruleId: "B02_metadata",
-          message: `Invalid suppression metadata (${metaProblems.join("; ")})`,
-        });
-      }
-      if (!isProd) {
-        violations.push({
-          relPath,
-          line: comment.line,
-          ruleId: "RT17_scripts_suppression",
-          message: "Lint/TypeScript suppressions are unconditionally forbidden in scripts/",
-        });
-      }
-    }
-
-    if (isProd) {
-      if (WORKAROUND_MARKER_RE.test(comment.text)) {
-        violations.push({
-          relPath,
-          line: comment.line,
-          ruleId: "B02_workaround_marker",
-          message: "Unresolved todo/fixme/hack/xxx/workaround comment is forbidden in production packages",
-        });
-      }
-      proseCommentLines += countProseCommentLines(relPath, comment.text);
-    } else if (SCRIPT_WORKAROUND_MARKER_RE.test(comment.text) || SCRIPT_UPPER_TODO_RE.test(comment.text)) {
-      violations.push({
-        relPath,
-        line: comment.line,
-        ruleId: "B02_workaround_marker",
-        message: "Unresolved TODO/FIXME/HACK/XXX/workaround comment is forbidden in scripts/",
-      });
-    }
+    if (isProd) proseCommentLines += countProseCommentLines(relPath, comment.text);
   }
 
   return { violations, proseCommentLines };

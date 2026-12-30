@@ -878,9 +878,11 @@
       "id": "BP14-F2",
       "title": "suppression-guard 与 oxlint 规则单一真源及 AGENTS.md §5 阈值同步",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
+      "netProdLines": -49,
+      "cloudBundleBytes": 1000789,
       "dependsOn": [
         "BP14-C7"
       ],
@@ -901,7 +903,8 @@
       "branch": "refactor/bp14-f2-suppression-plugin-ssot",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F2",
-      "acceptanceSummary": "对应 D1-05（已合并 D2-07），等待 BP13-04（wxtz-oxlint-plugin.mjs / AGENTS.md）合入后启用：从 suppression-guard.mjs / guard-constants.mjs 导出 WORKAROUND_MARKER_RE、抑制校验器及 WORKSPACE_PACKAGES 常量供 wxtz-oxlint-plugin.mjs 等 4 脚本共用（消除 oxlint 漏检 workaround 漂移），并将 AGENTS.md §5 的 <= 1200 / <= 39 同步为基线实值 1050 / 31。"
+      "acceptanceSummary": "对应 D1-05（已合并 D2-07），等待 BP13-04（wxtz-oxlint-plugin.mjs / AGENTS.md）合入后启用：从 suppression-guard.mjs / guard-constants.mjs 导出 WORKAROUND_MARKER_RE、抑制校验器及 WORKSPACE_PACKAGES 常量供 wxtz-oxlint-plugin.mjs 等 4 脚本共用（消除 oxlint 漏检 workaround 漂移），并将 AGENTS.md §5 的 <= 1200 / <= 39 同步为基线实值 1050 / 31。",
+      "note": "Exported WORKSPACE_PACKAGES, LINT_DISABLE_TEST_RE, TS_SUPPRESSION_RE, WORKAROUND_MARKER_RE, inspectLintDisableComment, inspectSuppressionMetadata, and inspectSuppressionComment from existing scripts/audit/suppression-guard.mjs (no guard-constants.mjs created per #259 F-bc543b8d). Reused in wxtz-oxlint-plugin.mjs (closing workaround/lowercase/B01/calendar/90d/forbidden-approver drift), ratchet.mjs (also reusing PROD_PACKAGE_DIRS, addDaysIso, isValidCalendarIsoDate), and check-fix-feedback.mjs. Switched standalone link-workspaces.mjs to discover @wxtz/* from packages/*/package.json so zero-node_modules detached release worktrees (manage-daemons.mjs / release_deploy_interlock.test.ts) stay intact without duplicating package names. Synced AGENTS.md §5 to <= 1050 / <= 31. netProdLines=-49 (suppression-guard -24, ratchet -17, wxtz-oxlint-plugin -17, check-fix-feedback 0, link-workspaces +9); cloudBundleBytes=1,000,789 B (unchanged, smoke:cloud ok)."
     },
     {
       "id": "BP14-F3",
