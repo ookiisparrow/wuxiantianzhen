@@ -18,9 +18,13 @@ import {
   asUserId,
   buildServerProtocolMeta,
   parseClientProtocolMeta,
+  type DoudianAddressTodoItem,
+  type DoudianDispatchGroupItem,
+  type OrderFulfillmentCard,
 } from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts } from "../index.ts";
 import { createCloudMainHandler } from "../main.ts";
+import { CANONICAL_WEBHOOK_STATES, normalizeKuaidi100WebhookPayload, type NormalizedKuaidi100Webhook } from "../ports/kuaidi100.ts";
 import { applyPayloadUpcast, validateCloudActionPayload } from "../runtime/payloadValidator.ts";
 import { dispatchCloudAction } from "../runtime/router.ts";
 import { WxCloudDbAdapter, normalizeLegacyCloudDoc } from "../runtime/wxCloudAdapter.ts";
@@ -812,4 +816,33 @@ test("BP10-05: check-contract-compat preserves multi-byte UTF-8 git cat-file --b
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("BP14-F5: CANONICAL_WEBHOOK_STATES and Doudian status fields stay narrowed to closed unions", () => {
+  type AssertClosed<T> = string extends NonNullable<T> ? never : NonNullable<T>;
+  const accepted = CANONICAL_WEBHOOK_STATES.map((st) => {
+    const stateCheck: AssertClosed<NormalizedKuaidi100Webhook["state"]> = st;
+    return normalizeKuaidi100WebhookPayload({ state: stateCheck }).state;
+  });
+  assert.deepEqual(accepted, [...CANONICAL_WEBHOOK_STATES]);
+  for (const invalidState of ["unknown_state", "__proto__", "constructor"]) {
+    assert.throws(
+      () => normalizeKuaidi100WebhookPayload({ state: invalidState }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+  }
+  const closedUnionSample = {
+    addrSyncGroup: "pending_sync",
+    addrSyncTodo: "retired",
+    groupShip: "pickup_scheduled",
+    cardPkg: "making",
+    cardShip: "signed",
+  } satisfies {
+    addrSyncGroup: AssertClosed<DoudianDispatchGroupItem["doudianAddrSyncState"]>;
+    addrSyncTodo: AssertClosed<DoudianAddressTodoItem["doudianAddrSyncState"]>;
+    groupShip: AssertClosed<DoudianDispatchGroupItem["packages"][number]["shipmentStatus"]>;
+    cardPkg: AssertClosed<OrderFulfillmentCard["packageStatus"]>;
+    cardShip: AssertClosed<OrderFulfillmentCard["shipmentStatus"]>;
+  };
+  void closedUnionSample;
 });
