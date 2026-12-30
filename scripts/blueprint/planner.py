@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -41,9 +42,6 @@ TIER2_SHELL_RE = re.compile(r"""tier2Shell\(\s*["']([^"']+)["']""")
 TRANSITIVE_SHARED_RE = re.compile(r"""TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[[^\]]*["']packages/shared/src/["']""", re.S)
 TRANSITIVE_PREFIXES_BLOCK_RE = re.compile(r"TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[(.*?)\]\)", re.S)
 UNRELATED_HUB_BLOCK_RE = re.compile(r"UNRELATED_HUB_IMPORTS\s*=\s*new\s+Set\(\[(.*?)\]\)", re.S)
-JS_IMPORT_SPEC_RE = re.compile(
-    r"""(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)["']([^"']+)["']"""
-)
 
 TSV_COLUMNS = (
     "timestampUtc",
@@ -761,8 +759,31 @@ def _resolve_local_js_ts_module(repo_root: Path, from_abs: Path, spec: str) -> P
     return None
 
 
-def _strip_js_comments_rough(src: str) -> str:
-    return re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", " ", src)
+def _scan_js_ts_specifiers_batch(files: list[Path]) -> dict[str, list[str]]:
+    scripts_dir = Path(__file__).resolve().parents[1]
+    script = (
+        "import fs from 'node:fs';"
+        "import { pathToFileURL } from 'node:url';"
+        "const { scanJsTsModuleSpecifiers } = await import(pathToFileURL(process.argv[1]).href);"
+        "const out = {};"
+        "for (const p of JSON.parse(fs.readFileSync(0, 'utf8'))) {"
+        " const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(p, 'utf8'), { includeRequire: true, includeTypeOnly: true });"
+        " out[p] = specifiers.map((s) => s.cleanSpec);"
+        "}"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    proc = subprocess.run(
+        [str(scripts_dir / "with-node.sh"), "node", "--input-type=module", "-e", script, str(scripts_dir / "audit" / "js-lexer.mjs")],
+        input=json.dumps([str(p) for p in files]),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"js-lexer specifier scan failed (exit {proc.returncode}): {detail}")
+    return json.loads(proc.stdout)
 
 
 def discover_formal_model_coverage(
@@ -808,39 +829,47 @@ def discover_formal_model_coverage(
                     if mf.is_file() and mf.suffix in (".cfg", ".tla"):
                         files.add(f"formal/{slug}/mutants/{mf.name}")
             queue = list(root_code_files)
+            scanned: set[str] = set()
             while queue and prefixes:
-                rel = queue.pop(0)
-                if not re.search(r"\.(?:[cm]?[tj]s|[tj]sx)$", rel):
-                    continue
-                abs_file = repo_root / rel
-                if not abs_file.is_file():
-                    continue
-                cleaned = _strip_js_comments_rough(abs_file.read_text(encoding="utf-8"))
-                for spec in JS_IMPORT_SPEC_RE.findall(cleaned):
-                    if (
-                        not spec.startswith("./")
-                        and not spec.startswith("../")
-                        and spec != "@wxtz/shared"
-                        and not spec.startswith("@wxtz/shared/")
-                    ):
+                batch: list[Path] = []
+                for rel in queue:
+                    if rel in scanned or not re.search(r"\.(?:[cm]?[tj]s|[tj]sx)$", rel):
                         continue
-                    resolved = _resolve_local_js_ts_module(repo_root, abs_file, spec)
-                    if resolved is None:
+                    abs_file = repo_root / rel
+                    if not abs_file.is_file():
                         continue
-                    try:
-                        target_rel = resolved.resolve().relative_to(repo_root.resolve()).as_posix()
-                    except ValueError:
-                        continue
-                    if (
-                        target_rel in files
-                        or "/__tests__/" in target_rel
-                        or "/__repro__/" in target_rel
-                        or target_rel in unrelated
-                    ):
-                        continue
-                    if any(target_rel.startswith(prefix) for prefix in prefixes):
-                        files.add(target_rel)
-                        queue.append(target_rel)
+                    scanned.add(rel)
+                    batch.append(abs_file)
+                queue = []
+                if not batch:
+                    break
+                specs_by_file = _scan_js_ts_specifiers_batch(batch)
+                for abs_file in batch:
+                    for spec in specs_by_file.get(str(abs_file), ()):
+                        if (
+                            not spec.startswith("./")
+                            and not spec.startswith("../")
+                            and spec != "@wxtz/shared"
+                            and not spec.startswith("@wxtz/shared/")
+                        ):
+                            continue
+                        resolved = _resolve_local_js_ts_module(repo_root, abs_file, spec)
+                        if resolved is None:
+                            continue
+                        try:
+                            target_rel = resolved.resolve().relative_to(repo_root.resolve()).as_posix()
+                        except ValueError:
+                            continue
+                        if (
+                            target_rel in files
+                            or "/__tests__/" in target_rel
+                            or "/__repro__/" in target_rel
+                            or target_rel in unrelated
+                        ):
+                            continue
+                        if any(target_rel.startswith(prefix) for prefix in prefixes):
+                            files.add(target_rel)
+                            queue.append(target_rel)
         if files or include_empty:
             coverage[slug] = files
     return coverage
