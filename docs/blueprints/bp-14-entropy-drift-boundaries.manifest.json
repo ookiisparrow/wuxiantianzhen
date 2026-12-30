@@ -792,9 +792,12 @@
       "id": "BP14-D10",
       "title": "收窄 sendDedupAdminUrgentSms 为 DbAdapter 并原子化 DLQ retryCount（Refs #155）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 28,
+      "cloudBundleBytes": 941729,
+      "note": "Refs #155, #311. Narrowed sendDedupAdminUrgentSms (packages/cloud/src/kit/alerts.ts) from DbReadWrite to DbAdapter with runtime isTransaction=true FORBIDDEN fail-closed guard before inserting dedup notice or calling notifyPort, unconditionally enforcing consumeOutboundBlastBudget + runWithOutboundBlastChecked('urgent_sms', ...). Replaced non-atomic db.get+db.put in recordBlastDeadLetterAndAlert (packages/cloud/src/kit/config.ts) with an 8-attempt atomicUpdate/insert retry loop (guarding scene === 'dlq_external_call', validating positive safe-int retryCount, saturating at Number.MAX_SAFE_INTEGER, retrying thrown CAS_CONFLICT/isRetryableTxConflictError within the loop, logging scene mismatch without overwrite/spin, and throwing CAS_CONFLICT into the existing DLQ catch so OUTBOUND_BLAST_BREAKER_OPEN is never masked). Updated BP11-04 in bp10_04_quarantine_and_blast_breaker.test.ts with @ts-expect-error + runtime FORBIDDEN check + null outboundBlast_urgent_sms check + non-tx blast dedup check, and added BP14-D10 regression test covering warm/cold concurrent retryCount races (with deadlock-free barrier release), scene mismatch, invalid retryCount recovery, MAX_SAFE_INTEGER saturation, retry exhaustion, and transient CAS_CONFLICT/DATABASE_TRANSACTION_CONFLICT retries (RED: TS2578, missing rejection, 2 !== 6 -> GREEN). Pre-existing blast/DLQ findings tracked in #311. netProdLines=+28 (alerts.ts -1, config.ts +29); dist/cloud/wxtz-api=941,729 B (919.66 KiB, +766 B vs BP14-D8 940,963 B, headroom 72,031 B / 70.34 KiB); smoke:cloud ok (coldStartMs=1ms); formal:blind-qc-sla (6,975/1,877/0 + 4/4), cron-lease-watchdog (10,655/3,744/0 + 5/5), and payout-settlement (37,585/13,819/0 + 5/5) PASS.",
       "dependsOn": [
         "BP14-D8"
       ],
