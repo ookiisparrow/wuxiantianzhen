@@ -84,17 +84,29 @@ export function encodeStructuredEgoParams(value: unknown): string {
   return Buffer.from(JSON.stringify(wrapStructuredValue(value)), "utf8").toString("base64");
 }
 
-export function decodeStructuredEgoParams<T = unknown>(b64: string): T {
-  return unwrapStructuredValue(JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as unknown) as T;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export function decodeStructuredEgoParams<T = unknown>(b64: string, validate?: (value: unknown) => T): T {
+  if (typeof b64 !== "string" || !STRICT_BASE64_RE.test(b64)) {
+    throw new Error("STRUCTURED_EGO_PARAMS_INVALID: 非法的 base64 参数编码");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+  } catch {
+    throw new Error("STRUCTURED_EGO_PARAMS_INVALID: 参数 JSON 解析失败");
+  }
+  const unwrapped = unwrapStructuredValue(parsed);
+  return validate ? validate(unwrapped) : (unwrapped as T);
 }
 
 const DECODE_STRUCTURED_PARAMS_JS = `(b64) => (${serializePageFn(unwrapStructuredValue)})(JSON.parse(Buffer.from(b64, "base64").toString("utf8")))`;
 
 const STRUCTURED_PARAMS_RE = /^;\{\r?\nconst __P = \([\s\S]*?\)\("([A-Za-z0-9+/=]*)"\);\r?\n/;
 
-export function decodeStructuredEgoParamsFromScript<T = Record<string, unknown>>(scriptSrc: string): T | null {
+export function decodeStructuredEgoParamsFromScript<T = Record<string, unknown>>(scriptSrc: string, validate?: (value: unknown) => T): T | null {
   const m = STRUCTURED_PARAMS_RE.exec(scriptSrc);
-  return m?.[1] !== undefined ? decodeStructuredEgoParams<T>(m[1]) : null;
+  return m?.[1] !== undefined ? decodeStructuredEgoParams<T>(m[1], validate) : null;
 }
 
 const PARSE_HOST_RE_JS = `const parseHostRe = (raw) => {

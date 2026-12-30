@@ -2,7 +2,7 @@ import { ALL_COLLECTION_NAMES, AppError, ERROR_CODES, resolveEnvStageFromEnv } f
 import {
   buildAppByAppIdFromEnv, createFailClosedExternalPorts, createKuaidi100LogisticsPort, createWeChatOpenApiPorts,
   createWxPayV3PaymentPort, formatKuaidi100Ack, formatWxPayV3Ack, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
-  loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, type CloudTempFileRequestItem, type ExternalPorts, type MediaTempUrlOptions, type WxPayWebhookVerifierKey
+  loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, type CloudTempFileRequestItem, type ExternalPorts, type Kuaidi100AckResponse, type MediaTempUrlOptions, type WxPayWebhookVerifierKey
 } from "./ports/index.ts";
 import { isPlainRecord, pickNonEmptyString } from "./ports/http.ts";
 import { dispatchCloudAction, type ApiResponse, type CloudActionName, type CloudRequestContext, type WebhookSecretsConfig } from "./runtime/router.ts";
@@ -11,15 +11,22 @@ import { CircuitBreaker, consumeOutboundBlastBudget, defaultShouldCountCircuitFa
 import type { MiniProgramApp } from "./kit/auth.ts";
 
 export interface CloudBaseEvent {
-  httpMethod?: never; action?: string; payload?: Record<string, unknown>; clientMeta?: unknown; app?: MiniProgramApp;
+  httpMethod?: never; param?: never; sign?: never; action?: string; payload?: Record<string, unknown>; clientMeta?: unknown; app?: MiniProgramApp;
   adminToken?: string; reviewerToken?: string; Type?: string; TriggerName?: string; Time?: string;
 }
 export interface CloudBaseHttpEvent {
   httpMethod: string; path: string; headers?: Record<string, string | undefined>;
   queryStringParameters?: Record<string, string | undefined>; body?: string; isBase64Encoded?: boolean;
 }
+export interface CloudBaseKuaidi100WebhookEvent {
+  httpMethod?: never; action?: never; Type?: never; param: string; sign: string;
+}
 export interface CloudBaseHttpResponse { isBase64Encoded: false; statusCode: number; headers: Record<string, string>; body: string }
-export interface CloudMainHandler { (event: CloudBaseEvent): Promise<ApiResponse>; (event: CloudBaseHttpEvent): Promise<CloudBaseHttpResponse> }
+export interface CloudMainHandler {
+  (event: CloudBaseEvent): Promise<ApiResponse>;
+  (event: CloudBaseHttpEvent): Promise<CloudBaseHttpResponse>;
+  (event: CloudBaseKuaidi100WebhookEvent): Promise<Kuaidi100AckResponse>;
+}
 export interface CloudBaseSdkLike {
   DYNAMIC_CURRENT_ENV: string | symbol;
   init(opts: { env: string | symbol }): void;
@@ -154,9 +161,9 @@ export function createCloudMainHandler(deps: {
     return cachedWebhookSecrets;
   }
   resolveWebhookSecrets();
-  const main = async function main(event: CloudBaseEvent | CloudBaseHttpEvent): Promise<ApiResponse | CloudBaseHttpResponse> {
-    const safeEvent = event && typeof event === "object" ? event : ({} as CloudBaseEvent);
-    const maybeHttp = safeEvent as Partial<CloudBaseHttpEvent>, maybeRpc = safeEvent as Partial<CloudBaseEvent>;
+  const main = async function main(event: CloudBaseEvent | CloudBaseHttpEvent | CloudBaseKuaidi100WebhookEvent): Promise<ApiResponse | CloudBaseHttpResponse | Kuaidi100AckResponse> {
+    const rawRec: Record<string, unknown> = isPlainRecord(event) ? event : {};
+    const maybeHttp = rawRec as Partial<CloudBaseHttpEvent>, maybeRpc = rawRec as Partial<CloudBaseEvent>;
     const isHttpShape = typeof maybeHttp?.httpMethod === "string" && typeof maybeHttp?.path === "string" && !maybeRpc?.action;
     try {
       const wxCtx = deps.wxCloud.getWXContext() ?? {};
@@ -200,7 +207,6 @@ export function createCloudMainHandler(deps: {
         }
         return jsonHttp(404, { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unsupported HTTP route ${maybeHttp.httpMethod} ${maybeHttp.path}` });
       }
-      const rawRec = safeEvent as Record<string, unknown>;
       const hasHttpTriggerFields =
         rawRec.httpMethod !== undefined ||
         rawRec.headers !== undefined ||
@@ -224,13 +230,13 @@ export function createCloudMainHandler(deps: {
       }
       if (!hasMpContext && !isTimerEventShape && !maybeRpc?.action && typeof rawRec.param === "string" && typeof rawRec.sign === "string") {
         const apiRes = await dispatchCloudAction(buildCtx(), "webhook.kuaidi100", { paramRaw: rawRec.param, sign: rawRec.sign });
-        return (apiRes.ok ? formatKuaidi100Ack(true, "成功", "200") : formatKuaidi100Ack(false, apiRes.message, String(errorCodeToHttpStatus(apiRes.code)))) as unknown as ApiResponse;
+        return apiRes.ok ? formatKuaidi100Ack(true, "成功", "200") : formatKuaidi100Ack(false, apiRes.message, String(errorCodeToHttpStatus(apiRes.code)));
       }
       const resolvedAction = isKnownTimerTrigger ? TIMER_TRIGGER_TO_ACTION[triggerName]! : String(maybeRpc?.action ?? "");
       const resolvedApp: MiniProgramApp | undefined = resolvedAppid ? resolvedAppByAppId[resolvedAppid] : isProd ? undefined : maybeRpc?.app;
       const apiRes = await dispatchCloudAction(
-        buildCtx({ app: resolvedApp, openid: resolvedOpenid, unionid: resolvedUnionid, invocationSource: hasMpContext ? "mp_client" : isVerifiedTimer ? "timer" : "http_gateway", adminToken: maybeRpc?.adminToken, reviewerToken: maybeRpc?.reviewerToken }),
-        resolvedAction, (maybeRpc?.payload as Record<string, unknown>) ?? {},
+        buildCtx({ app: resolvedApp, openid: resolvedOpenid, unionid: resolvedUnionid, invocationSource: hasMpContext ? "mp_client" : isVerifiedTimer ? "timer" : "http_gateway", adminToken: pickNonEmptyString(maybeRpc?.adminToken), reviewerToken: pickNonEmptyString(maybeRpc?.reviewerToken) }),
+        resolvedAction, isPlainRecord(maybeRpc?.payload) ? maybeRpc.payload : {},
         maybeRpc?.clientMeta !== undefined ? { clientMeta: maybeRpc.clientMeta } : undefined,
       );
       if (isVerifiedTimer) {

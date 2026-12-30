@@ -8,6 +8,7 @@ import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS
 } from "@wxtz/shared";
 import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, listTickets, loginOrMergeUser, reconcileWeaverAccount, recordDeadLetter, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
+import { verifyAndDecryptWxPayV3NotificationWithKeys } from "../ports/webhooks.ts";
 import { pickNumRecord, pickObjRecord, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
 import { projectSafeTicket } from "../runtime/routes/helpers.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkProduct, mkReview, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
@@ -1993,4 +1994,39 @@ test("BP12-C1 (#203): admin.listTickets retains alertSeverity ops tickets under 
     [safe._id, safe.type, safe.relatedId, safe.content, safe.voiceFileId, safe.status, safe.reply, safe.photoFileIds],
     [weaverAlert._id, weaverAlert.type, weaverAlert.relatedId, weaverAlert.content, weaverAlert.voiceFileId, weaverAlert.status, weaverAlert.reply, weaverAlert.photoFileIds],
   );
+});
+
+test("BP14-C6: WxPayV3 notification validates fields before narrowing and CloudMainHandler handles { param, sign } cleanly", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 20, 8, 0, 0) });
+  const wxCrypto = createWxPayTestCrypto();
+  const keys = [{ mchId: "1600000001", platformPublicKeyPem: wxCrypto.publicKey, apiV3Key: wxCrypto.apiV3Key }];
+  const sign = (payload: Record<string, unknown>, eventType?: string) =>
+    makeSignedWxPayEvent({ eventType, platformPrivateKeyPem: wxCrypto.privateKey, apiV3Key: wxCrypto.apiV3Key, payload, nowUtcMs: h.now });
+
+  for (const [payload, eventType] of [
+    [{ out_trade_no: "WXTZ_1", mchid: "1600000001" }, "REFUND.SUCCESS"],
+    [{ out_trade_no: "WXTZ_1", transaction_id: "tx_1", mchid: "1600000001", trade_state: 123 }, undefined],
+    [{ out_trade_no: "WXTZ_1", transaction_id: "tx_1", mchid: "1600000001", amount: "bad" }, undefined],
+    [{ out_trade_no: "WXTZ_1", transaction_id: "tx_1", mchid: "1600000001", amount: { total: "5800" } }, undefined],
+    [{ out_trade_no: "WXTZ_1", transaction_id: "tx_1", mchid: "1600000001", amount: { currency: 156 } }, undefined],
+  ] as const) {
+    const evt = sign(payload, eventType);
+    assert.throws(
+      () => verifyAndDecryptWxPayV3NotificationWithKeys({ headers: evt.headers, rawBody: evt.rawBody, keys, nowUtcMs: h.now }),
+      (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+  const okEvt = sign({ out_trade_no: "WXTZ_OK", transaction_id: "tx_ok", mchid: "1600000001", amount: { total: 5800, currency: "CNY" } });
+  const dec = verifyAndDecryptWxPayV3NotificationWithKeys({ headers: okEvt.headers, rawBody: okEvt.rawBody, keys, nowUtcMs: h.now });
+  assert.deepEqual([dec.out_trade_no, dec.transaction_id, dec.amount], ["WXTZ_OK", "tx_ok", { total: 5800, currency: "CNY" }]);
+
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_c6_rpc", { status: "ready_to_ship", assignedWeaverId: "usr_w_c6", reviewMode: "skip" }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_c6_rpc", { status: "pickup_scheduled" }));
+  const salt = "kd100_c6_salt";
+  const main = createCloudMainHandler({ wxCloud: makeMockWxCloud(h.db), ports: h.ports, adminJwtSecret: h.secret, webhookSecrets: { kuaidi100Salt: salt } });
+  const param = JSON.stringify({ packageId: "pkg_c6_rpc", state: "in_transit", trackingNo: "ZT_C6" });
+  const ack = await main({ param, sign: computeKuaidi100Signature(param, salt) });
+  assert.deepEqual([ack.result, ack.returnCode], [true, "200"]);
+  const badRpc = await main({ action: "auth.login", payload: ["not-an-object"] as unknown as Record<string, unknown> });
+  assert.equal(badRpc.ok, false);
 });

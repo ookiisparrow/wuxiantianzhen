@@ -5,6 +5,8 @@ import test from "node:test";
 import vm from "node:vm";
 import { toOutboundDoudianOrderId } from "@wxtz/shared";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
+import { createHttpDoudianOpenApiTransport } from "../drivers/openApiDriver.ts";
+import { decodeStructuredEgoParams, decodeStructuredEgoParamsFromScript, encodeStructuredEgoParams } from "../ego/egoScriptRunner.ts";
 import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
 import { ONLINE_POST_ORDER_PARSER_JS } from "../ego/inPageSnippets.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
@@ -18,6 +20,8 @@ import {
   parseDoudianProductListJson,
   parseDoudianShippingBillJson,
 } from "../jsonParsers.ts";
+import { callCloudEndpointOnce } from "../server/cloudHttpClient.ts";
+import { parseDoudianListingDraftSpec, parseShareWeights, parseWeaverAddressSyncAction } from "../server/httpRouteHandlers.ts";
 import { DispatchWalStuckError, saveDispatchCheckpoints } from "../stateStore.ts";
 import { createFakeEgoBin, makeAftersaleJson, makeCaptureByRoute, makeMockCloud, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
@@ -711,3 +715,78 @@ void test("Gap C: strict numeric parsers reject present-and-illegal quantities, 
   });
   assert.deepEqual(products.map((p) => [p.productId, p.stockNum]), [["p_ok", 7]]);
 });
+
+void test("BP14-C6: OpenAPI, cloud HTTP, route parsers, and structured ego params enforce runtime boundary contracts", async () => {
+  const oaNoData = createHttpDoudianOpenApiTransport(
+    { appKey: "k", appSecret: "s", accessToken: "t", baseUrl: "https://example.invalid" },
+    async () => new Response(JSON.stringify({ err_no: 0, message: "ok" }), { status: 200 }),
+  );
+  await assert.rejects(() => oaNoData.call("order.searchList", {}), /Doudian OpenAPI order\.searchList 响应缺少 data 字段/);
+  const oaNoDataJsonFallback = createHttpDoudianOpenApiTransport(
+    { appKey: "k", appSecret: "s", accessToken: "t", baseUrl: "https://example.invalid" },
+    (async () => ({ ok: true, status: 200, json: async () => ({ err_no: 0, data: undefined }) })) as unknown as typeof fetch,
+  );
+  await assert.rejects(() => oaNoDataJsonFallback.call("order.searchList", {}), /缺少 data 字段/);
+  const oaNullAck = createHttpDoudianOpenApiTransport(
+    { appKey: "k", appSecret: "s", accessToken: "t", baseUrl: "https://example.invalid" },
+    async () => new Response(JSON.stringify({ err_no: 0, data: null }), { status: 200 }),
+  );
+  assert.equal(await oaNullAck.call("sku.syncStockBatch", {}), null);
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ foo: "bar" }), { status: 200, headers: { "Content-Type": "application/json" } });
+    await assert.rejects(
+      () => callCloudEndpointOnce("http://127.0.0.1:9/wxtz-api", "tok", "admin.getSettingsSnapshot", {}),
+      /Cloud HTTP 200: invalid envelope missing boolean ok/,
+    );
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, data: {} }), { status: 500, headers: { "Content-Type": "application/json" } });
+    await assert.rejects(
+      () => callCloudEndpointOnce("http://127.0.0.1:9/wxtz-api", "tok", "admin.getSettingsSnapshot", {}),
+      /contradictory ok=true/,
+    );
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, code: 123, message: { bad: 1 }, data: { n: 1 } }), { status: 200 });
+    assert.deepEqual(await callCloudEndpointOnce("http://127.0.0.1:9/wxtz-api", "tok", "admin.getSettingsSnapshot", {}), { ok: true, data: { n: 1 } });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const addrOk = parseWeaverAddressSyncAction({ kind: "prefill_new", weaverId: " u1 ", weaverNo: " ZJ01 ", alias: " D1-ZJ01 ", contactPhone: "138", extraIgnored: true });
+  assert.equal(addrOk.ok, true);
+  if (addrOk.ok && addrOk.action.kind === "prefill_new") {
+    assert.equal(addrOk.action.weaverId, "u1");
+    assert.equal("extraIgnored" in addrOk.action, false);
+  }
+  assert.equal(parseShareWeights({ "TZ-1": -1 }).ok, false);
+  assert.equal(parseShareWeights({ "TZ-1": "10" }).ok, false);
+  assert.deepEqual(parseShareWeights({ "TZ-1": 60 }), { ok: true, value: { "TZ-1": 60 } });
+
+  const baseSpec = {
+    skuCode: "TZ-SASA-01",
+    title: "手工钩织包包挂件礼物",
+    shipMode: { kind: "spot", hours: 48 },
+    publishAction: "save_draft",
+    skus: [{ skuCode: "TZ-SASA-01", priceFen: 5800, initialSafeStock: 2 }],
+  };
+  assert.equal(parseDoudianListingDraftSpec({ ...baseSpec, shipMode: undefined }).ok, false);
+  assert.equal(parseDoudianListingDraftSpec({ ...baseSpec, shipMode: { kind: "spot", hours: 72 } }).ok, false);
+  assert.equal(parseDoudianListingDraftSpec({ ...baseSpec, publishAction: "force_publish" }).ok, false);
+  assert.equal(parseDoudianListingDraftSpec({ ...baseSpec, skus: [null] }).ok, false);
+  assert.equal(parseDoudianListingDraftSpec({ ...baseSpec, mainImagePaths: [123] }).ok, false);
+  const specOk = parseDoudianListingDraftSpec(baseSpec);
+  assert.equal(specOk.ok, true);
+  if (specOk.ok) assert.deepEqual([specOk.spec.templateProductId, specOk.spec.mainImagePaths], ["", []]);
+
+  assert.throws(() => decodeStructuredEgoParams("not!valid!b64"), /STRUCTURED_EGO_PARAMS_INVALID/);
+  assert.throws(() => decodeStructuredEgoParams(Buffer.from("{bad", "utf8").toString("base64")), /STRUCTURED_EGO_PARAMS_INVALID/);
+  const goodB64 = encodeStructuredEgoParams({ count: 2 });
+  assert.throws(
+    () => decodeStructuredEgoParams(goodB64, (v) => { throw new Error(`bad:${String(v)}`); }),
+    /bad:/,
+  );
+  assert.deepEqual(
+    decodeStructuredEgoParamsFromScript(`;{\nconst __P = ((b)=>b)("${goodB64}");\n}\n`, (v) => v),
+    { count: 2 },
+  );
+});
+

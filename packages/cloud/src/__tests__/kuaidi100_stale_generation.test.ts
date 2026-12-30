@@ -735,3 +735,38 @@ test("BP12-D3 (#204): settled_fee uploaded-track & 0-cost, metadata guards, post
   assert.deepEqual(sentIds, ["pkg_204_rebook_def_r1", "pkg_204_rebook_def_r2"]);
 });
 
+test("BP14-C6: createKuaidi100LogisticsPort rejects malformed result/returnCode/data envelopes and accepts valid null data / 501 subscribe", async () => {
+  const mkPort = (body: unknown) =>
+    createKuaidi100LogisticsPort(
+      { key: "K_C6", secret: "S_C6", callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "SALT_C6" },
+      { fetchImpl: async () => makeJsonResponse(body) },
+    );
+  const pickupReq = {
+    packageId: "pkg_c6_kd",
+    sender: mkAddr("s", "w", "weaver_send"),
+    receiver: mkAddr("r", "b", "buyer_recv"),
+    privacyWaybill: false,
+  };
+  for (const badBody of [
+    { result: "true", returnCode: "200" },
+    { result: true, returnCode: null },
+    { result: true, returnCode: { nested: 1 } },
+    { result: true, returnCode: "200", data: "not-an-object" },
+    { result: true, returnCode: "200", data: ["bad"] },
+  ]) {
+    await assert.rejects(
+      () => mkPort(badBody).scheduleDoorstepPickup(pickupReq),
+      (err: unknown) => err instanceof Error && /快递100接口响应/.test(err.message),
+    );
+    await assert.rejects(
+      () => mkPort(badBody).subscribeTracking!({ packageId: "pkg_c6_kd", trackingNo: "ZT123", carrierCode: "zhongtong" }),
+      (err: unknown) => err instanceof Error && /快递100接口响应/.test(err.message),
+    );
+  }
+  await assert.rejects(
+    () => mkPort({ result: true, returnCode: "200", data: { taskId: 12345 } }).scheduleDoorstepPickup(pickupReq),
+    /缺少 taskId/,
+  );
+  await mkPort({ result: true, returnCode: "200", data: null }).cancelPickup("t_c6", "cancel");
+  assert.deepEqual(await mkPort({ result: false, returnCode: "501", data: null }).subscribeTracking!({ packageId: "pkg_c6_kd", trackingNo: "ZT123", carrierCode: "zhongtong" }), { subscribed: true });
+});

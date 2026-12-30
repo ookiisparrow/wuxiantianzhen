@@ -107,13 +107,19 @@ export function parseWeaverAddressSyncAction(
   if (kind === "prefill_new") {
     const weaverId = trimStr(raw.weaverId);
     if (!weaverId) return { ok: false, message: "prefill_new 地址同步缺少必填字段 weaverId" };
-    const action: Record<string, unknown> = { kind: "prefill_new", weaverId };
-    for (const k of ["weaverNo", "alias"] as const) if (trimStr(raw[k])) action[k] = trimStr(raw[k]);
-    for (const k of ["contactPhone", "province", "city", "district", "detail", "smartFillLine"] as const) {
-      if (typeof raw[k] === "string") action[k] = raw[k];
-    }
-    if (raw.allowDirtyAddressReplace === true) action.allowDirtyAddressReplace = true;
-    return { ok: true, action: action as unknown as WeaverAddressSyncAction };
+    const weaverNo = trimStr(raw.weaverNo), alias = trimStr(raw.alias);
+    const strOpt = (v: unknown) => (typeof v === "string" ? v : undefined);
+    const action: Extract<WeaverAddressSyncAction, { kind: "prefill_new" }> = {
+      kind: "prefill_new", weaverId, ...(weaverNo ? { weaverNo } : {}), ...(alias ? { alias } : {}),
+      ...(strOpt(raw.contactPhone) !== undefined ? { contactPhone: strOpt(raw.contactPhone) } : {}),
+      ...(strOpt(raw.province) !== undefined ? { province: strOpt(raw.province) } : {}),
+      ...(strOpt(raw.city) !== undefined ? { city: strOpt(raw.city) } : {}),
+      ...(strOpt(raw.district) !== undefined ? { district: strOpt(raw.district) } : {}),
+      ...(strOpt(raw.detail) !== undefined ? { detail: strOpt(raw.detail) } : {}),
+      ...(strOpt(raw.smartFillLine) !== undefined ? { smartFillLine: strOpt(raw.smartFillLine) } : {}),
+      ...(raw.allowDirtyAddressReplace === true ? { allowDirtyAddressReplace: true } : {}),
+    };
+    return { ok: true, action };
   }
   if (kind === "verify_delete_3locks") {
     const weaverNo = trimStr(raw.weaverNo);
@@ -131,6 +137,57 @@ export function parseWeaverAddressSyncAction(
     };
   }
   return { ok: false, message: `不支持的地址同步操作类型：${String(kind ?? "(空)")}（仅支持 prefill_new / verify_delete_3locks）` };
+}
+
+export function parseShareWeights(raw: unknown): { ok: true; value?: Record<string, number> } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (!isRecord(raw)) return { ok: false, message: "参数 shareWeights 必须是对象" };
+  const value: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return { ok: false, message: `参数 shareWeights.${k} 必须是非负有限数字` };
+    value[k] = v;
+  }
+  return { ok: true, value };
+}
+
+export function parseDoudianListingDraftSpec(raw: unknown): { ok: true; spec: DoudianListingDraftSpec } | { ok: false; message: string } {
+  const fail = (message: string) => ({ ok: false as const, message });
+  if (!isRecord(raw)) return fail("建品请求缺少合法的 spec 对象");
+  if (typeof raw.skuCode !== "string") return fail("建品请求缺少合法的 skuCode 字符串");
+  if (typeof raw.title !== "string") return fail("建品请求缺少合法的 title 字符串");
+  for (const key of ["templateProductId", "leafCategoryId", "applicableAge"] as const) {
+    if (raw[key] !== undefined && typeof raw[key] !== "string") return fail(`建品请求 ${key} 必须是字符串`);
+  }
+  const strArr = (v: unknown) => (v === undefined ? [] : Array.isArray(v) && v.every((x): x is string => typeof x === "string") ? v : null);
+  const mainImagePaths = strArr(raw.mainImagePaths), detailImagePaths = strArr(raw.detailImagePaths);
+  if (!mainImagePaths) return fail("建品请求 mainImagePaths 必须是字符串数组");
+  if (!detailImagePaths) return fail("建品请求 detailImagePaths 必须是字符串数组");
+  const pa = raw.publishAction;
+  if (pa !== "save_draft" && pa !== "pause_before_publish" && pa !== "submit_publish") return fail("建品请求 publishAction 必须是 save_draft / pause_before_publish / submit_publish");
+  if (!isRecord(raw.shipMode)) return fail("建品请求缺少合法的 shipMode 对象");
+  const shipMode: DoudianListingDraftSpec["shipMode"] | null =
+    raw.shipMode.kind === "spot" && (raw.shipMode.hours === 24 || raw.shipMode.hours === 48) ? { kind: "spot", hours: raw.shipMode.hours }
+    : raw.shipMode.kind === "presale" && typeof raw.shipMode.days === "number" && Number.isFinite(raw.shipMode.days) ? { kind: "presale", days: raw.shipMode.days }
+    : null;
+  if (!shipMode) return fail("建品请求 shipMode 必须为 spot(24|48) 或 presale(days)");
+  if (!Array.isArray(raw.skus)) return fail("建品请求缺少合法的 spec 与 skus 数组");
+  const skus: DoudianListingDraftSpec["skus"] = [];
+  for (let i = 0; i < raw.skus.length; i++) {
+    const it = raw.skus[i];
+    if (!isRecord(it) || typeof it.skuCode !== "string" || typeof it.priceFen !== "number" || !Number.isFinite(it.priceFen) || typeof it.initialSafeStock !== "number" || !Number.isFinite(it.initialSafeStock) || (it.specLabel !== undefined && typeof it.specLabel !== "string")) {
+      return fail(`建品请求第 ${i + 1} 个规格 skus 条目格式非法`);
+    }
+    skus.push({ ...(it.specLabel !== undefined ? { specLabel: it.specLabel } : {}), skuCode: it.skuCode, priceFen: it.priceFen, initialSafeStock: it.initialSafeStock });
+  }
+  return {
+    ok: true,
+    spec: {
+      skuCode: raw.skuCode, templateProductId: typeof raw.templateProductId === "string" ? raw.templateProductId : "",
+      leafCategoryId: typeof raw.leafCategoryId === "string" ? raw.leafCategoryId : "", title: raw.title,
+      mainImagePaths, detailImagePaths, shipMode, skus, publishAction: pa,
+      ...(typeof raw.applicableAge === "string" ? { applicableAge: raw.applicableAge } : {}),
+    },
+  };
 }
 
 export interface WorkstationHttpRoutesDeps {
@@ -875,18 +932,20 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     "POST /api/workstation/sync-orders": async (req, res) => okJson(res, await engine.runOrdersAndStockCruise({ pullOnly: (await readJsonBody(req)).pullOnly === true })),
     "POST /api/workstation/sync-stock": async (req, res) => {
       const body = await readJsonBody(req);
+      const weights = parseShareWeights(body.shareWeights);
+      if (!weights.ok) return badReq(res, weights.message);
       okJson(res, await engine.runSafeStockCruise({
         ...(typeof body.horizonDays === "number" ? { horizonDays: body.horizonDays } : {}),
-        ...(isRecord(body.shareWeights) ? { shareWeights: body.shareWeights as Record<string, number> } : {}),
+        ...(weights.value ? { shareWeights: weights.value } : {}),
       }));
     },
     "POST /api/workstation/dispatch": async (req, res) => okJson(res, await engine.executeDispatchWave(parseDispatchOptions(await readJsonBody(req), true))),
     "POST /api/workstation/reconcile": async (_req, res) => okJson(res, await engine.reconcileParcelsAndBills()),
     "POST /api/workstation/create-product": async (req, res) => {
       const body = await readJsonBody(req);
-      const rawSpec = (body.spec ?? body) as unknown as DoudianListingDraftSpec;
-      if (!rawSpec || typeof rawSpec !== "object" || !Array.isArray(rawSpec.skus)) return badReq(res, "建品请求缺少合法的 spec 与 skus 数组");
-      const spec = engine.resolveListingDraftTemplate(rawSpec);
+      const parsedSpec = parseDoudianListingDraftSpec(body.spec ?? body);
+      if (!parsedSpec.ok) return badReq(res, parsedSpec.message);
+      const spec = engine.resolveListingDraftTemplate(parsedSpec.spec);
       const check = validateDoudianListingDraft(spec);
       if (!check.valid) return badReq(res, check.errors.join("；"));
       okJson(res, await engine.createProductFromTemplate(spec));

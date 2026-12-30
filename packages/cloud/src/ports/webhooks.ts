@@ -85,12 +85,51 @@ export function verifyAndDecryptWxPayV3NotificationWithKeys(params: {
   headers: Readonly<Record<string, string | undefined>>; rawBody: string; keys: readonly WxPayWebhookVerifierKey[]; nowUtcMs?: number; maxSkewSec?: number;
 }): WxPayV3DecryptedTransaction {
   const envelope = verifyAndDecryptWxPayV3EnvelopeWithKeys(params);
-  const isTx = !envelope.eventType || envelope.eventType.startsWith("TRANSACTION.");
-  if (isTx && (!pickNonEmptyString(envelope.decrypted.out_trade_no) || !pickNonEmptyString(envelope.decrypted.transaction_id))) {
+  const dec = envelope.decrypted;
+  const outTradeNo = pickNonEmptyString(dec.out_trade_no);
+  const transactionId = pickNonEmptyString(dec.transaction_id);
+  if (!outTradeNo || !transactionId) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调 AEAD_AES_256_GCM 解密或认证标签校验失败");
   }
-  const result = envelope.decrypted as unknown as WxPayV3DecryptedTransaction;
-  return envelope.eventType ? { ...result, event_type: envelope.eventType } : result;
+  const optStr = (key: string): string | undefined => {
+    const v = dec[key];
+    if (v === undefined) return undefined;
+    if (typeof v !== "string") throw new AppError(ERROR_CODES.FORBIDDEN, `微信支付回调字段 ${key} 类型非法`);
+    return v.trim() || undefined;
+  };
+  const tradeState = optStr("trade_state");
+  const mchid = optStr("mchid");
+  const appid = optStr("appid");
+  let amount: WxPayV3DecryptedTransaction["amount"];
+  if (dec.amount !== undefined) {
+    if (!isPlainRecord(dec.amount)) throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调字段 amount 格式非法");
+    const optFinNum = (v: unknown, label: string): number | undefined => {
+      if (v === undefined) return undefined;
+      if (typeof v !== "number" || !Number.isFinite(v)) throw new AppError(ERROR_CODES.FORBIDDEN, `微信支付回调字段 ${label} 类型非法`);
+      return v;
+    };
+    const total = optFinNum(dec.amount.total, "amount.total");
+    const payerTotal = optFinNum(dec.amount.payer_total, "amount.payer_total");
+    if (dec.amount.currency !== undefined && typeof dec.amount.currency !== "string") {
+      throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调字段 amount.currency 类型非法");
+    }
+    const currency = typeof dec.amount.currency === "string" ? dec.amount.currency.trim() || undefined : undefined;
+    amount = {
+      ...(total !== undefined ? { total } : {}),
+      ...(payerTotal !== undefined ? { payer_total: payerTotal } : {}),
+      ...(currency !== undefined ? { currency } : {}),
+    };
+  }
+  const eventType = envelope.eventType ?? optStr("event_type");
+  return {
+    out_trade_no: outTradeNo,
+    transaction_id: transactionId,
+    ...(eventType ? { event_type: eventType } : {}),
+    ...(tradeState ? { trade_state: tradeState } : {}),
+    ...(mchid ? { mchid } : {}),
+    ...(appid ? { appid } : {}),
+    ...(amount ? { amount } : {}),
+  };
 }
 export const computeKuaidi100Signature = (paramRaw: string, salt: string): string =>
   crypto.createHash("md5").update(`${paramRaw}${salt}`, "utf8").digest("hex").toUpperCase();

@@ -56,9 +56,9 @@ function sortCanonicalValue(val: unknown): unknown {
   return val;
 }
 
-function assertOpenApiResponseOk(res: unknown, method?: string): void {
+function assertOpenApiResponseOk(res: unknown, method?: string): asserts res is Record<string, unknown> {
   const prefix = method ? `Doudian OpenAPI ${method}` : "Doudian OpenAPI";
-  if (!res || typeof res !== "object" || Array.isArray(res)) {
+  if (!isRecord(res)) {
     throw new Error(`${prefix} 响应体为空或非对象，按 Fail-Closed 中止`);
   }
   const obj = res as { msg?: unknown; message?: unknown; sub_msg?: unknown };
@@ -87,11 +87,11 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
         method: "POST", headers: { "Content-Type": "application/json;charset=UTF-8" }, body: paramJson, signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) throw new Error(`Doudian OpenAPI HTTP_${res.status}`);
-      let json: { data?: T };
+      let json: unknown;
       if (typeof res.text === "function") {
         const rawText = await res.text();
         try {
-          json = JSON.parse(rawText) as { data?: T };
+          json = JSON.parse(rawText) as unknown;
         } catch {
           const snippet = rawText.slice(0, 240);
           const isCaptcha = DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE.test(snippet);
@@ -99,13 +99,16 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
         }
       } else {
         try {
-          json = (await res.json()) as { data?: T };
+          json = (await res.json()) as unknown;
         } catch {
           throw new Error(`AUTH_EXPIRED: Doudian OpenAPI ${method} 返回非 JSON 响应（可能触发登录失效或风控验证）`);
         }
       }
       assertOpenApiResponseOk(json, method);
-      return (json.data !== undefined ? json.data : (json as unknown as T)) as T;
+      if (!Object.hasOwn(json, "data") || json.data === undefined) {
+        throw new Error(`Doudian OpenAPI ${method} 响应缺少 data 字段`);
+      }
+      return json.data as T;
     },
   };
 }
