@@ -79,6 +79,34 @@ test("lexJsTs handles non-module fragments and broken syntax via fail-closed fal
       { line: 2, text: "// kept", kind: "line" },
       { line: 3, text: "/* also */", kind: "block" },
     ]],
+    ["const r = /'/; // oxlint-disable-next-line no-unused-vars\nconst b = (;", [
+      { line: 1, text: "// oxlint-disable-next-line no-unused-vars", kind: "line" },
+    ]],
+    ["const r = /\"/; // kept-dq\nconst b = (;", [
+      { line: 1, text: "// kept-dq", kind: "line" },
+    ]],
+    ["const r = /`/; // kept-bt\n/* @wxtz-allow-swallow */\nconst b = (;", [
+      { line: 1, text: "// kept-bt", kind: "line" },
+      { line: 2, text: "/* @wxtz-allow-swallow */", kind: "block" },
+    ]],
+    ["#!/usr/bin/env node\nconst r = /\\/*/;\nfindWhere(ORDER_PACKAGES, {});\nreturn 1;", []],
+    ["const x = (; const r = /\\/\\//; const y = 1; // real", [
+      { line: 1, text: "// real", kind: "line" },
+    ]],
+    ["yield /`/;\n// oxlint-disable-next-line no-unused-vars\nconst y = 1; // `", [
+      { line: 2, text: "// oxlint-disable-next-line no-unused-vars", kind: "line" },
+      { line: 3, text: "// `", kind: "line" },
+    ]],
+    ["return 1; yield /`/;\n// oxlint-disable-next-line no-unused-vars\nconst y = 1; // `", [
+      { line: 2, text: "// oxlint-disable-next-line no-unused-vars", kind: "line" },
+      { line: 3, text: "// `", kind: "line" },
+    ]],
+    ["const el = <div>1</div>; const y = 2; // todo", [
+      { line: 1, text: "// todo", kind: "line" },
+    ]],
+    ["return <a>1</a>; const y = 2; // c", [
+      { line: 1, text: "// c", kind: "line" },
+    ]],
   ];
   for (const [src, expectedComments] of brokenCases) {
     const res = lexJsTs(src);
@@ -86,6 +114,17 @@ test("lexJsTs handles non-module fragments and broken syntax via fail-closed fal
     assert.equal(res.codeOnly.length, src.length, `codeOnly length mismatch for: ${src}`);
     assert.deepEqual(res.comments, expectedComments, `comments mismatch for: ${src}`);
   }
+
+  const tplRegexFallback = lexJsTs("const x = (; const t = `a${/}/}b`; // real");
+  assert.deepEqual(tplRegexFallback.comments, [{ line: 1, text: "// real", kind: "line" }]);
+  assert.deepEqual(tplRegexFallback.templateBodies, [
+    { startLine: 1, raw: "a" },
+    { startLine: 1, raw: "b" },
+  ]);
+
+  const unclosedNlStr = lexJsTs('const x = "unclosed\nconst y = 1; // real');
+  assert.equal(unclosedNlStr.codeOnly, 'const x = "        \nconst y = 1;        ');
+  assert.deepEqual(unclosedNlStr.comments, [{ line: 2, text: "// real", kind: "line" }]);
 });
 
 test("extractBalancedAligned and splitTopLevelCommasAligned ignore delimiters inside strings, regexes, and comments", () => {

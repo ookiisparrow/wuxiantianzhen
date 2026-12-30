@@ -42,26 +42,61 @@ function applyBlankSpans(src, spans) {
   return out;
 }
 
-function parseForLex(src) {
-  const parsed = parseSync("module.ts", src, { sourceType: "module" });
-  if (parsed.errors.length === 0) return { parsed, offset: 0, maxEnd: src.length };
-  const tsx = parseSync("module.tsx", src, { sourceType: "module" });
-  if (tsx.errors.length === 0) return { parsed: tsx, offset: 0, maxEnd: src.length };
-  if (!src.startsWith("#!")) {
-    const prefix = "async function __wxtz_lex__() {\n";
-    const wrapped = `${prefix}${src}\n}`;
-    const wp = parseSync("module.ts", wrapped, { sourceType: "module" });
-    if (wp.errors.length === 0) return { parsed: wp, offset: prefix.length, maxEnd: prefix.length + src.length };
-    const wpTsx = parseSync("module.tsx", wrapped, { sourceType: "module" });
-    if (wpTsx.errors.length === 0) return { parsed: wpTsx, offset: prefix.length, maxEnd: prefix.length + src.length };
+function hasAstNode(root, predicate) {
+  let found = false;
+  walkAst(root, (node) => {
+    if (found) return false;
+    if (predicate(node)) { found = true; return false; }
+  });
+  return found;
+}
+
+function hasSuspiciousYieldDiv(program) {
+  return hasAstNode(
+    program,
+    (n) => n.type === "BinaryExpression" && n.operator === "/" && n.left?.type === "Identifier" && n.left.name === "yield",
+  );
+}
+
+function pickTsOrTsxParse(src, offset, maxEnd, source) {
+  const parsed = parseSync("module.ts", source, { sourceType: "module" });
+  const mayBeTsx = src.includes("</") && (
+    parsed.errors.length > 0 ||
+    hasAstNode(parsed.program, (n) => n.type === "TSTypeAssertion")
+  );
+  if (parsed.errors.length === 0 && !mayBeTsx) {
+    return hasSuspiciousYieldDiv(parsed.program) ? null : { parsed, offset, maxEnd };
+  }
+  const tsx = parseSync("module.tsx", source, { sourceType: "module" });
+  if (tsx.errors.length === 0) {
+    return hasSuspiciousYieldDiv(tsx.program) ? null : { parsed: tsx, offset, maxEnd };
+  }
+  if (parsed.errors.length === 0) {
+    return hasSuspiciousYieldDiv(parsed.program) ? null : { parsed, offset, maxEnd };
   }
   return null;
 }
+
+function parseForLex(src) {
+  const direct = pickTsOrTsxParse(src, 0, src.length, src);
+  if (direct) return direct;
+  if (!src.startsWith("#!")) {
+    const prefix = "async function *__wxtz_lex__() {\n";
+    const wrapped = `${prefix}${src}\n}`;
+    return pickTsOrTsxParse(src, prefix.length, prefix.length + src.length, wrapped);
+  }
+  return null;
+}
+
+const FALLBACK_REGEX_KEYWORDS = new Set([
+  "return", "throw", "case", "in", "of", "instanceof", "typeof", "void", "delete", "yield", "await", "new", "else", "do",
+]);
 
 function lexJsTsFallback(src) {
   const n = src.length;
   let i = 0;
   let line = 1;
+  let regexAllowed = true;
   const noCommentSpans = [];
   const codeOnlySpans = [];
   const comments = [];
@@ -86,12 +121,14 @@ function lexJsTsFallback(src) {
         if (i > tplStart) codeOnlySpans.push({ start: tplStart, end: i });
         templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
         tplDepths.push(0);
+        regexAllowed = true;
         i += 2;
         return;
       }
       if (c === "`") {
         if (i > tplStart) codeOnlySpans.push({ start: tplStart, end: i });
         templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
+        regexAllowed = false;
         i += 1;
         return;
       }
@@ -135,6 +172,34 @@ function lexJsTsFallback(src) {
       codeOnlySpans.push({ start, end: i });
       continue;
     }
+    if (ch === "/" && regexAllowed) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n && !isLineTerminator(src[j])) {
+        const c = src[j];
+        if (c === "\\") {
+          if (j + 1 >= n || isLineTerminator(src[j + 1])) break;
+          j += 2;
+          continue;
+        }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) {
+          j += 1;
+          while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j += 1;
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        codeOnlySpans.push({ start: i, end: j, isRegex: true });
+        regexAllowed = false;
+        i = j;
+        continue;
+      }
+    }
     if (ch === "'" || ch === '"') {
       const start = i + 1;
       i += 1;
@@ -146,7 +211,10 @@ function lexJsTsFallback(src) {
           i += 2;
           continue;
         }
-        if (c === "\n" || c === "\r") break;
+        if (c === "\n" || c === "\r") {
+          if (i > start) codeOnlySpans.push({ start, end: i });
+          break;
+        }
         if (c === ch) {
           if (i > start) codeOnlySpans.push({ start, end: i });
           i += 1;
@@ -156,17 +224,37 @@ function lexJsTsFallback(src) {
         i += 1;
       }
       if (i >= n && n > start) codeOnlySpans.push({ start, end: n });
+      regexAllowed = false;
       continue;
     }
     if (ch === "`") { i += 1; scanTemplateRest(); continue; }
     if (tplDepths.length > 0) {
-      if (ch === "{") tplDepths[tplDepths.length - 1] += 1;
-      else if (ch === "}") {
+      if (ch === "{") { tplDepths[tplDepths.length - 1] += 1; regexAllowed = true; i += 1; continue; }
+      if (ch === "}") {
         if (tplDepths[tplDepths.length - 1] === 0) { tplDepths.pop(); i += 1; scanTemplateRest(); continue; }
         tplDepths[tplDepths.length - 1] -= 1;
+        regexAllowed = true;
+        i += 1;
+        continue;
       }
     }
-    countLineBreak(i);
+    if (ch === " " || ch === "\t" || ch === "\v" || ch === "\f" || isLineTerminator(ch)) {
+      countLineBreak(i);
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+      regexAllowed = FALLBACK_REGEX_KEYWORDS.has(src.slice(start, i));
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i < n && /[0-9a-zA-Z_.]/.test(src[i])) i += 1;
+      regexAllowed = false;
+      continue;
+    }
+    regexAllowed = "([{,;=:?!&|^~+-*%<>".includes(ch);
     i += 1;
   }
   return {
