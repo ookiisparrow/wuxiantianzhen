@@ -3,201 +3,141 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { compactJsWhitespace, decodeJsStringLiteral, lexJsTs, scanJsTsModuleSpecifiers, tokenizeJsTs } from "../js-lexer.mjs";
+import {
+  extractBalancedAligned,
+  lexJsTs,
+  scanJsTsModuleSpecifiers,
+  splitTopLevelCommasAligned,
+} from "../js-lexer.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
-test("lexJsTs preserves exact UTF-16 length alignment across comments, regexes, templates, shebangs, and CRLF continuations", () => {
+test("lexJsTs preserves exact UTF-16 alignment across Chinese, astral chars, shebangs, comments, regexes, templates, and CRLF", () => {
   const samples = [
     '#!/usr/bin/env -S node --eval \'1\'\nconst x = 1;\n',
     'return cfg.default / (await import("./" + "dep.mjs")).ONLY;\n',
     'if (true) /[\']/.test("ok"); import { ONLY } from "./dep.mjs";\n',
     'const s = "line1\\\r\nline2";\nconst t = `a${`b${1}c`}d`;\n',
-    '// comment\u2028import { ONLY } from "./dep.mjs";\n',
+    '// 中文𐐀注释\u2028const msg = "你好😀";\r\n/* 块\u2029注释 */ const r = /中😀/gu;\n',
     'const o = { valueOf() { return 84; } } / 2;\n',
+    'export const C = () => <div title="hi">{/* jsx */}你好</div>;\n',
   ];
   for (const src of samples) {
     const res = lexJsTs(src);
     assert.equal(res.codeNoComments.length, src.length);
     assert.equal(res.codeOnly.length, src.length);
   }
-});
 
-test("tokenizeJsTs distinguishes division vs regex, trailing numeric dots, private fields, and lexical anomalies", () => {
-  const divCase = tokenizeJsTs('return cfg.default / (await import("./" + "dep.mjs")).ONLY;');
-  assert.equal(divCase.hasLexAnomaly, false);
-  assert.ok(divCase.tokens.some((t) => t.type === "punct" && t.value === "/"));
-  assert.ok(divCase.tokens.some((t) => t.type === "ident" && t.value === "import" && !t.isPropertyAccess));
-  assert.ok(divCase.tokens.some((t) => t.type === "ident" && t.value === "default" && t.isPropertyAccess));
-
-  const numDot = tokenizeJsTs('const n = 1.\nimport "./dep.mjs";\nconst s = 1..toString();\n');
-  assert.equal(numDot.hasLexAnomaly, false);
-  assert.ok(numDot.tokens.some((t) => t.type === "number" && t.value === "1."));
-  const importTok = numDot.tokens.find((t) => t.type === "ident" && t.value === "import");
-  assert.equal(importTok?.isPropertyAccess, false);
-  const toStringTok = numDot.tokens.find((t) => t.type === "ident" && t.value === "toString");
-  assert.equal(toStringTok?.isPropertyAccess, true);
-
-  const condRegex = tokenizeJsTs('if (true) /[\']/.test("ok"); import { ONLY } from "./dep.mjs";');
-  assert.equal(condRegex.hasLexAnomaly, false);
-  assert.ok(condRegex.tokens.some((t) => t.type === "regex" && t.value === "/[']/"));
-  assert.ok(condRegex.tokens.some((t) => t.type === "ident" && t.value === "import"));
-
-  const expDefaultCases = tokenizeJsTs(
-    'export default { valueOf: () => 84 } / (await import("./" + "dep.mjs")).ONLY;',
-  );
-  assert.equal(expDefaultCases.hasLexAnomaly, false);
-  assert.ok(expDefaultCases.tokens.some((t) => t.type === "punct" && t.value === "/"));
-  assert.ok(expDefaultCases.tokens.some((t) => t.type === "ident" && t.value === "import"));
-
-  const expDefaultFnRegex = tokenizeJsTs(
-    'export default function() {} /[\']/.test("ok"); import { ONLY } from "./dep.mjs";',
-  );
-  assert.equal(expDefaultFnRegex.hasLexAnomaly, false);
-  assert.ok(expDefaultFnRegex.tokens.some((t) => t.type === "regex" && t.value === "/[']/"));
-  assert.ok(expDefaultFnRegex.tokens.some((t) => t.type === "ident" && t.value === "import"));
-
-  const privField = tokenizeJsTs('class C { #default = 84; m() { return this.#default / 2; } }');
-  assert.equal(privField.hasLexAnomaly, false);
-  assert.ok(privField.tokens.some((t) => t.type === "private_ident" && t.value === "#default"));
-  assert.ok(privField.tokens.some((t) => t.type === "punct" && t.value === "/"));
-
-  const ternaryDecimal = tokenizeJsTs('const x = cond ? .5 : 1;');
-  assert.equal(ternaryDecimal.hasLexAnomaly, false);
-  assert.ok(ternaryDecimal.tokens.some((t) => t.type === "punct" && t.value === "?"));
-  assert.ok(ternaryDecimal.tokens.some((t) => t.type === "number" && t.value === ".5"));
-
-  const forOfCases = tokenizeJsTs(
-    'for (const x of /[\']/.exec("\'") ?? []) void x; for (let of of /[\']/.exec("\'") ?? []) void of; for (of / 2; false; ) {}',
-  );
-  assert.equal(forOfCases.hasLexAnomaly, false);
-  assert.equal(forOfCases.tokens.filter((t) => t.type === "regex").length, 2);
-  assert.equal(forOfCases.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 1);
-
-  assert.equal(tokenizeJsTs('const s = "unterminated\nconst y = 1;').hasLexAnomaly, true);
-  assert.equal(tokenizeJsTs('const x = (1 + 2;').hasLexAnomaly, true);
-  assert.equal(tokenizeJsTs('/* unclosed comment').hasLexAnomaly, true);
-});
-
-test("tokenizeJsTs handles TypeScript non-null assertions, generic/implements type braces, Unicode-escaped identifiers, and shebang comment count", () => {
-  const nonNullSimple = tokenizeJsTs("const r = map.get(k)! / 2;");
-  assert.equal(nonNullSimple.hasLexAnomaly, false);
-  assert.ok(nonNullSimple.tokens.some((t) => t.type === "punct" && t.value === "/"));
-
-  const nonNullWithImport = tokenizeJsTs('const r = a! / 2 + (await import("./db")).x / 1;');
-  assert.equal(nonNullWithImport.hasLexAnomaly, false);
-  assert.equal(nonNullWithImport.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 2);
-  assert.ok(nonNullWithImport.tokens.some((t) => t.type === "ident" && t.value === "import" && !t.isPropertyAccess));
-
-  const prefixNotRegex = tokenizeJsTs('const ok = !/[\']/.test("a");\nconst y = a\n!/[\']/.test("b");');
-  assert.equal(prefixNotRegex.hasLexAnomaly, false);
-  assert.equal(prefixNotRegex.tokens.filter((t) => t.type === "regex").length, 2);
-
-  const escapedIdent = tokenizeJsTs('req\\u0075ire("db"); const x = \\u{61} + 1;');
-  assert.equal(escapedIdent.hasLexAnomaly, false);
-  const reqTok = escapedIdent.tokens.find((t) => t.type === "ident" && t.cookedValue === "require");
-  assert.equal(reqTok?.hasUnicodeEscape, true);
-  assert.equal(reqTok?.value, "req\\u0075ire");
-  assert.equal(escapedIdent.codeOnly.length, 'req\\u0075ire("db"); const x = \\u{61} + 1;'.length);
-
-  assert.equal(tokenizeJsTs('im\\u0070ort "./dep.mjs";').hasLexAnomaly, true);
-  assert.equal(tokenizeJsTs("const a = req\\uZZZZire;").hasLexAnomaly, true);
-
-  const tsGenericClass = tokenizeJsTs(
-    'class A<T extends { k: string }> implements I<{ a: string }> {}\n/[\']/.test("ok"); import { ONLY } from "./dep.mjs";',
-  );
-  assert.equal(tsGenericClass.hasLexAnomaly, false);
-  assert.ok(tsGenericClass.tokens.some((t) => t.type === "regex" && t.value === "/[']/"));
-  assert.ok(tsGenericClass.tokens.some((t) => t.type === "ident" && t.value === "import"));
-
-  const tsGenericFn = tokenizeJsTs(
-    'function f<T extends { a: 1 }>(): { b: 2 } | { c: 3 } { return { b: 2 }; }\n/[\']/.test("ok");',
-  );
-  assert.equal(tsGenericFn.hasLexAnomaly, false);
-  assert.ok(tsGenericFn.tokens.some((t) => t.type === "regex" && t.value === "/[']/"));
-
-  const shebangSrc = '#!/usr/bin/env -S node --eval \'1\'\nconst x = 1;\n';
+  const shebangSrc = '#!/usr/bin/env -S node --eval \'1\'\n// first\n/* second */\nconst x = 1;\n';
   const shebangLex = lexJsTs(shebangSrc);
-  assert.equal(shebangLex.comments.length, 0);
+  assert.deepEqual(shebangLex.comments, [
+    { line: 2, text: "// first", kind: "line" },
+    { line: 3, text: "/* second */", kind: "block" },
+  ]);
   assert.equal(shebangLex.codeNoComments.length, shebangSrc.length);
   assert.equal(shebangLex.codeOnly.length, shebangSrc.length);
+  assert.equal(shebangLex.codeNoComments.startsWith(" ".repeat(shebangSrc.indexOf("\n"))), true);
 });
 
-test("compactJsWhitespace preserves regex literals after control-flow parens and strips subsequent comments", () => {
-  const out = compactJsWhitespace('if (true) /[\']/.test("ok"); // strip me\nexport const x = 1;\n');
-  assert.equal(out, 'if (true) /[\']/.test("ok");\nexport const x = 1;\n');
+test("lexJsTs blanks regexes keeping slashes, keeps nested template delimiters/exprs, and orders templateBodies with raw CRLF", () => {
+  const divAndRegex = 'const a = cfg.default / 2; if (true) /[\']+/gi.test("ok");';
+  const lex = lexJsTs(divAndRegex);
+  assert.equal(lex.codeOnly, 'const a = cfg.default / 2; if (true) /      /.test("  ");');
+  assert.equal(lex.codeNoComments, divAndRegex);
+
+  const tplSrc = "const t = `a\\\r\n${`b${1 + /*c*/ 2}c`}d`;\n";
+  const tplLex = lexJsTs(tplSrc);
+  assert.equal(tplLex.codeOnly.length, tplSrc.length);
+  assert.equal(tplLex.codeNoComments.length, tplSrc.length);
+  assert.deepEqual(tplLex.comments, [{ line: 2, text: "/*c*/", kind: "block" }]);
+  assert.deepEqual(tplLex.templateBodies, [
+    { startLine: 1, raw: "a\\\r\n" },
+    { startLine: 2, raw: "b" },
+    { startLine: 2, raw: "c" },
+    { startLine: 2, raw: "d" },
+  ]);
+  assert.equal(tplLex.codeOnly, "const t = `  \r\n${` ${1 +       2} `} `;\n");
 });
 
-test("tokenizeJsTs handles uninitialized var/let ASI regexes, non-BMP identifiers, and Unicode identifier escapes", () => {
-  const letAsi = tokenizeJsTs('export async function load() { let a\n/\'/.test("s"); const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.X }');
-  assert.equal(letAsi.hasLexAnomaly, false);
-  assert.equal(letAsi.tokens.filter((t) => t.type === "regex").length, 2);
-  assert.ok(letAsi.tokens.some((t) => t.type === "ident" && t.value === "import" && !t.isPropertyAccess));
+test("lexJsTs handles non-module fragments and broken syntax via fail-closed fallback without throwing or dropping comments", () => {
+  const fragment = "if (/a|b/.test(x)) { return true; } // trailing";
+  const fragLex = lexJsTs(fragment);
+  assert.equal(fragLex.codeNoComments.length, fragment.length);
+  assert.equal(fragLex.codeOnly.length, fragment.length);
+  assert.deepEqual(fragLex.comments, [{ line: 1, text: "// trailing", kind: "line" }]);
+  assert.equal(fragLex.codeOnly, "if (/   /.test(x)) { return true; }            ");
 
-  const varAsi = tokenizeJsTs('var a, b\n/\'/.test("s"); import "./dep.mjs";');
-  assert.equal(varAsi.hasLexAnomaly, false);
-  assert.equal(varAsi.tokens.filter((t) => t.type === "regex").length, 1);
-  assert.ok(varAsi.tokens.some((t) => t.type === "ident" && t.value === "import"));
-
-  const nonBmp = tokenizeJsTs('export async function load() { const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).X / 2 }');
-  assert.equal(nonBmp.hasLexAnomaly, false);
-  assert.equal(nonBmp.tokens.filter((t) => t.type === "regex").length, 0);
-  assert.equal(nonBmp.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 2);
-  assert.ok(nonBmp.tokens.some((t) => t.type === "ident" && t.value === "\u{10400}"));
-  assert.ok(nonBmp.tokens.some((t) => t.type === "ident" && t.value === "import"));
-
-  const escIdent = tokenizeJsTs('const \\u{10400} = 84; const v = \\u{10400} / 2;');
-  assert.equal(escIdent.hasLexAnomaly, false);
-  assert.equal(escIdent.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 1);
-
-  const escKeyword = tokenizeJsTs('im\\u0070ort "./dep.mjs";');
-  assert.equal(escKeyword.hasLexAnomaly, true);
-
-  for (const validEscapedNameSrc of [
-    "export const a = { \\u0064efault: 42 };",
-    "export const a = { x: 1, async *\\u0064efault() { return 1; } };",
-    "export const a = { get \\u0064efault() { return 1; } };",
-    "export class C { static \\u0064efault = 42; \\u0069f() { return 1; } }",
-    "export class C { a = (() => 1)()\n\\u0064efault = 42; }",
-    'import { \\u0064efault as d } from "./a.mjs"; export { d };',
-    "const x = 1; export { x as \\u0064efault };",
-    'export * as \\u0064efault from "./a.mjs";',
-    "interface I { \\u0064efault: number; }",
-  ]) {
-    assert.equal(
-      tokenizeJsTs(validEscapedNameSrc).hasLexAnomaly,
-      false,
-      `Valid IdentifierName must not trigger hasLexAnomaly: ${validEscapedNameSrc}`,
-    );
+  const brokenCases = [
+    ["const x = (1 + 2; // oxlint-disable no-console", [{ line: 1, text: "// oxlint-disable no-console", kind: "line" }]],
+    ["/* unclosed oxlint-disable", [{ line: 1, text: "/* unclosed oxlint-disable", kind: "block" }]],
+    ['const s = "unterminated\n// line comment\n/* block\ncomment */', [
+      { line: 2, text: "// line comment", kind: "line" },
+      { line: 3, text: "/* block\ncomment */", kind: "block" },
+    ]],
+    ["const t = `a${/* inner */ \"}\"}b`; const broken = (", [{ line: 1, text: "/* inner */", kind: "block" }]],
+    ["#!/usr/bin/env node\nconst x = (1 + // kept\n/* also */", [
+      { line: 2, text: "// kept", kind: "line" },
+      { line: 3, text: "/* also */", kind: "block" },
+    ]],
+    ["const r = /'/; // oxlint-disable-next-line no-unused-vars\nconst b = (;", [
+      { line: 1, text: "// oxlint-disable-next-line no-unused-vars", kind: "line" },
+    ]],
+    ["const r = /\"/; // kept-dq\nconst b = (;", [
+      { line: 1, text: "// kept-dq", kind: "line" },
+    ]],
+    ["const r = /`/; // kept-bt\n/* @wxtz-allow-swallow */\nconst b = (;", [
+      { line: 1, text: "// kept-bt", kind: "line" },
+      { line: 2, text: "/* @wxtz-allow-swallow */", kind: "block" },
+    ]],
+    ["#!/usr/bin/env node\nconst r = /\\/*/;\nfindWhere(ORDER_PACKAGES, {});\nreturn 1;", []],
+    ["const x = (; const r = /\\/\\//; const y = 1; // real", [
+      { line: 1, text: "// real", kind: "line" },
+    ]],
+    ["yield /`/;\n// oxlint-disable-next-line no-unused-vars\nconst y = 1; // `", [
+      { line: 2, text: "// oxlint-disable-next-line no-unused-vars", kind: "line" },
+      { line: 3, text: "// `", kind: "line" },
+    ]],
+    ["return 1; yield /`/;\n// oxlint-disable-next-line no-unused-vars\nconst y = 1; // `", [
+      { line: 2, text: "// oxlint-disable-next-line no-unused-vars", kind: "line" },
+      { line: 3, text: "// `", kind: "line" },
+    ]],
+    ["const el = <div>1</div>; const y = 2; // todo", [
+      { line: 1, text: "// todo", kind: "line" },
+    ]],
+    ["return <a>1</a>; const y = 2; // c", [
+      { line: 1, text: "// c", kind: "line" },
+    ]],
+  ];
+  for (const [src, expectedComments] of brokenCases) {
+    const res = lexJsTs(src);
+    assert.equal(res.codeNoComments.length, src.length, `codeNoComments length mismatch for: ${src}`);
+    assert.equal(res.codeOnly.length, src.length, `codeOnly length mismatch for: ${src}`);
+    assert.deepEqual(res.comments, expectedComments, `comments mismatch for: ${src}`);
   }
 
-  for (const invalidEscapedKeywordSrc of [
-    "const \\u0064efault = 42;",
-    "export const a = { \\u0064efault };",
-    "{ \\u0064efault: 42; }",
-    'import { d as \\u0064efault } from "./a.mjs";',
-    '\\u0069mport("./dep.mjs");',
-  ]) {
-    assert.equal(
-      tokenizeJsTs(invalidEscapedKeywordSrc).hasLexAnomaly,
-      true,
-      `Invalid escaped keyword must trigger hasLexAnomaly: ${invalidEscapedKeywordSrc}`,
-    );
-  }
+  const tplRegexFallback = lexJsTs("const x = (; const t = `a${/}/}b`; // real");
+  assert.deepEqual(tplRegexFallback.comments, [{ line: 1, text: "// real", kind: "line" }]);
+  assert.deepEqual(tplRegexFallback.templateBodies, [
+    { startLine: 1, raw: "a" },
+    { startLine: 1, raw: "b" },
+  ]);
+
+  const unclosedNlStr = lexJsTs('const x = "unclosed\nconst y = 1; // real');
+  assert.equal(unclosedNlStr.codeOnly, 'const x = "        \nconst y = 1;        ');
+  assert.deepEqual(unclosedNlStr.comments, [{ line: 2, text: "// real", kind: "line" }]);
 });
 
-test("decodeJsStringLiteral decodes ECMA-262 escapes and rejects invalid or interpolated literals", () => {
-  assert.equal(decodeJsStringLiteral('"missing\\u002dpkg"'), "missing-pkg");
-  assert.equal(decodeJsStringLiteral("'node\\u003afs'"), "node:fs");
-  assert.equal(decodeJsStringLiteral('"\\x2e/dep\\u002emjs"'), "./dep.mjs");
-  assert.equal(decodeJsStringLiteral('"\\u{10400}"'), "\u{10400}");
-  assert.equal(decodeJsStringLiteral('"../shared/\\\r\nindex.mjs"'), "../shared/index.mjs");
-  assert.equal(decodeJsStringLiteral("`a\r\nb`"), "a\nb");
-  assert.equal(decodeJsStringLiteral("`missing\\u002dpkg`"), "missing-pkg");
-  assert.equal(decodeJsStringLiteral("`a${x}b`"), null);
-  assert.equal(decodeJsStringLiteral('"\\01"'), null);
-  assert.equal(decodeJsStringLiteral('"\\8"'), null);
-  assert.equal(decodeJsStringLiteral('"bad\nstr"'), null);
+test("extractBalancedAligned and splitTopLevelCommasAligned ignore delimiters inside strings, regexes, and comments", () => {
+  const src = 'fn("a, ) b", /[,)]/g, { k: [1, 2] } /* , */)';
+  const { codeOnly, codeNoComments } = lexJsTs(src);
+  const bal = extractBalancedAligned(codeOnly, codeNoComments, src.indexOf("("), "(", ")");
+  assert.ok(bal);
+  assert.equal(bal.endIdx, src.length - 1);
+  const parts = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+  assert.deepEqual(
+    parts.map((p) => p.raw.trim()),
+    ['"a, ) b"', "/[,)]/g", "{ k: [1, 2] }"],
+  );
 });
 
 test("scanJsTsModuleSpecifiers extracts static, dynamic, parenthesized, spread, escaped, and require specifiers while ignoring strings and method names", () => {
