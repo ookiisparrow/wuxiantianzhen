@@ -193,7 +193,7 @@ function parseKuaidi100ApiEnvelope(raw: Record<string, unknown> | null, method: 
   if (!isPlainRecord(raw)) throw bad("结构非法");
   if (raw.result !== undefined && typeof raw.result !== "boolean") throw bad(" result 字段非法");
   const rcRaw = raw.returnCode;
-  if (rcRaw !== undefined && rcRaw !== null && typeof rcRaw !== "string" && (typeof rcRaw !== "number" || !Number.isFinite(rcRaw))) {
+  if (rcRaw !== undefined && typeof rcRaw !== "string" && (typeof rcRaw !== "number" || !Number.isFinite(rcRaw))) {
     throw bad(" returnCode 字段非法");
   }
   let data: Kuaidi100ApiEnvelope["data"];

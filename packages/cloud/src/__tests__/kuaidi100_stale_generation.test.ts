@@ -749,6 +749,7 @@ test("BP14-C6: createKuaidi100LogisticsPort rejects malformed result/returnCode/
   };
   for (const badBody of [
     { result: "true", returnCode: "200" },
+    { result: true, returnCode: null },
     { result: true, returnCode: { nested: 1 } },
     { result: true, returnCode: "200", data: "not-an-object" },
     { result: true, returnCode: "200", data: ["bad"] },

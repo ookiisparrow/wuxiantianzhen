@@ -379,7 +379,7 @@
       "profile": "standard",
       "allowNetGrowth": true,
       "netProdLines": 169,
-      "cloudBundleBytes": 999937,
+      "cloudBundleBytes": 999940,
       "dependsOn": [
         "BP14-C2",
         "BP14-C3"
@@ -406,7 +406,7 @@
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C6",
       "acceptanceSummary": "对应 D3A-06（workstationClient.js 在 deniedExactPaths 属 Territory C）：在 openApiDriver.ts:108 拒绝缺少 data 字段的信封，在 cloudHttpClient.ts:88 拒绝缺少 boolean ok 的 HTTP 200 JSON，在 webhooks/kuaidi100/httpRouteHandlers/server/egoScriptRunner/workstationClient 补齐窄化前运行时校验，并放宽 main.ts:227 CloudMainHandler 联合；严禁全局禁 as 强转。",
-      "note": "Hardened all 9 boundary files (+222/-53, netProdLines=169): openApiDriver rejects missing/undefined data (preserving explicit data:null ACKs); cloudHttpClient requires boolean ok and rejects contradictory ok:true on HTTP errors; webhooks.ts validates required & optional WxPayV3DecryptedTransaction fields without double cast; kuaidi100.ts parses postSignedForm and poll_subscribe envelopes via parseKuaidi100ApiEnvelope; main.ts adds CloudBaseKuaidi100WebhookEvent overload (keeping CloudBaseEvent first with param?/sign?:never), removes ApiResponse double cast, and validates RPC payload/tokens; workstationClient.js guards WS frame type, plain objects, and MODE_FROM_WS own keys; httpRouteHandlers.ts (1,037 lines <= 1,050 cap) & server.ts share typed parseWeaverAddressSyncAction, parseShareWeights, and parseDoudianListingDraftSpec; egoScriptRunner.ts validates strict base64, wraps JSON.parse errors, and accepts optional validate callback. Witness checks pass; dist/cloud/wxtz-api=999,937 B (smoke:cloud ok, coldStartMs=0.93)."
+      "note": "Hardened all 9 boundary files (+222/-53, netProdLines=169): openApiDriver rejects missing/undefined data (preserving explicit data:null ACKs); cloudHttpClient requires boolean ok and rejects contradictory ok:true on HTTP errors; webhooks.ts validates required & optional WxPayV3DecryptedTransaction fields without double cast; kuaidi100.ts parses postSignedForm and poll_subscribe envelopes via parseKuaidi100ApiEnvelope (and rejects returnCode:null instead of coercing to 200); main.ts adds CloudBaseKuaidi100WebhookEvent overload (keeping CloudBaseEvent first with param?/sign?:never), removes ApiResponse double cast, and validates RPC payload/tokens; workstationClient.js guards WS frame type, plain objects, and MODE_FROM_WS own keys; httpRouteHandlers.ts (1,037 lines <= 1,050 cap) & server.ts share typed parseWeaverAddressSyncAction, parseShareWeights, and parseDoudianListingDraftSpec; egoScriptRunner.ts validates strict base64, wraps JSON.parse errors, and accepts optional validate callback. Witness checks pass; dist/cloud/wxtz-api=999,940 B (smoke:cloud ok, coldStartMs=0.93)."
     },
     {
       "id": "BP14-C7",
