@@ -1045,7 +1045,26 @@ test("PR-01d: retired legacy CONFIG scan skips CONFIG, snapshot-gated cleanup & 
     assert.equal(dualNotifDone?.payload?.attempts, 2, "retired migration does not merge legacy CONFIG attempts=3");
     assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(dualSentCfgKey)))?.status, "sent");
 
-    // Once legacy pending flags are cleared, cleanup persists verified recovery snapshot, deletes legacy CONFIG docs, and disables legacy scan flag
+    // forceLegacyScan=true is also a no-op after migration retirement; cleanup still refuses while legacy CONFIG pending=true remains
+    configFindWhereCalls = 0;
+    db.findWhere = (async (col: any, filter: any, refine: any, opts: any) => {
+      if (col === COLLECTIONS.CONFIG) configFindWhereCalls += 1;
+      return origFindWhere(col, filter, refine, opts);
+    }) as typeof db.findWhere;
+    const forced = await drainAlertOutbox(db, T0 + 500, { forceLegacyScan: true });
+    db.findWhere = origFindWhere;
+    assert.equal(configFindWhereCalls, 0);
+    assert.equal(forced.migratedCount, 0);
+    const dryStillBlocked = await cleanupLegacyConfigAlertOutbox(db, T0 + 500, { dryRun: true });
+    assert.equal(dryStillBlocked.drained, false);
+    assert.deepEqual(dryStillBlocked.pendingConfigKeys.sort(), [dualKey, legacyOnlyKey].sort());
+    assert.equal(dryStillBlocked.pendingNotificationIds.length, 0);
+    await assert.rejects(
+      () => cleanupLegacyConfigAlertOutbox(db, T0 + 500),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+
+    // Per HD-D1-02 / HD-D3-04 (pre-launch, no live legacy docs), synthetic legacy pending flags are cleared explicitly before exercising snapshot/delete/restore
     await mergeSystemConfig(db, legacyOnlyKey, { pending: false }, T0 + 1000, undefined, "system_cron");
     await mergeSystemConfig(db, dualKey, { pending: false }, T0 + 1000, undefined, "system_cron");
     const cleaned = await cleanupLegacyConfigAlertOutbox(db, T0 + MINUTE_MS);

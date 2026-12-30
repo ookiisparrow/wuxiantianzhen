@@ -316,13 +316,13 @@
     },
     {
       "id": "BP14-A3",
-      "title": "退休 alertExit.ts 旧 CONFIG 迁移路径（实测 -3,723 B）并补构建遥测",
+      "title": "退休 alertExit.ts 旧 CONFIG 迁移路径（实测 -3,855 B）并补构建遥测",
       "mode": "required",
       "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
       "netProdLines": -96,
-      "cloudBundleBytes": 997753,
+      "cloudBundleBytes": 997815,
       "dependsOn": [
         "BP14-B2"
       ],
@@ -339,8 +339,8 @@
       "branch": "refactor/bp14-a3-retire-alert-exit-migration",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-A3",
-      "acceptanceSummary": "对应 D1-07（HD-D1-02 / HD-D3-04 已拍板：当前业务未实际运行，直接退休旧迁移）：删除 reconcileLegacyDoc + migrateLegacyConfigAlertOutbox 与调用点（实测 -102 行、云包 1,001,608 B -> 997,885 B，回收 3,723 B，距 990 KiB 余量升至 15.50 KiB），在 build-cloud.mjs 补 eagerColdStartBytes/glueBytes 遥测；严禁采用 splitting: false（已证伪仅省 1,267 B 且破 7-chunk 契约）。",
-      "note": "Removed MigrateLegacyAlertOutboxResult, reconcileLegacyDoc, migrateLegacyConfigAlertOutbox, their 3 call sites (cleanupLegacyConfigAlertOutbox/drainAlertOutbox/replayOrClearAlertOutboxDeadLetter), and orphaned private helpers (INTERNAL_KEYS/maxSentAtt/extractLegacyExtra). Added computeMetafileTelemetry() in scripts/build-cloud.mjs (+build-cloud.d.mts) returning eagerColdStartBytes=345730 and glueBytes=19431 (-12 B). netProdLines=-96 (alertExit.ts -127, build-cloud.mjs +29, build-cloud.d.mts +2). Cloud bundle 1,001,608 B -> 997,753 B (-3,855 B; headroom vs 990 KiB = 16,007 B / 15.63 KiB > 15 KiB brake). Kept splitting:true and all 7 lazy route chunks."
+      "acceptanceSummary": "对应 D1-07（HD-D1-02 / HD-D3-04 已拍板：当前业务未实际运行，直接退休旧迁移）：删除 reconcileLegacyDoc + migrateLegacyConfigAlertOutbox 与调用点（Spike 预估 -102 行、云包 1,001,608 B -> 997,885 B、回收 3,723 B、余量 15.50 KiB；最终实测见 note），在 build-cloud.mjs 补 eagerColdStartBytes/glueBytes 遥测；严禁采用 splitting: false（已证伪仅省 1,267 B 且破 7-chunk 契约）。",
+      "note": "Removed MigrateLegacyAlertOutboxResult, reconcileLegacyDoc, migrateLegacyConfigAlertOutbox, their 3 call sites (cleanupLegacyConfigAlertOutbox/drainAlertOutbox/replayOrClearAlertOutboxDeadLetter), and orphaned private helpers (INTERNAL_KEYS/maxSentAtt/extractLegacyExtra). Added computeMetafileTelemetry() in scripts/build-cloud.mjs (+build-cloud.d.mts). netProdLines=-96 (alertExit.ts -127, build-cloud.mjs +29, build-cloud.d.mts +2). On base c9837648: 1,001,608 B -> 997,753 B (-3,855 B; headroom vs 990 KiB = 16,007 B / 15.63 KiB; eagerColdStartBytes=345730, glueBytes=19431). After merging origin/main b37f6e2 (BP14-C3/BP14-C4): cloudBundleBytes=997,815 B (headroom 15,945 B / 15.57 KiB > 15 KiB brake; eagerColdStartBytes=345806, glueBytes=19398). Kept splitting:true and all 7 lazy route chunks."
     },
     {
       "id": "BP14-D2",

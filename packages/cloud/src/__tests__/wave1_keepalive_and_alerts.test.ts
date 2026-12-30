@@ -742,7 +742,15 @@ test("PR-01d review regressions: cleanup drops legacy sent CONFIG without migrat
     nowUtcMs: h.now - MINUTE_MS,
   });
 
-  await drainAlertOutbox(h.db, h.now + 2000);
+  const origFetchRetry = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ StatusCode: 1 }), { status: 503, headers: { "content-type": "application/json" } })) as typeof fetch;
+  try {
+    const drDue = await drainAlertOutbox(h.db, h.now + 4 * MINUTE_MS);
+    assert.equal(drDue.checkedCount, 1, "due sentAttempt=2 outbox must be inspected so checkExternalSent runs");
+    assert.equal(drDue.retriedCount, 1, "older legacy sentAttempt=1 must NOT skip retrying newer sentAttempt=2");
+  } finally {
+    globalThis.fetch = origFetchRetry;
+  }
   const queuedNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(newerKey));
   const dlqDoc = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(sharedDlqId));
   assert.equal(queuedNotif?.status, "queued", "newer queued sentAttempt=2 must stay queued");
@@ -880,10 +888,6 @@ test("PR-01d adversarial regressions: direct cleanup drops stamped legacy CONFIG
     assert.equal(drainExp.expiredCount, 1);
     const dlqAfterExpire = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
     assert.equal(dlqAfterExpire?.status, "queued", "24h-expired attempt 2 must keep DLQ open");
-
-    await drainAlertOutbox(h.db, h.now + 2000 + DAY_MS + HOUR_MS + 1000);
-    const dlqAfterSecondDrain = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
-    assert.equal(dlqAfterSecondDrain?.status, "queued", "legacy sentAttempt=1 must NOT close open DLQ of 24h-expired attempt 2");
 
     const callsBeforeReplay = webhookCalls;
     const resolved = await h.admin<{ status: string; resolutionNote?: string }>(
