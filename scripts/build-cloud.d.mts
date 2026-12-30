@@ -23,6 +23,8 @@ export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
   maxBytes: number;
   headroomBytes: number;
   headroomKb: number;
+  eagerColdStartBytes: number;
+  glueBytes: number;
   coldStartMs: number;
   routeChunks: string[];
   prunedFiles: string[];

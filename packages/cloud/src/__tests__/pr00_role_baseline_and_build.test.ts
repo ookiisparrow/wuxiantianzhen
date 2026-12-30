@@ -746,6 +746,14 @@ test("PR-00 build & smoke: esbuild cloud bundle stays under 990 KiB, cold-starts
     assert.equal(bundle.maxBytes, maxBytes);
     assert.ok(bundle.totalBytes <= 990 * 1024, `totalBytes ${bundle.totalBytes} exceeded 990 KiB`);
     assert.equal(bundle.headroomBytes, maxBytes - bundle.totalBytes);
+    assert.ok(
+      Number.isSafeInteger(bundle.eagerColdStartBytes) && bundle.eagerColdStartBytes > 0 && bundle.eagerColdStartBytes < bundle.totalBytes,
+      `unexpected eagerColdStartBytes ${bundle.eagerColdStartBytes} vs totalBytes ${bundle.totalBytes}`,
+    );
+    assert.ok(
+      Number.isSafeInteger(bundle.glueBytes) && bundle.glueBytes >= 0 && bundle.glueBytes < bundle.totalBytes,
+      `unexpected glueBytes ${bundle.glueBytes} vs totalBytes ${bundle.totalBytes}`,
+    );
 
     const sumDirBytes = bundle.dirBreakdown.reduce((acc: number, row: { bytes: number }) => acc + row.bytes, 0);
     assert.equal(sumDirBytes, bundle.totalBytes);

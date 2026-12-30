@@ -26,11 +26,6 @@ const C = COLLECTIONS.CONFIG, N = COLLECTIONS.NOTIFICATIONS, SNAP_SCENE = ALERT_
 const WEBHOOK_FAILED = "WEBHOOK_SEND_FAILED", WEBHOOK_UNCFG = "WEBHOOK_NOT_CONFIGURED";
 const ALERT_WH_KIND = "alert_webhook", VERIFIED_TERM = "verified_terminal";
 const migMark = (outboxId: NotificationId, now: number) => ({ migratedToNotificationId: outboxId, migratedAt: now, retryClaimedAt: 0 });
-const INTERNAL_KEYS = new Set([
-  "alertOutbox", "eventKey", "dedupKey", "legacyConfigKey", "sent", "pending", "sentAt", "channel", "kind", "payload",
-  "attempts", "firstFailedAt", "lastAttemptAt", "nextRetryAt", "retryClaimedAt", "lastError", "dlqId", "expired",
-  "expiredAt", "clearedAt", "clearedBy", "clearNote", "resolvedBy", "migratedToNotificationId", "migratedAt", "mergedIntoNotificationId",
-]);
 
 const isObj = (v: unknown): v is Rec => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const isValidSnap = (d: NotificationDoc | null | undefined): d is NotificationDoc =>
@@ -179,7 +174,6 @@ async function dispatchToChannels(db: DbAdapter, input: AlertWebhookPayloadInput
 
 const resolveDlqIfOpen = (db: DbAdapter, dlqId: string, nowUtcMs: number, detail: string) =>
   settleVerifiedDeadLetter(db, { id: dlqId, resolvedBy: "system_cron", detail, nowUtcMs });
-const maxSentAtt = (a?: number, b?: number) => (a !== undefined || b !== undefined ? Math.max(a ?? 0, b ?? 0) : undefined);
 const writeLegacyState = (db: DbAdapter, legacyScanDisabled: boolean, now: number, extra: Rec) =>
   putSnap(db, ALERT_OUTBOX_LEGACY_STATE_DOC_ID, { legacyScanDisabled, ...extra }, now);
 
@@ -201,12 +195,6 @@ const isCfgDeliveredAt = (doc: SystemConfigDoc | null | undefined, next?: number
   Boolean(doc) && isDeliveredAt(cfgSentFlag(doc), finN(cv<unknown>(doc, "sentAttempt", 0)) ?? 0, next);
 const isNotifDeliveredAt = (doc: NotificationDoc | null | undefined, next?: number) =>
   Boolean(doc) && isDeliveredAt(isNotifDelivered(doc), finN(plOf(doc).sentAttempt) ?? 0, next);
-
-function extractLegacyExtra(doc: SystemConfigDoc): Rec {
-  const out: Rec = {};
-  for (const [k, v] of Object.entries(extractConfigPayload(doc))) if (!INTERNAL_KEYS.has(k) && v !== undefined) out[k] = v;
-  return out;
-}
 
 async function upsertNotif(db: DbAdapter, id: NotificationId, scene: string, now: number, createdAt: number, status: "queued" | "sent", patch: Rec, warnSub: string) {
   if ((await patchNotifAtomic(db, id, now, () => true, () => ({ status, patch }))).updated) return;
@@ -355,111 +343,6 @@ export async function sendOperatorAlert(params: SendOperatorAlertParams): Promis
   return { active: true, sent: false, deduped: false, ...(persist ? { queuedForRetry: true } : {}), dlqId, error: reason };
 }
 
-export interface MigrateLegacyAlertOutboxResult { scannedCount: number; migratedCount: number; reconciledDualCount: number; alreadySentSettledCount: number; skippedCount: number; }
-
-async function reconcileLegacyDoc(db: DbAdapter, doc: SystemConfigDoc, now: number, skipResolveDlq = false): Promise<"migrated" | "reconciled_dual" | "settled_sent" | "skipped"> {
-  const eventKey = doc._id, outboxId = alertOutboxDocId(eventKey), cfgDedup = cfgStr(doc, "dedupKey") || eventKey;
-  const cfgSent = cfgSentFlag(doc), cfgPending = cfgBool(doc, "pending");
-  const cfgSentAtt = finN(cv<unknown>(doc, "sentAttempt", undefined)), cfgDlqId = cfgStr(doc, "dlqId") || `dlq_${eventKey}`;
-
-  const [exNotif, altNotif, claimDoc, evClaim] = await Promise.all([
-    db.get<NotificationDoc>(N, outboxId),
-    cfgDedup !== eventKey ? db.get<NotificationDoc>(N, alertOutboxDocId(cfgDedup)) : Promise.resolve(null),
-    db.get<NotificationDoc>(N, alertClaimDocId(cfgDedup)),
-    cfgDedup !== eventKey ? db.get<NotificationDoc>(N, alertClaimDocId(eventKey)) : Promise.resolve(null),
-  ]);
-  const migCfg = (patch: Rec) => mergeCronCfg(db, eventKey, { ...patch, ...migMark(outboxId, now) }, now);
-  const patchAltQueued = (patch: Rec, warnSub: string) =>
-    altNotif?.status === "queued" ? upsertOutbox(db, altNotif._id, now, altNotif.createdAt, "sent", { ...patch, mergedIntoNotificationId: outboxId }, warnSub) : undefined;
-
-  if (cfgSent || isNotifDelivered(exNotif) || isNotifDelivered(altNotif) || claimDoc?.status === "sent" || evClaim?.status === "sent") {
-    const channel = cfgStr(doc, "channel") || tStr(exNotif?.payload?.channel) || tStr(claimDoc?.payload?.channel) || "primary";
-    const sentAt = cfgPos(doc, "sentAt") || posN(exNotif?.payload?.sentAt) || posN(claimDoc?.payload?.sentAt) || now;
-    const nAtt = finN(exNotif?.payload?.sentAttempt);
-    const newerAttemptUndelivered = Boolean(exNotif && !isNotifDelivered(exNotif) && cfgSent && nAtt !== undefined && (cfgSentAtt ?? 0) < nAtt);
-    const donePatch = deliveredPatch(sentAt, channel);
-    if (!exNotif) {
-      const storedPayload = parseStoredAlertWebhookPayload(cv<unknown>(doc, "payload", null));
-      await upsertOutbox(db, outboxId, now, cfgPos(doc, "firstFailedAt") || doc.updatedAt || sentAt, "sent", {
-        ...extractLegacyExtra(doc), ...outboxHdr(eventKey, cfgDedup, eventKey),
-        kind: cfgStr(doc, "kind") || storedPayload?.kind || ALERT_WH_KIND, ...(storedPayload ? { payload: storedPayload } : {}),
-        attempts: cfgInt(doc, "attempts") || 1, lastAttemptAt: cfgPos(doc, "lastAttemptAt") || sentAt,
-        ...(cfgSentAtt !== undefined ? { sentAttempt: cfgSentAtt } : {}), dlqId: cfgDlqId, ...donePatch,
-      }, "migrateSentMaterializeMissed");
-    } else if (exNotif.status === "queued" && !newerAttemptUndelivered) {
-      const mergedSentAtt = maxSentAtt(cfgSentAtt, nAtt);
-      await upsertOutbox(db, outboxId, now, exNotif.createdAt, "sent", { ...donePatch, ...(mergedSentAtt !== undefined ? { sentAttempt: mergedSentAtt } : {}), legacyConfigKey: eventKey }, "migrateSettleMissed");
-    }
-    if (!newerAttemptUndelivered) await patchAltQueued(donePatch, "migrateAltSettleMissed");
-    if (cfgPending || !cfgStr(doc, "migratedToNotificationId")) await migCfg(donePatch);
-    if (!newerAttemptUndelivered && !skipResolveDlq) await resolveDlqIfOpen(db, cfgDlqId, now, deliveredDetail(channel, "already "));
-    return "settled_sent";
-  }
-
-  if (!cfgPending) return "skipped";
-  const storedPayload = parseStoredAlertWebhookPayload(cv<unknown>(doc, "payload", null));
-  if (!storedPayload && !exNotif) return "skipped";
-
-  const cfgAtt = cfgInt(doc, "attempts"), cfgFirst = cfgPos(doc, "firstFailedAt", doc.updatedAt || now);
-  const cfgLast = cfgPos(doc, "lastAttemptAt"), cfgNext = cfgPos(doc, "nextRetryAt", cfgLast > 0 ? cfgLast + computeAlertBackoffMs(Math.max(1, cfgAtt)) : 0);
-  const cfgClaimed = cfgPos(doc, "retryClaimedAt"), cfgErr = cfgStr(doc, "lastError") || null;
-  const extra = extractLegacyExtra(doc), altPl = plOf(altNotif);
-
-  const mergePayload = (pl: Rec, createdAt = 0): Rec => {
-    const sa = maxSentAtt(finN(pl.sentAttempt), cfgSentAtt);
-    const maxPos = (k: string, cfgVal: number) => Math.max(posN(pl[k]), cfgVal, posN(altPl[k]));
-    return {
-      ...extra, ...pl, ...outboxHdr(eventKey, tStr(pl.dedupKey) || cfgDedup, eventKey), sent: false, pending: true,
-      kind: tStr(pl.kind) || storedPayload?.kind || ALERT_WH_KIND, payload: parseStoredAlertWebhookPayload(pl.payload) ?? storedPayload,
-      attempts: Math.max(nnInt(pl.attempts), cfgAtt, nnInt(altPl.attempts)),
-      firstFailedAt: minPos(posN(pl.firstFailedAt), cfgFirst, posN(altPl.firstFailedAt), createdAt) || now,
-      lastAttemptAt: maxPos("lastAttemptAt", cfgLast),
-      nextRetryAt: maxPos("nextRetryAt", cfgNext),
-      retryClaimedAt: maxPos("retryClaimedAt", cfgClaimed),
-      lastError: tStr(pl.lastError) || cfgErr || (tStr(altPl.lastError) || null),
-      dlqId: tStr(pl.dlqId) || cfgDlqId, ...(sa !== undefined ? { sentAttempt: sa } : {}),
-    };
-  };
-
-  const finishLegacy = async () => {
-    await patchAltQueued({ pending: false, retryClaimedAt: 0 }, "migrateAltCloseMissed");
-    await migCfg({ pending: false });
-  };
-
-  if (exNotif) {
-    if (exNotif.status === "sent") {
-      const ep = plOf(exNotif);
-      await migCfg({
-        pending: false, ...(ep.expired === true ? { expired: true, expiredAt: posN(ep.expiredAt, now) } : {}),
-        ...(posN(ep.clearedAt) > 0 ? { clearedAt: posN(ep.clearedAt) } : {}),
-      });
-      return "reconciled_dual";
-    }
-    const upd = await patchNotifAtomic(db, outboxId, now, (c) => c.status === "queued", (c) => ({ patch: mergePayload(plOf(c), c.createdAt) }));
-    if (!upd.updated) return reconcileLegacyDoc(db, doc, now, skipResolveDlq);
-    await finishLegacy();
-    return "reconciled_dual";
-  }
-
-  if (!(await db.insert<NotificationDoc>(N, mkNotif(outboxId, ALERT_OUTBOX_SCENE, "queued", mergePayload({}), cfgFirst || now, now))).inserted) {
-    return reconcileLegacyDoc(db, doc, now, skipResolveDlq);
-  }
-  await finishLegacy();
-  return "migrated";
-}
-
-export async function migrateLegacyConfigAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise<MigrateLegacyAlertOutboxResult> {
-  const allLegacyDocs = await db.findWhere<SystemConfigDoc>(C, {}, isAnyLegacyCfg);
-  const legacyDocs: SystemConfigDoc[] = [];
-  for (const doc of allLegacyDocs) {
-    if (cfgBool(doc, "pending") || !cfgStr(doc, "migratedToNotificationId")) legacyDocs.push(doc);
-    else if (cfgSentFlag(doc) && !(await db.get<NotificationDoc>(N, alertOutboxDocId(doc._id)))) legacyDocs.push(doc);
-  }
-  const counts = { migrated: 0, reconciled_dual: 0, settled_sent: 0, skipped: 0 };
-  for (const doc of legacyDocs) counts[await reconcileLegacyDoc(db, doc, nowUtcMs)]++;
-  return { scannedCount: legacyDocs.length, migratedCount: counts.migrated, reconciledDualCount: counts.reconciled_dual, alreadySentSettledCount: counts.settled_sent, skippedCount: counts.skipped };
-}
-
 export interface CleanupLegacyAlertOutboxResult { drained: boolean; snapshotId: NotificationId; deletedKeys: string[]; retainedCount: number; pendingConfigKeys: string[]; pendingNotificationIds: string[]; }
 
 export async function cleanupLegacyConfigAlertOutbox(db: DbAdapter, nowUtcMs: number, opts: { dryRun?: boolean } = {}): Promise<CleanupLegacyAlertOutboxResult> {
@@ -480,7 +363,6 @@ export async function cleanupLegacyConfigAlertOutbox(db: DbAdapter, nowUtcMs: nu
   }
   if (opts.dryRun) return mkCleanup(true, legacyDocs.map((d) => d._id), 0);
 
-  await migrateLegacyConfigAlertOutbox(db, nowUtcMs);
   const docs = legacyDocs.map((d) => ({ _id: d._id, value: extractConfigPayload(d), ...(d.updatedBy ? { updatedBy: d.updatedBy } : {}), updatedAt: d.updatedAt }));
   await putSnap(db, snapshotId, { snapshotVersion: 1, capturedAt: nowUtcMs, docCount: docs.length, legacyKeys: docs.map((d) => d._id), docs }, nowUtcMs);
   const verified = await db.get<NotificationDoc>(N, snapshotId);
@@ -524,12 +406,6 @@ const isNotifDue = (doc: NotificationDoc, now: number) => {
 export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number, opts: { maxDurationMs?: number; concurrency?: number; forceLegacyScan?: boolean } = {}): Promise<DrainAlertOutboxResult> {
   const res: DrainAlertOutboxResult = { checkedCount: 0, retriedCount: 0, deliveredCount: 0, stillPendingCount: 0, expiredCount: 0, backoffSkippedCount: 0, migratedCount: 0, errors: [] };
   const deadline = Date.now() + Math.max(1_000, opts.maxDurationMs ?? 35_000), concurrency = Math.max(1, Math.min(8, Math.floor(opts.concurrency ?? 4)));
-
-  const state = await db.get<NotificationDoc>(N, ALERT_OUTBOX_LEGACY_STATE_DOC_ID);
-  if (opts.forceLegacyScan || state?.payload?.legacyScanDisabled !== true) {
-    const mig = await migrateLegacyConfigAlertOutbox(db, nowUtcMs);
-    res.migratedCount = mig.migratedCount + mig.reconciledDualCount;
-  }
 
   const docs = await findQueuedOutbox(db, (d) => isNotifDue(d, nowUtcMs), 100);
   await runBounded(docs, concurrency, async (doc) => {
@@ -592,9 +468,6 @@ export async function replayOrClearAlertOutboxDeadLetter(
 ): Promise<DeadLetterResolveOutcome> {
   const now = p.nowUtcMs;
   const keys = new Set<string>([tStr(p.payload?.dedupKey), tStr(p.payload?.eventKey), tStr(p.payload?.legacyConfigKey), tStr(p.targetId), tStr(p.operation), p.dlqId.startsWith("dlq_") ? p.dlqId.slice(4) : ""].filter(Boolean));
-  for (const cfgDoc of await Promise.all([...keys].map((k) => db.get<SystemConfigDoc>(C, k)))) {
-    if (cfgDoc && isAnyLegacyCfg(cfgDoc)) await reconcileLegacyDoc(db, cfgDoc, now, true);
-  }
   const [pointDocs, indexedDocs] = await Promise.all([
     Promise.all([...keys].map((k) => db.get<NotificationDoc>(N, alertOutboxDocId(k)))),
     findQueuedOutbox(db, (d) => {

@@ -208,6 +208,32 @@ function computeDirBreakdown(outDir) {
   return { totalBytes, dirBreakdown };
 }
 
+function computeMetafileTelemetry(metafile) {
+  const outputs = metafile?.outputs ?? {};
+  let totalMetaOutputBytes = 0;
+  let totalMetaInputBytes = 0;
+  for (const out of Object.values(outputs)) {
+    totalMetaOutputBytes += out.bytes ?? 0;
+    for (const info of Object.values(out.inputs ?? {})) {
+      totalMetaInputBytes += info?.bytesInOutput ?? 0;
+    }
+  }
+  const entryKey = Object.keys(outputs).find((k) => Boolean(outputs[k]?.entryPoint));
+  const eagerSeen = new Set();
+  const stack = entryKey ? [entryKey] : [];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (eagerSeen.has(cur) || !outputs[cur]) continue;
+    eagerSeen.add(cur);
+    for (const imp of outputs[cur].imports ?? []) {
+      if (!imp.external && imp.kind === "import-statement" && outputs[imp.path]) stack.push(imp.path);
+    }
+  }
+  let eagerColdStartBytes = 0;
+  for (const key of eagerSeen) eagerColdStartBytes += outputs[key].bytes ?? 0;
+  return { eagerColdStartBytes, glueBytes: totalMetaOutputBytes - totalMetaInputBytes };
+}
+
 export function buildCloudArtifact(opts = {}) {
   const outDir = opts.outDir ? path.resolve(opts.outDir) : OUT_DIR;
   const entryPoint = opts.entryFile ? path.resolve(opts.entryFile) : path.join(ROOT, "packages/cloud/src/cloudEntry.ts");
@@ -281,6 +307,7 @@ exports.main = async function main(event, context) { return (await loadEntry()).
   }, null, 2) + "\n", "utf8");
 
   const { totalBytes, dirBreakdown } = computeDirBreakdown(outDir);
+  const { eagerColdStartBytes, glueBytes } = computeMetafileTelemetry(result.metafile);
   const maxBytes = Math.floor(1.5 * 1024 * 1024);
   if (totalBytes > maxBytes) throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds 1.5 MB limit (${maxBytes} bytes)`);
   const headroomBytes = maxBytes - totalBytes;
@@ -301,6 +328,8 @@ exports.main = async function main(event, context) { return (await loadEntry()).
     maxBytes,
     headroomBytes,
     headroomKb: Number((headroomBytes / 1024).toFixed(2)),
+    eagerColdStartBytes,
+    glueBytes,
     coldStartMs: probeResult.coldMs,
     collections: probeResult.data.collections,
     routeChunks: chunkFiles.sort(),
