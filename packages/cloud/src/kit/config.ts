@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, asNotificationId, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type NotificationDoc, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
-import type { DbAdapter, TxDbAdapter } from "./db.ts";
+import { isRetryableTxConflictError, type DbAdapter, type TxDbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
 export interface WarehouseAddressValue {
@@ -444,14 +444,43 @@ async function recordBlastDeadLetterAndAlert(
   const safeTarget = (p.dedupKey ?? `${p.channel}_${p.window}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
   const dlqId = asNotificationId(`dlq_${p.channel}_outbound_blast_breaker_${safeTarget}`);
   const meta = { channel: p.channel, window: p.window, metric: p.metric, limit: p.limit, current: p.current, requestedAmountFen: p.reqAmt };
+  const basePayload = { service: p.channel, operation: "outbound_blast_breaker", targetId: p.dedupKey ?? `${p.channel}_${p.window}`, errorMessage: p.msg.slice(0, 500), meta };
   try {
-    const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dlqId);
-    const basePayload = { service: p.channel, operation: "outbound_blast_breaker", targetId: p.dedupKey ?? `${p.channel}_${p.window}`, errorMessage: p.msg.slice(0, 500), meta };
-    if (existing && existing.scene === "dlq_external_call") {
-      const retryCount = (typeof existing.payload?.retryCount === "number" ? existing.payload.retryCount : 1) + 1;
-      await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { ...existing, status: "queued", payload: { ...(existing.payload ?? {}), ...basePayload, retryCount }, updatedAt: p.now });
-    } else {
-      await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: dlqId, userId: "usr_admin", channel: "system_alert", scene: "dlq_external_call", status: "queued", payload: { ...basePayload, retryCount: 1 }, createdAt: p.now, updatedAt: p.now });
+    let persisted = false;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let upd: { updated: boolean; doc: NotificationDoc | null };
+      try {
+        upd = await db.atomicUpdate<NotificationDoc>(
+          COLLECTIONS.NOTIFICATIONS,
+          dlqId,
+          (cur) => cur.scene === "dlq_external_call",
+          (cur) => {
+            const rawRetry = cur.payload?.retryCount;
+            const nextRetry = typeof rawRetry === "number" && Number.isSafeInteger(rawRetry) && rawRetry >= 1
+              ? (rawRetry < Number.MAX_SAFE_INTEGER ? rawRetry + 1 : Number.MAX_SAFE_INTEGER)
+              : 2;
+            return { ...cur, status: "queued", payload: { ...(cur.payload ?? {}), ...basePayload, retryCount: nextRetry }, updatedAt: p.now };
+          },
+        );
+      } catch (auErr: unknown) {
+        if (attempt < 7 && ((auErr instanceof AppError && auErr.code === ERROR_CODES.CAS_CONFLICT) || isRetryableTxConflictError(auErr))) {
+          continue;
+        }
+        throw auErr;
+      }
+      if (upd.updated) { persisted = true; break; }
+      if (upd.doc) {
+        console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "outboundBlast.recordDlqSceneMismatch", channel: p.channel, dlqId, actualScene: upd.doc.scene }));
+        persisted = true;
+        break;
+      }
+      if ((await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: dlqId, userId: "usr_admin", channel: "system_alert", scene: "dlq_external_call", status: "queued", payload: { ...basePayload, retryCount: 1 }, createdAt: p.now, updatedAt: p.now })).inserted) {
+        persisted = true;
+        break;
+      }
+    }
+    if (!persisted) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `出站熔断死信 ${dlqId} 并发更新重试耗尽`, { channel: p.channel, dlqId });
     }
   } catch (dlqErr: unknown) {
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", action: "outboundBlast.recordDlqFailed", channel: p.channel, message: dlqErr instanceof Error ? dlqErr.message : String(dlqErr) }));

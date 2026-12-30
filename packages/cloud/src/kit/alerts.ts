@@ -74,22 +74,21 @@ export async function ensureIdempotentAlertTicket(
   return false;
 }
 export async function sendDedupAdminUrgentSms(
-  db: DbReadWrite,
+  db: DbAdapter,
   p: {
     dedupId: string; scene: string; payload: Record<string, unknown>; phone: string;
     templateCode: string; smsParams: Record<string, string>; notifyPort: Pick<NotificationPort, "sendUrgentSms">; nowUtcMs: number;
   },
 ): Promise<boolean> {
+  if (db.isTransaction) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "事务内禁止发送管理员紧急短信，请在事务提交后调用 sendDedupAdminUrgentSms", { dedupId: p.dedupId, scene: p.scene });
+  }
   const dedupNotifId = asNotificationId(p.dedupId);
   if (!(await insertAdminNotice(db, dedupNotifId, "sms", p.scene, "queued", p.payload, p.nowUtcMs)).inserted) return false;
   try {
     const sendSms = () => p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams });
-    let budgetConsumed = false;
-    if (!db.isTransaction) {
-      await consumeOutboundBlastBudget(db as DbAdapter, { channel: "urgent_sms", dedupKey: p.dedupId, nowUtcMs: p.nowUtcMs });
-      budgetConsumed = true;
-    }
-    const res = budgetConsumed ? await runWithOutboundBlastChecked("urgent_sms", sendSms) : await sendSms();
+    await consumeOutboundBlastBudget(db, { channel: "urgent_sms", dedupKey: p.dedupId, nowUtcMs: p.nowUtcMs });
+    const res = await runWithOutboundBlastChecked("urgent_sms", sendSms);
     if (res.delivered !== false) {
       const upd = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dedupNotifId, () => true, (n) => ({
         ...n, status: "sent", payload: { ...(n.payload ?? {}), messageId: res.messageId }, updatedAt: p.nowUtcMs,
