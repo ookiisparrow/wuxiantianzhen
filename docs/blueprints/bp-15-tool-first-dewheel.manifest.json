@@ -1,0 +1,136 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-15-tool-first-dewheel",
+  "docPath": "docs/15-工具优先与手写解析器清退蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 5,
+    "maxWallSeconds": 18000,
+    "maxTotalTokens": 160000000
+  },
+  "cards": [
+    {
+      "id": "BP15-01",
+      "title": "js-lexer 退役手写词法状态机与零调用死导出并收口至 oxc-parser",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": [],
+      "touchPaths": [
+        "scripts/audit/js-lexer.mjs"
+      ],
+      "referenceFiles": [
+        "scripts/audit/ratchet.mjs",
+        "scripts/audit/suppression-guard.mjs",
+        "packages/workstation/src/__tests__/architecture-guards.test.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/js_lexer.test.mjs",
+        "scripts/audit/__tests__/js_lexer_lineterminator.test.mjs",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/workstation/src/__tests__/architecture-guards.test.ts",
+        "packages/admin/src/__tests__/adminAndClients.test.ts",
+        "packages/shared/src/__tests__/business_clock_guard.test.ts"
+      ],
+      "branch": "refactor/bp15-01-oxc-js-lexer",
+      "requiresHumanGate": false,
+      "specRef": "docs/15-工具优先与手写解析器清退蓝图.md §3 BP15-01",
+      "acceptanceSummary": "退役 scripts/audit/js-lexer.mjs 约 900 行手写词法状态机与 5 个零调用死导出（tokenizeJsTs、compactJsWhitespace、decodeJsStringLiteral、findMatchingTokenDelim、unwrapParenTokens），改用已装 oxc-parser parseSync 实现 lexJsTs(src) 返回 { codeNoComments, codeOnly, comments, templateBodies }。必守围栏：(1) 保持 js-lexer.mjs 单文件自包含（bypass-range-p0.mjs:432 与 cli_verify_workflow.test.ts:765 会单独拷贝）；(2) 禁改 correct_phase2_guards.test.ts:467,488 历史反例字符串；(3) 严格保持 codeNoComments/codeOnly 与 src 的 1:1 UTF-16 下标对齐（保留 \\n/\\r/U+2028/U+2029，顶层 #! shebang 不计入 comments，comments 结构 { line, text, kind }，正则在 codeOnly 抹为空格保留首尾 /，模板按 TemplateElement 记 templateBodies 并在 codeOnly 保留反引号、${ } 与内部表达式，嵌套模板递归生效）；(4) 当 parseSync 有 errors 时（含 tpl.raw 非模块片段与坏语法防绕过探针）先尝试包裹异步函数或降级到极简（~50 行）注释/引号/反引号字符扫描兜底，绝不抛异常且绝不漏吐 // 与 /* */ 注释；(5) 更新 js_lexer.test.mjs 与 js_lexer_lineterminator.test.mjs 移除死导出测试并强化对齐与兜底测试，全量 14 道 verify 与 bypass-range 全绿。"
+    },
+    {
+      "id": "BP15-02",
+      "title": "sync-shared-browser 退役手写作用域分析器并改用无 DOM 污染 oxlint no-undef",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP15-01"
+      ],
+      "touchPaths": [
+        "scripts/sync-shared-browser.mjs"
+      ],
+      "referenceFiles": [
+        ".oxlintrc.json"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/sync_shared_browser_ast.test.mjs",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts"
+      ],
+      "branch": "refactor/bp15-02-oxlint-unbound-check",
+      "requiresHumanGate": false,
+      "specRef": "docs/15-工具优先与手写解析器清退蓝图.md §3 BP15-02",
+      "acceptanceSummary": "退役 scripts/sync-shared-browser.mjs 中 170 行手写作用域分析器（findUnboundIdentifiers、collectBlockBindings、collectVarDecls、isVarScopeBoundary），改用本地已装 oxlint --no-ignore（仅开 \"no-undef\": \"error\"）在单个临时目录内一次性批量校验全部 5 份内存态生成产物（adminJs、adminCsvJs、inPageBody、剥离 TS 后的 mpWeaver/mpBuyer sharedPrimitives），并将入口 --check 切换为 node:util parseArgs({ strict: true, allowPositionals: false })。必守围栏：(1) 严禁开启 \"env\": { \"browser\": true }，必须设 \"env\": { \"builtin\": false } 并按 overrides 精确白名单 BROWSER_GLOBALS 与 MP_GLOBALS（加 wx）为 \"readonly\"，确保 window/document/localStorage 被拦；(2) 单次子进程批量校验不退化耗时；(3) 定位 oxlint 先查 path.join(ROOT, \"node_modules/.bin/oxlint\")，缺失时通过 fs.realpathSync(path.join(ROOT, \"scripts/audit/js-lexer.mjs\")) 向上解析兼容软链沙盒；(4) 更新 sync_shared_browser_ast.test.mjs 为行为级测试（含注入未定义标识符与小程序注入 window.location/document 必抛错），且 7 份正式生成产物字节级零变化（sync-shared-browser.mjs --check 全绿）。"
+    },
+    {
+      "id": "BP15-03",
+      "title": "planner.py 退役粗暴正则删注释与抠 import，统一复用 scanJsTsModuleSpecifiers",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP15-01"
+      ],
+      "touchPaths": [
+        "scripts/blueprint/planner.py"
+      ],
+      "referenceFiles": [
+        "scripts/audit/js-lexer.mjs",
+        "scripts/stitch-intake-insights.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/blueprint/test_planner.py",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs"
+      ],
+      "branch": "refactor/bp15-03-planner-ast-specifiers",
+      "requiresHumanGate": false,
+      "specRef": "docs/15-工具优先与手写解析器清退蓝图.md §3 BP15-03",
+      "acceptanceSummary": "退役 scripts/blueprint/planner.py 中 PR #291 迁入残留的 _strip_js_comments_rough 与 JS_IMPORT_SPEC_RE 手写正则，改为在 discover_formal_model_coverage 需要展开传递依赖（queue and prefixes 非空）时，通过 Path(__file__).resolve().parents[1] / \"with-node.sh\" 批量调用同仓 Path(__file__).resolve().parents[1] / \"audit\" / \"js-lexer.mjs\" 的 scanJsTsModuleSpecifiers(src, { includeRequire: true, includeTypeOnly: true })。必守围栏：(1) 用 Path(__file__).resolve() 定位 with-node.sh 与 js-lexer.mjs（非传入的 repo_root），兼容 test_planner.py 临时目录 tmp_root；(2) 按波/批量送入单个 Node 子进程避免逐文件冷启动，保持 test:blueprint 秒级完成；(3) 在 test_planner.py 新增回归单测覆盖行内含 \"https://example.com/api\" 后的 import、多行 import、转义说明符准确识别以及字符串字面量内伪造 \"from './fake.ts'\" 不误判。"
+    },
+    {
+      "id": "BP15-04",
+      "title": "8 个门禁与运维 CLI 脚本参数解析统一收口至原生 node:util parseArgs",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": [
+        "BP15-02",
+        "BP15-03"
+      ],
+      "touchPaths": [
+        "scripts/stitch-intake-insights.mjs",
+        "scripts/audit/bypass-range.mjs",
+        "scripts/bootstrap-cloud-dev.mjs",
+        "scripts/check-pr-metadata.mjs",
+        "scripts/audit/suppression-guard.mjs",
+        "scripts/doctor.mjs",
+        "scripts/pre-push-guard.mjs",
+        "scripts/preview-html.mjs"
+      ],
+      "referenceFiles": [
+        "scripts/guard-env.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/audit/__tests__/js_lexer.test.mjs",
+        "scripts/audit/__tests__/cloud_dev_bootstrap.test.mjs",
+        "scripts/audit/__tests__/check_pr_metadata.test.mjs",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs"
+      ],
+      "branch": "refactor/bp15-04-cli-util-parseargs",
+      "requiresHumanGate": false,
+      "specRef": "docs/15-工具优先与手写解析器清退蓝图.md §3 BP15-04",
+      "acceptanceSummary": "将 8 个脚本（stitch-intake-insights.mjs、bypass-range.mjs、bootstrap-cloud-dev.mjs、check-pr-metadata.mjs、suppression-guard.mjs、doctor.mjs、pre-push-guard.mjs、preview-html.mjs）的手写参数循环/process.argv.includes 统一收口为 Node 22 原生 node:util parseArgs。必守围栏：(1) 100% 保留原有合法参数与短选项语义（含 bypass-range --wave 枚举校验与 --list-cases/--expect-all-red 互斥报错及重复或逗号分隔 --case、bootstrap-cloud-dev 导出的 parseBootstrapArgs(argv) 签名、check-pr-metadata 无参默认模式）；(2) pre-push-guard.mjs 已被确认由 .githooks/pre-push 通过 exec \"$@\" 透传 Git 的 <remote_name> <remote_url> 位置参数，故非 --check-head 模式必须 allowPositionals: true（strict: true 拦未知 flag）严禁阻断 git push；(3) 在 js_lexer.test.mjs 的 BP10-02 回归列表补入 sync-shared-browser.mjs、stitch-intake-insights.mjs、bypass-range.mjs、bootstrap-cloud-dev.mjs、check-pr-metadata.mjs、suppression-guard.mjs 断言未知 flag 必非零退出。"
+    }
+  ]
+}
