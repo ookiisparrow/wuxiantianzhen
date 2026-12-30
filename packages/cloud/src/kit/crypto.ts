@@ -13,10 +13,7 @@ function deriveAes256Key(secret: string): Buffer {
   if (clean.length < 16) throw new AppError(ERROR_CODES.FORBIDDEN, "银行卡加密密钥长度不足 16 字节，拒绝处理敏感账号");
   return crypto.createHash("sha256").update(clean, "utf8").digest();
 }
-export function timingSafeHexEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a, "utf8"), bb = Buffer.from(b, "utf8");
-  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
-}
+export { timingSafeHexEqual } from "../ports/http.ts";
 export function normalizeBankCardDigits(rawCardNo: string): string {
   const digits = String(rawCardNo ?? "").replace(/[\s-]+/g, "");
   if (!/^\d{16,19}$/.test(digits)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "银行卡号须为 16 到 19 位纯数字");

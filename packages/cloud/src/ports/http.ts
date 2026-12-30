@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { AppError, ERROR_CODES } from "@wxtz/shared";
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 8000;
@@ -47,6 +48,10 @@ export function truncateUtf8Bytes(str: string, maxBytes: number): string {
   let used = 0, out = "";
   for (const ch of str) { const b = Buffer.byteLength(ch, "utf8"); if (used + b > maxBytes) break; out += ch; used += b; }
   return out;
+}
+export function timingSafeHexEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8"), bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 const sleepMs = (ms: number) => (ms <= 0 ? Promise.resolve() : new Promise<void>((r) => setTimeout(r, ms)));
 const computeRetryDelayMs = (base: number, attempt: number): number => {
