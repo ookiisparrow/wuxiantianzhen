@@ -846,9 +846,12 @@
       "id": "BP14-F1",
       "title": "移除 typecheck 冗余 workstation tsconfig 与修复 FC_NUM_RUNS（Closes #246）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": 0,
+      "cloudBundleBytes": 1000789,
+      "note": "Closes #246. Removed redundant `&& tsc -p packages/workstation/tsconfig.json --noEmit` from package.json:34 (TS7 verified root=444, ws=281, wsOnly=[], only configFilePath differs; file kept on disk for bypass-range, verify-changed, and wave4c), changed both FC_NUM_RUNS=500 occurrences in package.json:51 to FC_NUM_RUNS=${FC_NUM_RUNS:-500}, wrapped CmdRestartAndReconcileWal in try/finally resetting world.nextParcelFault='none' in stateful_wal_crash_conformance.test.ts, and updated wave3_t14_wal_crash_conformance_guard.test.ts T14.1 regex to enforce FC_NUM_RUNS=${FC_NUM_RUNS:-500}. Measured: typecheck 22,559.1 ms -> 14,192.2 ms (-8,366.9 ms; standalone ws tsc 9,012.0 ms), FC_NUM_RUNS=3 npm run test:fuzz 20/20 (6,109.6 ms), FC_NUM_RUNS=2000 stateful_wal_crash_conformance.test.ts failed at test #1040 before fix and passed 3/3 (266.6s) after fix; cloudBundleBytes unchanged at 1,000,789 B (smoke:cloud ok).",
       "dependsOn": [
         "BP14-D1"
       ],

@@ -1091,31 +1091,35 @@ class CmdRestartAndReconcileWal implements fc.AsyncCommand<FuzzModel, WorldState
             : "none";
 
       world.nextParcelFault = effectiveFault;
-      const restarted = makeFreshDriver(world);
-      if (effectiveFault !== "none") {
-        // When a pending_waybill_upload dispatch WAL exists and fault is auth/captcha/truncated, Phase A2 may resolve before Phase B.
-        try {
-          await restarted.reconcilePendingDispatchWal(false);
-          m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
-          return "wal_reconcile_phase_a_resolved";
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (effectiveFault === "auth_expired" || effectiveFault === "captcha") {
-            world.riskPaused = true;
-            m.riskPaused = true;
-            assert.match(msg, effectiveFault === "auth_expired" ? /AUTH_EXPIRED/ : /CAPTCHA_REQUIRED/);
+      try {
+        const restarted = makeFreshDriver(world);
+        if (effectiveFault !== "none") {
+          // When a pending_waybill_upload dispatch WAL exists and fault is auth/captcha/truncated, Phase A2 may resolve before Phase B.
+          try {
+            await restarted.reconcilePendingDispatchWal(false);
             m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
-            return `risk_pause_reconcile_${effectiveFault}`;
+            return "wal_reconcile_phase_a_resolved";
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (effectiveFault === "auth_expired" || effectiveFault === "captcha") {
+              world.riskPaused = true;
+              m.riskPaused = true;
+              assert.match(msg, effectiveFault === "auth_expired" ? /AUTH_EXPIRED/ : /CAPTCHA_REQUIRED/);
+              m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
+              return `risk_pause_reconcile_${effectiveFault}`;
+            }
+            assert.match(msg, /Fail-Closed|DISPATCH_WAL_STUCK/);
+            m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
+            return "wal_stuck_truncated_preserved";
           }
-          assert.match(msg, /Fail-Closed|DISPATCH_WAL_STUCK/);
-          m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
-          return "wal_stuck_truncated_preserved";
         }
-      }
 
-      await restarted.reconcilePendingDispatchWal(false);
-      m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
-      return "wal_reconcile_recovered";
+        await restarted.reconcilePendingDispatchWal(false);
+        m.hasPendingWal = collectPendingWal(world.walPath).length > 0;
+        return "wal_reconcile_recovered";
+      } finally {
+        world.nextParcelFault = "none";
+      }
     });
   }
   toString(): string {
