@@ -765,9 +765,12 @@
       "id": "BP14-D9",
       "title": "requestMpBuyerRefund 先同事务建单冻结再外呼快递100 撤件（D3B-04 Part B）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 266,
+      "cloudBundleBytes": 949697,
+      "note": "Closed D3B-04 Part B (HD-D3-01 option a, lock-first-then-cancel). requestMpBuyerRefund now commits pending_review RefundDoc and freezes OrderPackageDoc inside db.transaction BEFORE calling cancelScheduledMpPickupForRefund, eliminating phantom pickup cancellation on tx abort. Hardened after 2-way /interrogate: collision-free length-bounded refundCancelDlqId (SHA-256 suffix when unsafe or >64 chars, <=96 chars total), CancelMpPickupResult discriminated union with pre-retry state re-checks (stopping retries on reject/approve/picked_up/taskId-swap), definitive 4xx and circuit_open fast-fail preserving AppError classification metadata, taskId-swap DLQ targeting the new live task, settleRefundCancelDlqSafely consolidated in buyerMall/helpers.ts (isolated error handling, PR-07c SETTLE_CALLERS allowlist updated with BUYER_MALL_HELPERS in architecture-guards.test.ts), admin approve/reject DLQ settlement in resolvePendingRefundByAdmin, and shipment-first cursor-paginated retryPendingRefundPickupCancels inside reconcileStuckRefundingDocs (25% / max 5s sub-budget, isolated try/catch, maxAttempts=1, DLQ updatedAt round-robin fairness, circuit_open batch break, orphan DLQ settlement, and ref.createdAt cutoff without excluding non-empty excludeIds). Out-of-scope verifyGenericDeadLetterTerminalState and pre-existing CLEAR_SCHEDULED_SHIPMENT_FIELDS/voidedTrackingPatch tracked in #312. Updated legacy CAS_CONFLICT expectation in pr10_buyer_passport_repeat_intercept_pattern_ttl.test.ts and added BP14-D9 + /interrogate tests in transaction_races.test.ts (93/93 tests pass across 5 targeted files including architecture-guards.test.ts). netProdLines=+266 (buyerMall.ts +150 [+167/-17], buyerMall/helpers.ts +116 [+142/-26]); dist/cloud/wxtz-api=949,697 B (927.44 KiB, headroom vs 990 KiB=64,063 B / 62.56 KiB, smoke:cloud ok, coldStartMs=2.28ms); formal:order-split-stock (842/252/0 + 4/4 mutants) and formal:webhook-out-of-order (68,699/3,077/0 + 6/6 mutants) PASS.",
       "dependsOn": [
         "BP14-D8"
       ],

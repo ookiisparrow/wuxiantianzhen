@@ -1966,10 +1966,11 @@ test("Architecture guard: PR-07c confines resolveDeadLetter and settleVerifiedDe
   const { lexJsTs } = await loadJsLexer();
   const RESILIENCE = "packages/cloud/src/kit/resilience.ts";
   const ALERT_EXIT = "packages/cloud/src/kit/alertExit.ts";
+  const BUYER_MALL_HELPERS = "packages/cloud/src/services/buyerMall/helpers.ts";
   const HEALTH_SVC = "packages/cloud/src/services/adminHealthService.ts";
   const HEALTH_ROUTE = "packages/cloud/src/runtime/routes/adminHealth.ts";
   const RESOLVE_CALLERS = new Set([RESILIENCE, HEALTH_SVC]);
-  const SETTLE_CALLERS = new Set([RESILIENCE, ALERT_EXIT]);
+  const SETTLE_CALLERS = new Set([RESILIENCE, ALERT_EXIT, BUYER_MALL_HELPERS]);
 
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
@@ -1979,7 +1980,7 @@ test("Architecture guard: PR-07c confines resolveDeadLetter and settleVerifiedDe
         out.push(`${rel}: direct resolveDeadLetter call forbidden outside ${HEALTH_SVC}`);
       }
       if (!SETTLE_CALLERS.has(rel) && /\bsettleVerifiedDeadLetter\s*\(/.test(clean)) {
-        out.push(`${rel}: direct settleVerifiedDeadLetter call forbidden outside ${ALERT_EXIT}`);
+        out.push(`${rel}: direct settleVerifiedDeadLetter call forbidden outside ${ALERT_EXIT} and ${BUYER_MALL_HELPERS}`);
       }
       if (rel === HEALTH_ROUTE) {
         if (/\b(?:replayOrClearAlertOutboxDeadLetter|verifyGenericDeadLetterTerminalState)\s*\(/.test(clean)) {
