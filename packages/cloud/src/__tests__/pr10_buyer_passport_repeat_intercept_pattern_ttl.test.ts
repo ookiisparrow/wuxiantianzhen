@@ -914,16 +914,19 @@ test("PR-16b.2: passport TOCTOU/split-owner guards, concurrent refund/pickup CAS
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  await assert.rejects(
-    () => requestMpBuyerRefund(racePickupRefundDb, {
-      orderId: "ord_race_pick_16b",
-      buyerUserId: bAId,
-      reason: "封袋并发退款",
-      logisticsPort: { cancelPickup: async () => {} },
-      nowUtcMs: h.now + 350,
-    }),
-    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
-  );
+  const cancelledRacePickTasks: string[] = [];
+  const racePickRef = await requestMpBuyerRefund(racePickupRefundDb, {
+    orderId: "ord_race_pick_16b",
+    buyerUserId: bAId,
+    reason: "封袋并发退款",
+    logisticsPort: { cancelPickup: async (taskId: string) => { cancelledRacePickTasks.push(taskId); } },
+    nowUtcMs: h.now + 350,
+  });
+  assert.equal(racePickRef.status, "pending_review");
+  assert.equal(racePickRef.trigger, "buyer_in_making");
+  assert.deepEqual(cancelledRacePickTasks, ["kd_live_16b"]);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_race_pick_16b")))?.aftersaleState, "pending_review");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(asPackageId("pkg_race_pick_16b"))))?.status, "ready_to_ship");
 
   const created = await createMpBuyerOrder(h.db, {
     buyerUserId: bAId,

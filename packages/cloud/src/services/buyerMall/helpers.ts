@@ -1,6 +1,7 @@
+import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN,
-  addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRefundId,
+  addFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRefundId,
   buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError, projectDoubleBlindWeaverIdentity,
   type DoubleBlindWeaverProjection, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
   type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
@@ -13,6 +14,7 @@ import {
   saveRefundingWxIdIfPresent, settlePilotDepositRefundTx, splitPackageForPartialReturnTx, sumItemsMin, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
+import { settleVerifiedDeadLetter } from "../../kit/resilience.ts";
 import { isRestockablePackageItem, releaseStockReservationForOrderOrPackage, restockFilteredItemsTx } from "../../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort } from "../../ports/index.ts";
@@ -218,7 +220,7 @@ export async function resolvePendingRefundByAdmin(
     }
     const otherOpenRefsForPkg = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { packageId: ref.packageId }, (r) => r._id !== ref._id && (r.status === "pending_review" || r.status === "refunding"));
     const otherOpenOrderIds = new Set(otherOpenRefsForPkg.map((r) => r.orderId));
-    return db.transaction(async (tx) => {
+    const rejectedRef = await db.transaction(async (tx) => {
       const rejected = await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, ref, "rejected", { operatorId: params.adminUserId, completedAt: now }, now, REFUND_CAS_ERR);
       if (!otherOpenOrderIds.has(ref.orderId)) {
         const pkgUpd = await atomicPatchStateDoc(
@@ -231,6 +233,10 @@ export async function resolvePendingRefundByAdmin(
       }
       return rejected;
     });
+    if (ref.trigger === "buyer_in_making") {
+      await settleRefundCancelDlqSafely(db, refundCancelDlqId(ref._id), `退款单 ${ref._id} 已驳回，保留原取件任务不再自动撤件`, now, params.adminUserId);
+    }
+    return rejectedRef;
   }
   const loadRefInTx = async (tx: DbReadWrite, id: RefundDoc["_id"]): Promise<RefundDoc> => {
     const c = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, id);
@@ -338,6 +344,9 @@ export async function resolvePendingRefundByAdmin(
       };
     });
     tr1Doc = phase1.doc; prevPkgStatus = phase1.prevStatus;
+    if (isFreshApproval && ref.trigger === "buyer_in_making") {
+      await settleRefundCancelDlqSafely(db, refundCancelDlqId(ref._id), `管理员审核通过退款单 ${ref._id}，已完成包裹取消与撤件闭环`, now, params.adminUserId);
+    }
   }
   if (ref.trigger === "buyer_pre_dispatch") await releaseStockReservationForOrderOrPackage(db, { orderIds: [ref.orderId], packageId: ref.packageId, nowUtcMs: now });
   let wxRefundId: string | undefined = params.wxRefundIdHint ?? tr1Doc.wxRefundId;
@@ -439,43 +448,150 @@ export function partitionPackageForPartialReturn(
     : noSplit(uniquePkgOrderIds);
 }
 
+export function refundCancelDlqId(rId: RefundDoc["_id"]): ReturnType<typeof asNotificationId> {
+  const safe = rId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const suffix = safe === rId && safe.length <= 64
+    ? safe
+    : `${safe.slice(0, 48)}_${crypto.createHash("sha256").update(rId).digest("hex").slice(0, 12)}`;
+  return asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${suffix}`);
+}
+
+export async function settleRefundCancelDlqSafely(
+  db: DbAdapter, dlqId: ReturnType<typeof asNotificationId>, detail: string, nowUtcMs: number, resolvedBy = "system_refund_reconciler",
+): Promise<void> {
+  try {
+    await settleVerifiedDeadLetter(db, { id: dlqId, resolvedBy, detail, nowUtcMs });
+  } catch (settleErr: unknown) {
+    console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "cancelLockedRefundPickup.settleFailed", dlqId, message: settleErr instanceof Error ? settleErr.message : String(settleErr) }));
+  }
+}
+
+export type CancelMpPickupResult =
+  | { status: "cancelled"; taskId: string; orderId?: string }
+  | { status: "already_cleared"; taskId?: string; orderId?: string }
+  | { status: "rejected_after_cancel"; taskId: string; orderId?: string }
+  | { status: "skipped" };
+
+function classifyCurrentRefundPickupState(
+  freshPkg: OrderPackageDoc | null,
+  freshShip: ShipmentDoc | null,
+  freshRef: RefundDoc | null,
+  opts: { expectedTaskId?: string; requirePendingFreeze?: boolean; refundId?: RefundDoc["_id"] },
+): CancelMpPickupResult | "proceed" {
+  if (freshPkg && isCancelledPkgStatus(freshPkg.status) && (!freshShip || freshShip.status === "cancelled")) {
+    return { status: "already_cleared", ...(opts.expectedTaskId ? { taskId: opts.expectedTaskId } : {}) };
+  }
+  if (freshShip?.status === "cancelled" || (freshShip?.status === "ready_to_ship" && !freshShip.kuaidi100TaskId)) {
+    return { status: "already_cleared", ...(opts.expectedTaskId ? { taskId: opts.expectedTaskId } : {}) };
+  }
+  if (
+    !freshPkg || freshPkg.channel !== "mp_wechat" ||
+    freshPkg.status === "shipped" || freshPkg.status === "signed" ||
+    freshShip?.status === "in_transit" || freshShip?.status === "signed"
+  ) {
+    return { status: "skipped" };
+  }
+  if (freshPkg.status !== "ready_to_ship" && freshPkg.status !== "manual_hold") return { status: "skipped" };
+  if (opts.requirePendingFreeze) {
+    if ((opts.refundId && (!freshRef || freshRef.status !== "pending_review")) || freshPkg.aftersaleState !== "pending_review") {
+      return { status: "skipped" };
+    }
+  }
+  if (!freshShip || freshShip.status !== "pickup_scheduled" || !freshShip.kuaidi100TaskId || freshShip.fulfillMode !== "kuaidi100_pickup") {
+    return { status: "skipped" };
+  }
+  if (opts.expectedTaskId && freshShip.kuaidi100TaskId !== opts.expectedTaskId) return { status: "skipped" };
+  return "proceed";
+}
+
+function buildGatewayCancelError(err: unknown, taskId: string, orderId: string | undefined, cls: ReturnType<typeof classifyGatewayError>): AppError {
+  const origDetails = err instanceof AppError && err.details && typeof err.details === "object" && !Array.isArray(err.details)
+    ? Object.fromEntries(Object.entries(err.details))
+    : undefined;
+  const preserveDefinitive = cls === "failed" && !origDetails?.httpStatus && origDetails?.returnCode === undefined && !origDetails?.status && origDetails?.definitiveFailure !== true;
+  return new AppError(
+    ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+    `自动取消已预约上门取件失败：${err instanceof Error ? err.message : String(err)}`,
+    { ...origDetails, ...(preserveDefinitive ? { definitiveFailure: true } : {}), taskId, orderId },
+  );
+}
+
 export async function cancelScheduledMpPickupForRefund(
   db: DbAdapter, pkg: OrderPackageDoc, logisticsPort: Pick<LogisticsPort, "cancelPickup"> | undefined, now: number,
   trigger?: RefundDoc["trigger"],
-): Promise<void> {
-  if ((pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") || !logisticsPort) return;
-  const [freshPkg, ship] = await Promise.all([
+  opts?: { refundId?: RefundDoc["_id"]; requirePendingFreeze?: boolean; maxAttempts?: number },
+): Promise<CancelMpPickupResult> {
+  if ((pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") || !logisticsPort) return { status: "skipped" };
+  const readState = () => Promise.all([
     db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
     db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
+    opts?.refundId ? db.get<RefundDoc>(COLLECTIONS.REFUNDS, opts.refundId) : Promise.resolve(null),
   ]);
-  if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
-  if (trigger) assertRefundTriggerAllowed(trigger, freshPkg.status);
-  if (freshPkg.channel !== "mp_wechat" || (freshPkg.status !== "ready_to_ship" && freshPkg.status !== "manual_hold")) return;
-  if (!ship || ship.status !== "pickup_scheduled" || !ship.kuaidi100TaskId || ship.fulfillMode !== "kuaidi100_pickup") return;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const [freshPkg, ship, freshRef] = await readState();
+  if (!opts?.requirePendingFreeze) {
+    if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+    if (trigger) assertRefundTriggerAllowed(trigger, freshPkg.status);
+  }
+  const initialGate = classifyCurrentRefundPickupState(freshPkg, ship, freshRef, { requirePendingFreeze: opts?.requirePendingFreeze, refundId: opts?.refundId });
+  if (initialGate !== "proceed" || !ship?.kuaidi100TaskId) return initialGate === "proceed" ? { status: "skipped" } : initialGate;
+  const taskId = ship.kuaidi100TaskId;
+  const orderId = ship.kuaidi100OrderId;
+  const maxAttempts = Math.max(1, Math.min(3, Math.trunc(opts?.maxAttempts ?? 3)));
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) {
+      const [pNow, sNow, rNow] = await readState();
+      const gate = classifyCurrentRefundPickupState(pNow, sNow, rNow, { expectedTaskId: taskId, requirePendingFreeze: opts?.requirePendingFreeze, refundId: opts?.refundId });
+      if (gate !== "proceed") return gate;
+    }
     try {
-      await logisticsPort.cancelPickup(ship.kuaidi100TaskId, "buyer_refund_requested_auto_cancel", ship.kuaidi100OrderId, "platform_prepaid");
+      await logisticsPort.cancelPickup(taskId, "buyer_refund_requested_auto_cancel", orderId, "platform_prepaid");
       break;
     } catch (err: unknown) {
-      if (attempt === 2) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `自动取消已预约上门取件失败，暂不创建退款单以免包裹被揽收后死锁：${err instanceof Error ? err.message : String(err)}`);
+      const [pErr, sErr, rErr] = await readState();
+      const errGate = classifyCurrentRefundPickupState(pErr, sErr, rErr, { expectedTaskId: taskId, requirePendingFreeze: opts?.requirePendingFreeze, refundId: opts?.refundId });
+      if (errGate !== "proceed") return errGate;
+      const cls = classifyGatewayError(err);
+      if (attempt === maxAttempts - 1 || cls === "circuit_open" || cls === "failed") {
+        throw buildGatewayCancelError(err, taskId, orderId, cls);
+      }
       await new Promise((r) => setTimeout(r, 100));
     }
   }
-  const [freshShip, freshPkgAfter] = await Promise.all([
-    db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id),
-    db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
-  ]);
-  if (!freshPkgAfter || (freshPkgAfter.status !== "ready_to_ship" && freshPkgAfter.status !== "manual_hold")) {
-    throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件期间包裹状态并发变更，请刷新后重试");
+  for (let casAttempt = 0; casAttempt < 3; casAttempt++) {
+    const [freshPkgAfter, freshShip, freshRefAfter] = await readState();
+    if (freshPkgAfter && isCancelledPkgStatus(freshPkgAfter.status) && (!freshShip || freshShip.status === "cancelled")) {
+      return { status: "already_cleared", taskId, orderId };
+    }
+    if (freshShip?.status === "ready_to_ship" && !freshShip.kuaidi100TaskId) {
+      return { status: "already_cleared", taskId, orderId };
+    }
+    if (freshPkgAfter && (freshPkgAfter.status === "shipped" || freshPkgAfter.status === "signed")) {
+      return { status: "skipped" };
+    }
+    if (freshShip && (freshShip.status === "in_transit" || freshShip.status === "signed")) {
+      return { status: "skipped" };
+    }
+    if (freshShip?.status === "pickup_scheduled" && freshShip.kuaidi100TaskId && freshShip.kuaidi100TaskId !== taskId) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件后运单已切换为新预约任务，请核实新任务", { taskId: freshShip.kuaidi100TaskId, orderId: freshShip.kuaidi100OrderId });
+    }
+    if (!freshPkgAfter || (freshPkgAfter.status !== "ready_to_ship" && freshPkgAfter.status !== "manual_hold")) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件期间包裹状态并发变更，请刷新后重试", { taskId, orderId });
+    }
+    if (!freshShip || freshShip.status !== "pickup_scheduled" || freshShip.kuaidi100TaskId !== taskId) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件后运单状态并发变更，请刷新后重试", { taskId, orderId });
+    }
+    const reset = await transitionDoc(db, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", (cur) => ({
+      ...CLEAR_SCHEDULED_SHIPMENT_FIELDS,
+      pickupScheduledAt: undefined, expectedPickupText: "买家申请退款，已自动取消上门取件",
+      pickupRetryCount: (cur.pickupRetryCount ?? 0) + 1, ...voidedTrackingPatch(cur),
+    }), now);
+    if (reset.moved) {
+      return opts?.requirePendingFreeze && opts.refundId && freshRefAfter?.status === "rejected"
+        ? { status: "rejected_after_cancel", taskId, orderId }
+        : { status: "cancelled", taskId, orderId };
+    }
   }
-  const reset = freshShip && freshShip.status === "pickup_scheduled" && freshShip.kuaidi100TaskId === ship.kuaidi100TaskId
-    ? await transitionDoc(db, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", (cur) => ({
-        ...CLEAR_SCHEDULED_SHIPMENT_FIELDS,
-        pickupScheduledAt: undefined, expectedPickupText: "买家申请退款，已自动取消上门取件",
-        pickupRetryCount: (cur.pickupRetryCount ?? 0) + 1, ...voidedTrackingPatch(cur),
-      }), now)
-    : { moved: false, doc: freshShip };
-  if (!reset.moved) throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件后运单状态并发变更，请刷新后重试");
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件后运单状态并发变更，请刷新后重试", { taskId, orderId });
 }
 
 async function selectReturnedPackageOrderIds(

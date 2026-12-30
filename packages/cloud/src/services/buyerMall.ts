@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import {
   BUYER_REFUND_TRIGGERS, COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES,
-  addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asUserId, asWeaverStockId,
-  buildNormalizedPackageAftersalePatch, formatCstYmd, isValidWeaverShortCode, mulFen,
+  addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asRefundId, asUserId, asWeaverStockId,
+  buildNormalizedPackageAftersalePatch, classifyGatewayError, formatCstYmd, isValidWeaverShortCode, mulFen,
   LEDGER_ACCOUNT_CODES,
   type AddressDoc, type BagStickerDoc, type BuyerPassportClaimView, type BuyerRefundTrigger, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
   type ProductDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type UserId, type WeaverStockDoc, type WeaverStockId,
@@ -17,7 +17,7 @@ import { bagStickerId, ledgerKeyPay, newOrderId, paymentId, refundId, shipmentId
 import { postLedgerPair } from "../kit/ledger.ts";
 import { buildPackageItemSnapshot, callWxInitiateRefund, emitRefundAlert, markPackageOrdersRefundedTx, raiseRefundFailedAlert, reversePackageInTx, saveRefundingWxIdIfPresent } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
-import { recordDeadLetter } from "../kit/resilience.ts";
+import { DLQ_SCENE, recordDeadLetter } from "../kit/resilience.ts";
 import {
   STOCK_RESERVE_TTL_MS, commitPaidStockReservationStrict, findStockDocIdForOrderReservation,
   releaseStockReservationForOrderOrPackage, reserveReadyStock,
@@ -26,7 +26,7 @@ import { mustTransitionDoc, transitionOrderStatus, transitionPaymentStatus } fro
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 import {
   IN_MAKING_STATUSES, assertRefundTriggerAllowed, cancelScheduledMpPickupForRefund,
-  executeWxRefundWithRevert, projectDoubleBlindWeaverIdentity, resolvePendingRefundByAdmin,
+  executeWxRefundWithRevert, projectDoubleBlindWeaverIdentity, refundCancelDlqId, resolvePendingRefundByAdmin, settleRefundCancelDlqSafely,
 } from "./buyerMall/helpers.ts";
 import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
 
@@ -425,9 +425,6 @@ export async function requestMpBuyerRefund(
   assertRefundTriggerAllowed(inferredTrigger, pkg.status);
   const dupRefundErr = "该订单已有处理中的退款单，请勿重复提交";
   if (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, dupRefundErr);
-  if (inferredTrigger === "buyer_in_making" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold")) {
-    await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now, trigger);
-  }
   const craftPolicyForBuyerTrigger = (t: BuyerRefundTrigger): RefundDoc["weaverCraftPolicy"] =>
     t === "buyer_in_making" ? "keep_as_stock" : t === "in_transit_intercept" ? "none" : "forfeit_craft_only";
   const committed = await db.transaction(async (tx) => {
@@ -437,12 +434,6 @@ export async function requestMpBuyerRefund(
     assertWithinRefundWindow(freshPkg, now);
     const effTrigger = inferTrigger(freshPkg.status);
     assertRefundTriggerAllowed(effTrigger, freshPkg.status);
-    if (params.logisticsPort && effTrigger === "buyer_in_making" && (freshPkg.status === "ready_to_ship" || freshPkg.status === "manual_hold")) {
-      const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(freshPkg._id));
-      if (freshShip?.status === "pickup_scheduled" && freshShip.kuaidi100TaskId) {
-        throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹已预约快递上门取件，请刷新重试退款以先取消取件任务");
-      }
-    }
     const txRefDoc: RefundDoc = {
       _id: rId, orderId: ord._id, packageId: freshPkg._id, channel: "mp_wechat", trigger: effTrigger, autoApproved: false, amountFen: ord.totalPaidFen,
       weaverCraftPolicy: craftPolicyForBuyerTrigger(effTrigger), status: "pending_review", reason: params.reason, version: 1, createdAt: now,
@@ -455,13 +446,161 @@ export async function requestMpBuyerRefund(
       ...buildNormalizedPackageAftersalePatch({ pkg: cur, mutateMap: (m) => { m[ord._id] = "pending_review"; }, forcedState: nextAftersaleState, now, note }),
       version: cur.version + 1, updatedAt: now,
     }));
-    if (!upd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态并发变更，请重试提交退款");
-    return { refDoc: txRefDoc, pkgStatus: freshPkg.status, assignedWeaverId: freshPkg.assignedWeaverId };
+    if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态并发变更，请重试提交退款");
+    return { refDoc: txRefDoc, pkgStatus: freshPkg.status, pkgDoc: upd.doc, assignedWeaverId: freshPkg.assignedWeaverId };
   });
+  if (params.logisticsPort && committed.refDoc.trigger === "buyer_in_making" && (committed.pkgStatus === "ready_to_ship" || committed.pkgStatus === "manual_hold")) {
+    await cancelLockedRefundPickupBestEffort(db, { refDoc: committed.refDoc, pkg: committed.pkgDoc, logisticsPort: params.logisticsPort, nowUtcMs: now });
+  }
   if (committed.pkgStatus === "making" && committed.assignedWeaverId) await compactWeaverQueue(db, committed.assignedWeaverId, now);
   await ensureIdempotentAlertTicket(db, { _id: `tkt_mp_refund_req_${rId}`, userId: asUserId(params.buyerUserId), role: "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `小程序买家申请退款（退款单 ${rId}，订单 ${ord._id}，包裹 ${pkg._id} 状态 ${committed.pkgStatus}）：${params.reason || "未填写原因"}，请尽快审核处理` });
   await emitAdminSystemAlert(db, { alertId: `alert_mp_refund_req_${rId}`, scene: "mp_buyer_refund_requested", nowUtcMs: now, payload: { refundId: rId, orderId: ord._id, packageId: pkg._id, pkgStatus: committed.pkgStatus, trigger: committed.refDoc.trigger } });
   return committed.refDoc;
+}
+
+async function cancelLockedRefundPickupBestEffort(
+  db: DbAdapter,
+  p: { refDoc: RefundDoc; pkg: OrderPackageDoc; logisticsPort: Pick<LogisticsPort, "cancelPickup">; nowUtcMs: number; settleDlqOnCancel?: boolean; maxAttempts?: number },
+): Promise<{ gatewayClass?: ReturnType<typeof classifyGatewayError> }> {
+  const { refDoc, pkg, logisticsPort, nowUtcMs } = p;
+  let dlqId: NotificationDoc["_id"];
+  try {
+    dlqId = refundCancelDlqId(refDoc._id);
+  } catch (idErr: unknown) {
+    console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "cancelLockedRefundPickup.dlqIdFailed", refundId: refDoc._id, message: idErr instanceof Error ? idErr.message : String(idErr) }));
+    return {};
+  }
+  let res: Awaited<ReturnType<typeof cancelScheduledMpPickupForRefund>>;
+  try {
+    res = await cancelScheduledMpPickupForRefund(db, pkg, logisticsPort, nowUtcMs, refDoc.trigger, {
+      refundId: refDoc._id,
+      requirePendingFreeze: true,
+      maxAttempts: p.maxAttempts,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const cls = classifyGatewayError(err);
+    const d = err instanceof AppError && err.details && typeof err.details === "object" && !Array.isArray(err.details) ? err.details : undefined;
+    const taskId = d && "taskId" in d && typeof d.taskId === "string" ? d.taskId : undefined;
+    const kuaidi100OrderId = d && "orderId" in d && typeof d.orderId === "string" ? d.orderId : undefined;
+    try {
+      await recordDeadLetter(db, {
+        id: dlqId, service: "kuaidi100", operation: "cancel_refund_pickup", targetId: taskId ?? pkg._id, errorMessage: msg,
+        payload: { packageId: pkg._id, refundId: refDoc._id, orderId: refDoc.orderId, ...(taskId ? { taskId } : {}), ...(kuaidi100OrderId ? { kuaidi100OrderId } : {}), reason: "buyer_refund_requested_auto_cancel" },
+        nowUtcMs,
+      });
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_kd100_refund_cancel_${dlqId.slice("dlq_kuaidi100_cancel_refund_pickup_".length)}`, userId: pkg.assignedWeaverId ?? pkg.buyerUserId ?? "admin",
+        role: pkg.assignedWeaverId ? "weaver" : "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs, alertSeverity: "critical",
+        content: `买家申请退款（退款单 ${refDoc._id}，包裹 ${pkg._id}）已冻结包裹，但自动取消快递100上门取件（任务 ${taskId ?? "-"}）失败：${msg}，已转死信并交由巡检重试`,
+      });
+      await emitAdminSystemAlert(db, {
+        alertId: `alert_kd100_refund_cancel_${dlqId.slice("dlq_kuaidi100_cancel_refund_pickup_".length)}`, scene: "kuaidi100_refund_cancel_failed", nowUtcMs,
+        payload: { refundId: refDoc._id, orderId: refDoc.orderId, packageId: pkg._id, ...(taskId ? { taskId } : {}), error: msg },
+      });
+    } catch (alertErr: unknown) {
+      console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "cancelLockedRefundPickup.alertFailed", refundId: refDoc._id, packageId: pkg._id, message: alertErr instanceof Error ? alertErr.message : String(alertErr) }));
+    }
+    return { gatewayClass: cls };
+  }
+  if (p.settleDlqOnCancel) {
+    if (res.status === "cancelled") {
+      await settleRefundCancelDlqSafely(db, dlqId, `已自动补撤退款冻结包裹 ${pkg._id} 的快递100取件任务 ${res.taskId}`, nowUtcMs);
+    } else if (res.status === "already_cleared") {
+      await settleRefundCancelDlqSafely(db, dlqId, `取件任务 ${res.taskId ?? "-"} 已取消或运单已重置，关闭撤件死信`, nowUtcMs);
+    } else if (res.status === "rejected_after_cancel") {
+      await settleRefundCancelDlqSafely(db, dlqId, `退款单 ${refDoc._id} 已驳回且旧取件任务 ${res.taskId} 已撤销，运单已重置待重约`, nowUtcMs);
+    }
+  }
+  return {};
+}
+
+async function settleOrphanRefundCancelDlqs(db: DbAdapter, nowUtcMs: number, limit: number, deadline?: number): Promise<void> {
+  const openDlqs = await db.findWhere<NotificationDoc>(
+    COLLECTIONS.NOTIFICATIONS,
+    { channel: "system_alert", scene: DLQ_SCENE, status: "queued" },
+    (n) => n.payload?.service === "kuaidi100" && n.payload?.operation === "cancel_refund_pickup",
+    { limit },
+  );
+  if (openDlqs.length === 0) return;
+  const metaOf = (n: NotificationDoc) => {
+    const m = n.payload?.meta;
+    return m && typeof m === "object" && !Array.isArray(m) ? Object.fromEntries(Object.entries(m)) : undefined;
+  };
+  const metas = openDlqs.map((n) => ({ n, m: metaOf(n) }));
+  const pkgIds = [...new Set(metas.map(({ m }) => (typeof m?.packageId === "string" ? m.packageId : "")).filter(Boolean))].map((id) => asPackageId(id));
+  const refIds = [...new Set(metas.map(({ m }) => (typeof m?.refundId === "string" ? m.refundId : "")).filter(Boolean))].map((id) => asRefundId(id));
+  const [pkgMap, shipMap, refMap] = await Promise.all([
+    pkgIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, pkgIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
+    pkgIds.length > 0 ? getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, pkgIds.map((id) => shipmentId(id))) : Promise.resolve(new Map<string, ShipmentDoc>()),
+    refIds.length > 0 ? getManyByIds<RefundDoc>(db, COLLECTIONS.REFUNDS, refIds) : Promise.resolve(new Map<string, RefundDoc>()),
+  ]);
+  for (const { n, m } of metas) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
+    const pkgId = typeof m?.packageId === "string" ? m.packageId : "";
+    const refId = typeof m?.refundId === "string" ? m.refundId : "";
+    const pkg = pkgId ? pkgMap.get(pkgId) : undefined;
+    const ship = pkgId ? shipMap.get(shipmentId(asPackageId(pkgId))) : undefined;
+    const ref = refId ? refMap.get(refId) : undefined;
+    let detail: string | undefined;
+    if (refId && (!ref || ref.status !== "pending_review")) detail = `关联退款单 ${refId} 已流转至 ${ref?.status ?? "missing"}，关闭撤件死信`;
+    else if (!pkg || pkg.status === "cancelled_made" || pkg.status === "cancelled_full" || pkg.status === "shipped" || pkg.status === "signed") detail = `包裹 ${pkgId || "-"} 已处于 ${pkg?.status ?? "missing"}，无需继续自动撤件`;
+    else if (!ship || ship.status === "cancelled" || ship.status === "in_transit" || ship.status === "signed" || (ship.status === "ready_to_ship" && !ship.kuaidi100TaskId)) detail = `运单已处于 ${ship?.status ?? "missing"}，无需继续自动撤件`;
+    if (detail) await settleRefundCancelDlqSafely(db, n._id, detail, nowUtcMs);
+  }
+}
+
+async function retryPendingRefundPickupCancels(
+  db: DbAdapter,
+  logisticsPort: Pick<LogisticsPort, "cancelPickup">,
+  nowUtcMs: number,
+  opts: { cutoff: number; limit: number; deadline?: number },
+): Promise<void> {
+  const maxScan = Math.min(Math.max(opts.limit * 5, 200), 1000);
+  const seenShipIds = new Set<string>();
+  const targets: OrderPackageDoc[] = [];
+  let cursorUpdatedAt: number | undefined, totalScanned = 0;
+  while (totalScanned < maxScan && targets.length < opts.limit) {
+    if (opts.deadline !== undefined && Date.now() >= opts.deadline) break;
+    const page = await db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", ...(cursorUpdatedAt !== undefined ? { updatedAt: { $gte: cursorUpdatedAt } } : {}) },
+      (s) => Boolean(s.kuaidi100TaskId),
+      { orderBy: { field: "updatedAt", direction: "asc" }, limit: opts.limit },
+    );
+    const freshBatch = page.filter((s) => !seenShipIds.has(s._id));
+    if (freshBatch.length === 0) break;
+    for (const s of freshBatch) seenShipIds.add(s._id);
+    totalScanned += freshBatch.length;
+    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, freshBatch.map((s) => s.packageId));
+    for (const ship of freshBatch) {
+      const pkg = pkgMap.get(ship.packageId);
+      if (pkg && pkg.channel === "mp_wechat" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold") && pkg.aftersaleState === "pending_review") {
+        targets.push(pkg);
+        if (targets.length >= opts.limit) break;
+      }
+    }
+    if (page.length < opts.limit) break;
+    const lastUpdatedAt = page[page.length - 1]!.updatedAt;
+    cursorUpdatedAt = lastUpdatedAt === cursorUpdatedAt || page[0]!.updatedAt === lastUpdatedAt ? lastUpdatedAt + 1 : lastUpdatedAt;
+  }
+  if (targets.length > 0) {
+    const pkgById = new Map(targets.map((p) => [p._id, p]));
+    const openRefs = (await findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "packageId", targets.map((p) => p._id), { status: "pending_review" }))
+      .filter((r) => r.channel === "mp_wechat" && r.trigger === "buyer_in_making" && r.createdAt <= opts.cutoff);
+    if (openRefs.length > 0) {
+      const dlqMap = await getManyByIds<NotificationDoc>(db, COLLECTIONS.NOTIFICATIONS, openRefs.map((r) => refundCancelDlqId(r._id)));
+      openRefs.sort((a, b) => (dlqMap.get(refundCancelDlqId(a._id))?.updatedAt ?? 0) - (dlqMap.get(refundCancelDlqId(b._id))?.updatedAt ?? 0) || a.createdAt - b.createdAt);
+      for (const ref of openRefs) {
+        if (opts.deadline !== undefined && Date.now() >= opts.deadline) break;
+        const pkg = pkgById.get(ref.packageId);
+        if (!pkg) continue;
+        const out = await cancelLockedRefundPickupBestEffort(db, { refDoc: ref, pkg, logisticsPort, nowUtcMs, settleDlqOnCancel: true, maxAttempts: 1 });
+        if (out.gatewayClass === "circuit_open") break;
+      }
+    }
+  }
+  await settleOrphanRefundCancelDlqs(db, nowUtcMs, opts.limit, opts.deadline);
 }
 
 export async function reconcileStuckRefundingDocs(
@@ -471,13 +610,24 @@ export async function reconcileStuckRefundingDocs(
   opts: { minAgeMs?: number; limit?: number; logisticsPort?: LogisticsPort; excludeIds?: ReadonlySet<string>; maxDurationMs?: number } = {},
 ): Promise<{ checked: number; completed: number; failed: number; stillProcessing: number; errors: Array<{ refundId: string; error: string }>; processedIds: string[] }> {
   const limit = Math.max(1, Math.trunc(opts.limit ?? 50));
+  const cutoff = nowUtcMs - (opts.minAgeMs ?? 5 * MINUTE_MS);
+  const totalBudgetMs = opts.maxDurationMs ? Math.max(500, opts.maxDurationMs) : undefined;
+  const deadline = totalBudgetMs ? Date.now() + totalBudgetMs : undefined;
+  if (opts.logisticsPort) {
+    const pickupBudgetMs = totalBudgetMs ? Math.min(5_000, Math.floor(totalBudgetMs * 0.25)) : undefined;
+    const pickupDeadline = pickupBudgetMs ? Date.now() + pickupBudgetMs : undefined;
+    try {
+      await retryPendingRefundPickupCancels(db, opts.logisticsPort, nowUtcMs, { cutoff, limit, deadline: pickupDeadline });
+    } catch (retryErr: unknown) {
+      console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "reconcileStuckRefundingDocs.pickupCancelRetryFailed", message: retryErr instanceof Error ? retryErr.message : String(retryErr) }));
+    }
+  }
   const stuck = await db.findWhere<RefundDoc>(
     COLLECTIONS.REFUNDS,
-    { status: "refunding", createdAt: { $lte: nowUtcMs - (opts.minAgeMs ?? 5 * MINUTE_MS) } },
+    { status: "refunding", createdAt: { $lte: cutoff } },
     (r) => r.channel === "mp_wechat" && (!opts.excludeIds?.size || !opts.excludeIds.has(r._id)),
     { orderBy: { field: "createdAt", direction: "asc" }, limit },
   );
-  const deadline = opts.maxDurationMs ? Date.now() + Math.max(500, opts.maxDurationMs) : undefined;
   let completed = 0, failed = 0, stillProcessing = 0;
   const errors: Array<{ refundId: string; error: string }> = [];
   const processedIds: string[] = [];

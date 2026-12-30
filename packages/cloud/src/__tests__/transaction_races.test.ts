@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { CLOUD_INDEX_SPEC, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asWeaverAccountId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, classifyReservedConfigKey, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, getSystemConfig, handleWxPaySuccessWebhook, holdPackageByAdmin, isHardProtectedConfigKey, ledgerKeyPay, listOpenDeadLetters, loginOrMergeUser, mergeSystemConfig, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, reserveUniqueKeyTx, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertConfigDocAtomic, upsertReviewerAccount, upsertSystemConfig, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { AppError, CLOUD_INDEX_SPEC, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asTrackingNo, asUserId, asWeaverAccountId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, classifyReservedConfigKey, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, getSystemConfig, handleKuaidi100Webhook, handleWxPaySuccessWebhook, holdPackageByAdmin, isHardProtectedConfigKey, ledgerKeyPay, listOpenDeadLetters, loginOrMergeUser, mergeSystemConfig, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, reserveUniqueKeyTx, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertConfigDocAtomic, upsertReviewerAccount, upsertSystemConfig, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -1316,4 +1316,378 @@ test("#228 & #227: cross-entity unique reservations serialize openid/wxTransacti
     return reserveUniqueKeyTx(staleTx, "wxTx_", "WX_SAME_OWNER", "ord_same", { nowUtcMs: T0 + 280 });
   });
   assert.equal(sameOwnerKey, `wxTx_${sha32("WX_SAME_OWNER")}`);
+});
+
+test("BP14-D9 (D3B-04 Part B): requestMpBuyerRefund locks RefundDoc and freezes package BEFORE cancelPickup, compensates failures via DLQ + retry sweep, and guards post-tx races", async () => {
+  const db = new InMemoryDb();
+  await seedCatalog(db, { now: T0 });
+  const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_bp14_d9", phone: "13990001409", nowUtcMs: T0 })).user;
+  const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_bp14_d9", phone: "13990001419", nowUtcMs: T0 })).user;
+  const seedReadyPkg = async (tag: string, taskId: string, trackingNo: string) => {
+    const ord = mkOrder(`ord_d9_${tag}`, { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+    const pkg = mkPkg(`pkg_d9_${tag}`, { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [ord._id], status: "ready_to_ship" });
+    const ship = mkShipment(pkg._id, { fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: taskId, trackingNo: asTrackingNo(trackingNo), pickupRetryCount: 0, status: "pickup_scheduled" });
+    await putMany(db, [[COLLECTIONS.ORDERS, ord], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.SHIPMENTS, ship]]);
+    return { ord, pkg, ship };
+  };
+
+  // 1) W12 witness: simulated tx abort MUST NOT cancel Kuaidi100 pickup or mutate ShipmentDoc
+  const s1 = await seedReadyPkg("abort", "kd_d9_abort", "YT1409001");
+  let cancelAbortCalls = 0;
+  const abortTxDb: DbAdapter = {
+    get: db.get.bind(db), find: db.find.bind(db), findWhere: db.findWhere.bind(db),
+    insert: db.insert.bind(db), put: db.put.bind(db), atomicUpdate: db.atomicUpdate.bind(db), remove: db.remove.bind(db),
+    transaction: async () => { throw new Error("TX_ABORT_SIMULATED"); },
+  };
+  await assert.rejects(
+    () => requestMpBuyerRefund(abortTxDb, {
+      orderId: s1.ord._id, buyerUserId: buyer._id, reason: "事务中止测试",
+      logisticsPort: { cancelPickup: async () => { cancelAbortCalls++; } }, nowUtcMs: T0 + 100,
+    }),
+    /TX_ABORT_SIMULATED/,
+  );
+  assert.equal(cancelAbortCalls, 0);
+  const ship1After = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s1.ship._id);
+  const pkg1After = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, s1.pkg._id);
+  assert.deepEqual([ship1After?.status, ship1After?.kuaidi100TaskId, pkg1After?.aftersaleState, (await db.find<RefundDoc>(COLLECTIONS.REFUNDS, (r) => r.orderId === s1.ord._id)).length], ["pickup_scheduled", "kd_d9_abort", undefined, 0]);
+
+  // 2) Lock-first ordering: inside cancelPickup callback, RefundDoc(pending_review) and package freeze are already committed
+  const s2 = await seedReadyPkg("order", "kd_d9_order", "YT1409002");
+  let sawRefStatus: string | undefined, sawAftersaleState: string | undefined;
+  const ref2 = await requestMpBuyerRefund(db, {
+    orderId: s2.ord._id, buyerUserId: buyer._id, reason: "先锁后撤顺序验证",
+    logisticsPort: {
+      cancelPickup: async () => {
+        const refs = await db.find<RefundDoc>(COLLECTIONS.REFUNDS, (r) => r.orderId === s2.ord._id);
+        sawRefStatus = refs[0]?.status;
+        sawAftersaleState = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, s2.pkg._id))?.aftersaleState;
+      },
+    },
+    nowUtcMs: T0 + 200,
+  });
+  assert.deepEqual([ref2.status, sawRefStatus, sawAftersaleState, (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s2.ship._id))?.status], ["pending_review", "pending_review", "pending_review", "ready_to_ship"]);
+
+  // 3) External cancelPickup failure keeps RefundDoc(pending_review) + freeze, records DLQ & alerts, and 5-min watchdog retries + settles DLQ
+  const s3 = await seedReadyPkg("fail", "kd_d9_fail", "YT1409003");
+  let failAttempts = 0;
+  const ref3 = await requestMpBuyerRefund(db, {
+    orderId: s3.ord._id, buyerUserId: buyer._id, reason: "撤件失败走巡检",
+    logisticsPort: { cancelPickup: async () => { failAttempts++; throw new Error("KD100_TIMEOUT"); } },
+    nowUtcMs: T0 + 300,
+  });
+  assert.deepEqual([failAttempts, ref3.status], [3, "pending_review"]);
+  const ship3Mid = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s3.ship._id);
+  const pkg3Mid = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, s3.pkg._id);
+  const dlq3Id = asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${ref3._id}`);
+  assert.deepEqual([ship3Mid?.status, ship3Mid?.kuaidi100TaskId, ship3Mid?.pickupRetryCount, pkg3Mid?.aftersaleState], ["pickup_scheduled", "kd_d9_fail", 0, "pending_review"]);
+  assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dlq3Id))?.status, "queued");
+  assert.ok(await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_kd100_refund_cancel_${ref3._id}`)));
+  assert.ok(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_kd100_refund_cancel_${ref3._id}`)));
+  assert.ok(await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_mp_refund_req_${ref3._id}`)));
+
+  const retryCancelled: string[] = [];
+  const retryPorts = createMockExternalPorts();
+  await reconcileStuckRefundingDocs(db, retryPorts.payment, T0 + 300 + 10 * MINUTE_MS, {
+    logisticsPort: {
+      ...retryPorts.logistics,
+      cancelPickup: async (taskId: string) => { retryCancelled.push(taskId); },
+    },
+  });
+  assert.deepEqual(retryCancelled, ["kd_d9_fail"]);
+  const ship3After = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s3.ship._id);
+  assert.deepEqual([ship3After?.status, ship3After?.kuaidi100TaskId, ship3After?.pickupRetryCount, ship3After?.voidedTrackingNos?.includes("YT1409003")], ["ready_to_ship", undefined, 1, true]);
+  assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dlq3Id))?.status, "sent");
+  await reconcileStuckRefundingDocs(db, retryPorts.payment, T0 + 300 + 20 * MINUTE_MS, {
+    logisticsPort: { ...retryPorts.logistics, cancelPickup: async (taskId: string) => { retryCancelled.push(taskId); } },
+  });
+  assert.deepEqual(retryCancelled, ["kd_d9_fail"]);
+
+  // 4) Concurrent admin reject between tx commit and post-tx cancelPickup MUST NOT cancel live pickup
+  const s4 = await seedReadyPkg("rej", "kd_d9_rej", "YT1409004");
+  let injectedRej = false, rejCancelCalls = 0;
+  const rejRaceDb: DbAdapter = new Proxy(db, {
+    get(target, prop, recv) {
+      if (prop === "transaction") {
+        return async <T>(fn: Parameters<DbAdapter["transaction"]>[0]) => {
+          const out = await target.transaction<T>(fn as Parameters<typeof target.transaction<T>>[0]);
+          if (!injectedRej) {
+            injectedRej = true;
+            const committedRef = (await target.find<RefundDoc>(COLLECTIONS.REFUNDS, (r) => r.orderId === s4.ord._id))[0]!;
+            await resolvePendingRefundByAdmin(target, { refundId: committedRef._id, adminUserId: "usr_admin", approve: false, nowUtcMs: T0 + 410 });
+          }
+          return out;
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  await requestMpBuyerRefund(rejRaceDb, {
+    orderId: s4.ord._id, buyerUserId: buyer._id, reason: "驳回竞态",
+    logisticsPort: { cancelPickup: async () => { rejCancelCalls++; } }, nowUtcMs: T0 + 400,
+  });
+  assert.deepEqual([injectedRej, rejCancelCalls, (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s4.ship._id))?.status, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, s4.pkg._id))?.aftersaleState], [true, 0, "pickup_scheduled", undefined]);
+
+  // 5) Concurrent courier pickup between tx commit and post-tx cancelPickup skips cancelPickup with zero cancel-failed DLQ
+  const s5 = await seedReadyPkg("pick", "kd_d9_pick", "YT1409005");
+  let injectedPick = false, pickCancelCalls = 0;
+  const pickRaceDb: DbAdapter = new Proxy(db, {
+    get(target, prop, recv) {
+      if (prop === "transaction") {
+        return async <T>(fn: Parameters<DbAdapter["transaction"]>[0]) => {
+          const out = await target.transaction<T>(fn as Parameters<typeof target.transaction<T>>[0]);
+          if (!injectedPick) {
+            injectedPick = true;
+            await handleKuaidi100Webhook(target, { packageId: s5.pkg._id, taskId: "kd_d9_pick", state: "picked_up", trackingNo: "YT1409005", nowUtcMs: T0 + 510 });
+          }
+          return out;
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as DbAdapter;
+  const ref5 = await requestMpBuyerRefund(pickRaceDb, {
+    orderId: s5.ord._id, buyerUserId: buyer._id, reason: "已揽收竞态",
+    logisticsPort: { cancelPickup: async () => { pickCancelCalls++; } }, nowUtcMs: T0 + 500,
+  });
+  assert.deepEqual([injectedPick, pickCancelCalls, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, s5.pkg._id))?.aftersaleState], [true, 0, "in_transit_intercept"]);
+  assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${ref5._id}`)), null);
+
+  // 6) Concurrent duplicate requestMpBuyerRefund calls invoke cancelPickup strictly once
+  const s6 = await seedReadyPkg("dup", "kd_d9_dup", "YT1409006");
+  let dupCancelCalls = 0;
+  const dupRes = await Promise.allSettled([
+    requestMpBuyerRefund(db, { orderId: s6.ord._id, buyerUserId: buyer._id, reason: "并发1", logisticsPort: { cancelPickup: async () => { dupCancelCalls++; } }, nowUtcMs: T0 + 600 }),
+    requestMpBuyerRefund(db, { orderId: s6.ord._id, buyerUserId: buyer._id, reason: "并发2", logisticsPort: { cancelPickup: async () => { dupCancelCalls++; } }, nowUtcMs: T0 + 600 }),
+  ]);
+  assert.equal(dupRes.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(dupRes.filter((r) => r.status === "rejected" && (r.reason as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY).length, 1);
+  assert.equal(dupCancelCalls, 1);
+});
+
+test("BP14-D9 /interrogate regressions: TOCTOU guards, DLQ hygiene, anti-starvation, deadline isolation, round-robin, and gateway classification", async () => {
+  const db = new InMemoryDb();
+  await seedCatalog(db, { now: T0 });
+  const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_d9_int", phone: "13990001429", nowUtcMs: T0 })).user;
+  const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_d9_int", phone: "13990001439", nowUtcMs: T0 })).user;
+  const seed = async (tag: string, taskId: string, opts?: { ordId?: string; shipStatus?: ShipmentDoc["status"]; pkgAftersale?: OrderPackageDoc["aftersaleState"]; refCreatedAt?: number; pkgUpdatedAt?: number }) => {
+    const oid = opts?.ordId ?? `ord_d9i_${tag}`;
+    const ord = mkOrder(oid, { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+    const pkg = mkPkg(`pkg_d9i_${tag}`, { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [ord._id], status: "ready_to_ship", ...(opts?.pkgAftersale ? { aftersaleState: opts.pkgAftersale } : {}), ...(opts?.pkgUpdatedAt ? { updatedAt: opts.pkgUpdatedAt } : {}) });
+    const ship = mkShipment(pkg._id, { fulfillMode: "kuaidi100_pickup", ...(taskId ? { kuaidi100TaskId: taskId } : {}), trackingNo: asTrackingNo(`YT${tag.slice(0, 6).replace(/[^a-zA-Z0-9]/g, "0")}999`), pickupRetryCount: 0, status: opts?.shipStatus ?? "pickup_scheduled" });
+    await putMany(db, [[COLLECTIONS.ORDERS, ord], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.SHIPMENTS, ship]]);
+    return { ord, pkg, ship };
+  };
+  const ports = createMockExternalPorts();
+
+  // 1) Admin reject during retry backoff stops further cancelPickup attempts and settles DLQ honestly
+  const rejBo = await seed("rejbo", "kd_rejbo");
+  let rejBoAttempts = 0;
+  const rejBoRef = await requestMpBuyerRefund(db, {
+    orderId: rejBo.ord._id, buyerUserId: buyer._id, reason: "驳回退避竞态", nowUtcMs: T0 + 10,
+    logisticsPort: {
+      cancelPickup: async () => {
+        rejBoAttempts++;
+        const committed = (await db.find<RefundDoc>(COLLECTIONS.REFUNDS, (r) => r.orderId === rejBo.ord._id))[0]!;
+        await resolvePendingRefundByAdmin(db, { refundId: committed._id, adminUserId: "usr_admin", approve: false, nowUtcMs: T0 + 15 });
+        throw new Error("TRANSIENT_503");
+      },
+    },
+  });
+  assert.deepEqual([rejBoAttempts, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rejBo.pkg._id))?.aftersaleState, (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, rejBo.ship._id))?.status], [1, undefined, "pickup_scheduled"]);
+  assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${rejBoRef._id}`)), null);
+
+  // 2) Admin approve settles pre-existing cancel_refund_pickup DLQ; picked_up during backoff stops retries with zero DLQ
+  const appSeq = await seed("appseq", "kd_appseq");
+  const appRef = await requestMpBuyerRefund(db, {
+    orderId: appSeq.ord._id, buyerUserId: buyer._id, reason: "通过关死信", nowUtcMs: T0 + 20,
+    logisticsPort: { cancelPickup: async () => { throw new Error("TIMEOUT_1"); } },
+  });
+  const appDlqId = asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${appRef._id}`);
+  assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, appDlqId))?.status, "queued");
+  await resolvePendingRefundByAdmin(db, { refundId: appRef._id, adminUserId: "usr_admin", approve: true, paymentPort: ports.payment, logisticsPort: ports.logistics, nowUtcMs: T0 + 30 });
+  assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, appDlqId))?.status, "sent");
+
+  const pkBo = await seed("pkbo", "kd_pkbo");
+  let pkBoAttempts = 0;
+  const pkBoRef = await requestMpBuyerRefund(db, {
+    orderId: pkBo.ord._id, buyerUserId: buyer._id, reason: "揽收退避竞态", nowUtcMs: T0 + 40,
+    logisticsPort: {
+      cancelPickup: async () => {
+        pkBoAttempts++;
+        await handleKuaidi100Webhook(db, { packageId: pkBo.pkg._id, taskId: "kd_pkbo", state: "picked_up", trackingNo: pkBo.ship.trackingNo, nowUtcMs: T0 + 45 });
+        throw new Error("CANNOT_CANCEL_PICKED_UP");
+      },
+    },
+  });
+  assert.deepEqual([pkBoAttempts, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkBo.pkg._id))?.status], [1, "shipped"]);
+  assert.equal(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${pkBoRef._id}`)), null);
+
+  // 3) 4xx fails fast in 1 attempt; concurrent taskId swap points DLQ at live new task
+  const err400 = await seed("e400", "kd_e400");
+  let attempts400 = 0;
+  await requestMpBuyerRefund(db, {
+    orderId: err400.ord._id, buyerUserId: buyer._id, reason: "400快败", nowUtcMs: T0 + 50,
+    logisticsPort: { cancelPickup: async () => { attempts400++; throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "已揽收无法取消", { provider: "kuaidi100", returnCode: "400" }); } },
+  });
+  assert.equal(attempts400, 1);
+
+  const swap = await seed("swap", "kd_swap_old");
+  const swapRef = await requestMpBuyerRefund(db, {
+    orderId: swap.ord._id, buyerUserId: buyer._id, reason: "任务切换", nowUtcMs: T0 + 60,
+    logisticsPort: { cancelPickup: async () => { await patchDoc<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, swap.ship._id, { kuaidi100TaskId: "kd_swap_new" }); } },
+  });
+  const swapDlq = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${swapRef._id}`));
+  assert.equal(swapDlq?.payload?.targetId, "kd_swap_new");
+
+  // 4) 220-char OrderId bounded safely; ord:a vs ord.a produce distinct DLQ IDs without cross-closing
+  const longOrdId = `ord_long_${"x".repeat(211)}`;
+  const longS = await seed("long", "kd_long", { ordId: longOrdId });
+  const longRef = await requestMpBuyerRefund(db, {
+    orderId: longS.ord._id, buyerUserId: buyer._id, reason: "长单号", nowUtcMs: T0 + 70,
+    logisticsPort: { cancelPickup: async () => { throw new Error("TIMEOUT_LONG"); } },
+  });
+  assert.equal(longRef.status, "pending_review");
+  assert.ok(await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_mp_refund_req_${longRef._id}`)));
+
+  const colA = await seed("cola", "kd_col_a", { ordId: "ord:d9a" });
+  const colB = await seed("colb", "kd_col_b", { ordId: "ord.d9a" });
+  await requestMpBuyerRefund(db, { orderId: colA.ord._id, buyerUserId: buyer._id, reason: "冒号", nowUtcMs: T0 + 80, logisticsPort: { cancelPickup: async () => { throw new Error("ERR_A"); } } });
+  await requestMpBuyerRefund(db, { orderId: colB.ord._id, buyerUserId: buyer._id, reason: "点号", nowUtcMs: T0 + 80, logisticsPort: { cancelPickup: async () => { throw new Error("ERR_B"); } } });
+  const colDlqs = await listOpenDeadLetters(db, 50);
+  const colIds = new Set(colDlqs.filter((d) => d.operation === "cancel_refund_pickup" && (d.targetId === "kd_col_a" || d.targetId === "kd_col_b")).map((d) => d.id));
+  assert.equal(colIds.size, 2);
+
+  // 5) Retry sweep: 50 non-pickup pending_review pkgs, missing aftersaleRequestedAt, non-empty excludeIds, sub-budget deadline, DB error isolation, circuit_open break, orphan DLQ settle & round-robin
+  const swDb = new InMemoryDb();
+  await seedCatalog(swDb, { now: T0 });
+  for (let i = 0; i < 50; i++) {
+    const o = mkOrder(`ord_np_${i}`, { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+    const p = mkPkg(`pkg_np_${String(i).padStart(2, "0")}`, { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [o._id], status: "ready_to_ship", aftersaleState: "pending_review" });
+    await putMany(swDb, [[COLLECTIONS.ORDERS, o], [COLLECTIONS.ORDER_PACKAGES, p]]);
+  }
+  const s51Ord = mkOrder("ord_s51", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+  const s51Pkg = mkPkg("pkg_s51", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [s51Ord._id], status: "ready_to_ship", aftersaleState: "pending_review", updatedAt: T0 + 9 * MINUTE_MS });
+  const s51Ship = mkShipment(s51Pkg._id, { fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_s51", trackingNo: asTrackingNo("YT5100001"), status: "pickup_scheduled" });
+  const s51Ref = mkRefund("ref_s51", s51Ord._id, s51Pkg._id, { channel: "mp_wechat", trigger: "buyer_in_making", status: "pending_review", createdAt: T0 });
+  const stuckOrd = mkOrder("ord_sw_stuck", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+  const stuckPkg = mkPkg("pkg_sw_stuck", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [stuckOrd._id], status: "cancelled_made" });
+  const stuckRef = mkRefund("ref_sw_stuck", stuckOrd._id, stuckPkg._id, { channel: "mp_wechat", trigger: "buyer_in_making", status: "refunding", createdAt: T0 });
+  const orphOrd = mkOrder("ord_orph", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+  const orphPkg = mkPkg("pkg_orph", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [orphOrd._id], status: "ready_to_ship", aftersaleState: "pending_review" });
+  const orphShip = mkShipment(orphPkg._id, { fulfillMode: "kuaidi100_pickup", status: "ready_to_ship" });
+  const orphRef = mkRefund("ref_orph_1", orphOrd._id, orphPkg._id, { channel: "mp_wechat", trigger: "buyer_in_making", status: "pending_review", createdAt: T0 });
+  const orphDlqId = asNotificationId("dlq_kuaidi100_cancel_refund_pickup_ref_orph_1");
+  await putMany(swDb, [
+    [COLLECTIONS.ORDERS, s51Ord], [COLLECTIONS.ORDER_PACKAGES, s51Pkg], [COLLECTIONS.SHIPMENTS, s51Ship], [COLLECTIONS.REFUNDS, s51Ref],
+    [COLLECTIONS.ORDERS, stuckOrd], [COLLECTIONS.ORDER_PACKAGES, stuckPkg], [COLLECTIONS.REFUNDS, stuckRef],
+    [COLLECTIONS.ORDERS, orphOrd], [COLLECTIONS.ORDER_PACKAGES, orphPkg], [COLLECTIONS.SHIPMENTS, orphShip], [COLLECTIONS.REFUNDS, orphRef],
+    [COLLECTIONS.NOTIFICATIONS, { _id: orphDlqId, userId: "usr_admin", channel: "system_alert", scene: "dlq_external_call", status: "queued", payload: { service: "kuaidi100", operation: "cancel_refund_pickup", targetId: "kd_orph", retryCount: 1, meta: { packageId: orphPkg._id, refundId: orphRef._id } }, createdAt: T0, updatedAt: T0 }],
+  ]);
+
+  const seen51: string[] = [];
+  const resWithErr = await reconcileStuckRefundingDocs(
+    new Proxy(swDb, {
+      get(target, prop, recv) {
+        if (prop === "findWhere") {
+          return async (...args: Parameters<DbAdapter["findWhere"]>) => {
+            if (args[0] === COLLECTIONS.SHIPMENTS) throw new Error("TRANSIENT_SHIP_ERR");
+            return target.findWhere(...args);
+          };
+        }
+        const v = Reflect.get(target, prop, recv);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    }) as DbAdapter,
+    { initiateRefund: async () => ({ wxRefundId: "WXR", status: "SUCCESS" as const }), queryRefund: async () => ({ wxRefundId: "WXR", status: "SUCCESS" as const }) },
+    T0 + 10 * MINUTE_MS,
+    { logisticsPort: { ...ports.logistics, cancelPickup: async (t: string) => { seen51.push(t); } }, excludeIds: new Set(["unrelated_id"]) },
+  );
+  assert.deepEqual([resWithErr.checked, resWithErr.completed, seen51], [1, 1, []]);
+
+  await reconcileStuckRefundingDocs(swDb, ports.payment, T0 + 10 * MINUTE_MS, {
+    logisticsPort: { ...ports.logistics, cancelPickup: async (t: string) => { seen51.push(t); } },
+    excludeIds: new Set(["unrelated_id"]),
+  });
+  assert.deepEqual(seen51, ["kd_s51"]);
+  assert.equal((await swDb.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, orphDlqId))?.status, "sent");
+
+  // 6) circuit_open breaks batch immediately; round-robin rotates failing front item behind never-tried items; isolated settle failure never corrupts DLQ
+  const rrDb = new InMemoryDb();
+  await seedCatalog(rrDb, { now: T0 });
+  for (const tag of ["a", "b"]) {
+    const o = mkOrder(`ord_rr_${tag}`, { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+    const p = mkPkg(`pkg_rr_${tag}`, { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [o._id], status: "ready_to_ship", aftersaleState: "pending_review" });
+    const sh = mkShipment(p._id, { fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: `kd_rr_${tag}`, trackingNo: asTrackingNo(`YTRR${tag}001`), status: "pickup_scheduled", updatedAt: T0 + (tag === "a" ? 1 : 2) });
+    const rf = mkRefund(`ref_rr_${tag}`, o._id, p._id, { channel: "mp_wechat", trigger: "buyer_in_making", status: "pending_review", createdAt: T0 });
+    await putMany(rrDb, [[COLLECTIONS.ORDERS, o], [COLLECTIONS.ORDER_PACKAGES, p], [COLLECTIONS.SHIPMENTS, sh], [COLLECTIONS.REFUNDS, rf]]);
+  }
+  const cbBatchCalls: string[] = [];
+  await reconcileStuckRefundingDocs(rrDb, ports.payment, T0 + 10 * MINUTE_MS, {
+    logisticsPort: { ...ports.logistics, cancelPickup: async (t: string) => { cbBatchCalls.push(t); throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "open", { state: "open" }); } },
+  });
+  assert.deepEqual(cbBatchCalls, ["kd_rr_a"]);
+  const rrNextCalls: string[] = [];
+  await reconcileStuckRefundingDocs(rrDb, ports.payment, T0 + 15 * MINUTE_MS, {
+    logisticsPort: { ...ports.logistics, cancelPickup: async (t: string) => { rrNextCalls.push(t); if (t === "kd_rr_b") return; throw new Error("STILL_BAD"); } },
+  });
+  assert.equal(rrNextCalls[0], "kd_rr_b");
+
+  // 7) Transient settle failure after cancelPickup success never overwrites DLQ errorMessage or bumps retryCount
+  const setS = await seed("setf", "kd_setf");
+  const setRef = await requestMpBuyerRefund(db, { orderId: setS.ord._id, buyerUserId: buyer._id, reason: "结算故障隔离", nowUtcMs: T0 + 90, logisticsPort: { cancelPickup: async () => { throw new Error("INIT_FAIL"); } } });
+  const setDlqId = asNotificationId(`dlq_kuaidi100_cancel_refund_pickup_${setRef._id}`);
+  await reconcileStuckRefundingDocs(
+    new Proxy(db, {
+      get(target, prop, recv) {
+        if (prop === "atomicUpdate") {
+          return async (col: string, id: string, guard: unknown, mutate: unknown) => {
+            if (col === COLLECTIONS.NOTIFICATIONS && id === setDlqId) throw new Error("TRANSIENT_SETTLE_DB_ERR");
+            return Reflect.apply(target.atomicUpdate, target, [col, id, guard, mutate]);
+          };
+        }
+        const v = Reflect.get(target, prop, recv);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    }) as DbAdapter,
+    ports.payment,
+    T0 + 10 * MINUTE_MS,
+    { logisticsPort: { ...ports.logistics, cancelPickup: async () => {} } },
+  );
+  const setDlqAfter = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, setDlqId);
+  assert.deepEqual([setDlqAfter?.status, setDlqAfter?.payload?.retryCount, setDlqAfter?.payload?.errorMessage?.toString().includes("INIT_FAIL")], ["queued", 1, true]);
+
+  // 8) Slow pickup cancels hit the 25% sub-budget and still leave budget for stuck refunding reconciliation
+  const dlDb = new InMemoryDb();
+  await seedCatalog(dlDb, { now: T0 });
+  for (let i = 0; i < 3; i++) {
+    const o = mkOrder(`ord_dl_${i}`, { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+    const p = mkPkg(`pkg_dl_${i}`, { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [o._id], status: "ready_to_ship", aftersaleState: "pending_review" });
+    const sh = mkShipment(p._id, { fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: `kd_dl_${i}`, trackingNo: asTrackingNo(`YTDL${i}001`), status: "pickup_scheduled", updatedAt: T0 + i });
+    const rf = mkRefund(`ref_dl_${i}`, o._id, p._id, { channel: "mp_wechat", trigger: "buyer_in_making", status: "pending_review", createdAt: T0 });
+    await putMany(dlDb, [[COLLECTIONS.ORDERS, o], [COLLECTIONS.ORDER_PACKAGES, p], [COLLECTIONS.SHIPMENTS, sh], [COLLECTIONS.REFUNDS, rf]]);
+  }
+  const dlStuckOrd = mkOrder("ord_dl_stuck", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) });
+  const dlStuckPkg = mkPkg("pkg_dl_stuck", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyer._id, assignedWeaverId: weaver._id, orderIds: [dlStuckOrd._id], status: "cancelled_made" });
+  const dlStuckRef = mkRefund("ref_dl_stuck", dlStuckOrd._id, dlStuckPkg._id, { channel: "mp_wechat", trigger: "buyer_in_making", status: "refunding", createdAt: T0 });
+  await putMany(dlDb, [[COLLECTIONS.ORDERS, dlStuckOrd], [COLLECTIONS.ORDER_PACKAGES, dlStuckPkg], [COLLECTIONS.REFUNDS, dlStuckRef]]);
+  let slowCancelCount = 0;
+  const dlRes = await reconcileStuckRefundingDocs(
+    dlDb,
+    { initiateRefund: async () => ({ wxRefundId: "WXDL", status: "SUCCESS" as const }), queryRefund: async () => ({ wxRefundId: "WXDL", status: "SUCCESS" as const }) },
+    T0 + 10 * MINUTE_MS,
+    {
+      maxDurationMs: 500,
+      logisticsPort: {
+        ...ports.logistics,
+        cancelPickup: async () => {
+          slowCancelCount++;
+          await new Promise((r) => setTimeout(r, 220));
+          throw new Error("SLOW_FAIL");
+        },
+      },
+    },
+  );
+  assert.deepEqual([slowCancelCount, dlRes.checked, dlRes.completed], [1, 1, 1]);
 });
