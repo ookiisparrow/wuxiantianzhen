@@ -831,7 +831,8 @@ test("Formal drift guard: check-dispatch-reship fails closed on missing covered 
     };
   };
 
-  const live = evaluateFormalDrift();
+  // SANY is enforced unconditionally by check:formal-drift (Gate 7); skip here so check-fix-feedback runs before TLA+ bootstrap (#297).
+  const live = evaluateFormalDrift({ skipSany: true });
   assert.equal(live.ok, true, `Unexpected formal drift on clean repo: ${JSON.stringify(live)}`);
   assert.equal(live.effectiveCoveredFiles.length, 16, `Expected 16 covered files (11 root + 5 mutants), got ${live.effectiveCoveredFiles.length}`);
   for (const mustCoverTier1 of [
