@@ -519,7 +519,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
   }
 });
 
-test("Architecture guard: zero static or dynamic import() dependency cycles across all 6 packages", async () => {
+test("Architecture guard: zero static, dynamic import(), or import type dependency cycles across all 6 packages", async () => {
   const { scanJsTsModuleSpecifiers } = await loadJsLexer();
   const scanDirs = [
     path.join(ROOT, "packages/shared/src"),
@@ -541,7 +541,7 @@ test("Architecture guard: zero static or dynamic import() dependency cycles acro
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
       const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
         includeRequire: true,
-        includeTypeOnly: false,
+        includeTypeOnly: true,
       });
       const deps: string[] = [];
       const specs = specifiers
@@ -584,9 +584,9 @@ test("Architecture guard: zero static or dynamic import() dependency cycles acro
     return cycles;
   }
 
-  // 1) Live repo has zero static or dynamic import() cycles
+  // 1) Live repo has zero static, dynamic import(), or import type cycles
   const liveCycles = findCycles(ROOT, scanDirs);
-  assert.deepEqual(liveCycles, [], `Detected dependency cycle(s) (including dynamic import()): ${JSON.stringify(liveCycles)}`);
+  assert.deepEqual(liveCycles, [], `Detected dependency cycle(s) (including dynamic import() and import type): ${JSON.stringify(liveCycles)}`);
 
   // 2) Interrogate Finding 10 proof: dynamic import() circular sidecar (buyerMall <-> buyerMall/sweeps) is caught
   const os = await import("node:os");
@@ -597,6 +597,13 @@ test("Architecture guard: zero static or dynamic import() dependency cycles acro
     fs.writeFileSync(path.join(tmpRoot, "packages/cloud/src/services/buyerMall/sweeps.ts"), 'export async function s() { const m = await import("../buyerMall.ts"); return m.f; }\n', "utf8");
     const caught = findCycles(tmpRoot, [path.join(tmpRoot, "packages/cloud/src")]);
     assert.ok(caught.length >= 1, "Expected dynamic import() cycle buyerMall.ts <-> buyerMall/sweeps.ts to be caught");
+
+    // 3) Type-only cycle proof: import type circular dependency is caught when includeTypeOnly: true
+    fs.mkdirSync(path.join(tmpRoot, "packages/workstation/src/engine"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/state.ts"), 'import type { Cfg } from "./engine/types.ts"; export interface Snap { cfg: Cfg; }\n', "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/engine/types.ts"), 'import type { Snap } from "../state.ts"; export interface Cfg { snap?: Snap; }\n', "utf8");
+    const caughtType = findCycles(tmpRoot, [path.join(tmpRoot, "packages/workstation/src")]);
+    assert.ok(caughtType.length >= 1, "Expected import type cycle state.ts <-> engine/types.ts to be caught");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
