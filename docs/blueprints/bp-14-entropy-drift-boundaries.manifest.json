@@ -287,9 +287,11 @@
       "id": "BP14-C4",
       "title": "统一 envStage 与 riskForensics 回环主机集合并修复 prodTestShopError 空串分支（Closes #240）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
+      "netProdLines": -10,
+      "cloudBundleBytes": 1001674,
       "dependsOn": [
         "BP14-B2"
       ],
@@ -309,7 +311,8 @@
       "branch": "fix/bp14-c4-loopback-ssot-and-label",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-C4",
-      "acceptanceSummary": "对应 D2-04 与 Issue #240：在 envStage.ts EXACT_LOOPBACK_HOSTS 补齐 4 种展开 IPv6（0:0:0:0:0:0:0:1、0:0:0:0:0:0:0:0、::ffff:0.0.0.0、::ffff:0:0），riskForensics.ts 复用 isLoopbackHostname 并删除重复实现（严禁放宽 autonomy.ts:6 出站 webhook 白名单！）；同时修复 riskForensics.ts:377,383 将 truthy 检查改为 guardContextLabel !== undefined 并补 contextLabel: '' 单测。"
+      "acceptanceSummary": "对应 D2-04 与 Issue #240：在 envStage.ts EXACT_LOOPBACK_HOSTS 补齐 4 种展开 IPv6（0:0:0:0:0:0:0:1、0:0:0:0:0:0:0:0、::ffff:0.0.0.0、::ffff:0:0），riskForensics.ts 复用 isLoopbackHostname 并删除重复实现（严禁放宽 autonomy.ts:6 出站 webhook 白名单！）；同时修复 riskForensics.ts:377,383 将 truthy 检查改为 guardContextLabel !== undefined 并补 contextLabel: '' 单测。",
+      "note": "Added 4 expanded IPv6 forms to envStage.ts EXACT_LOOPBACK_HOSTS (+4/-1); riskForensics.ts imports isLoopbackHostname, removes duplicate EXACT_LOOPBACK_HOSTS/isLoopbackOrUnspecifiedHostname, and changes both prodTestShopError truthy checks to guardContextLabel !== undefined (+5/-18, Closes #240); autonomy.ts untouched. Net -10 prod lines; dist/cloud/wxtz-api measured 1,001,674 B (+66 B vs 1,001,608 B)."
     },
     {
       "id": "BP14-A3",

@@ -12,6 +12,9 @@ import {
   WORKSTATION_RUNTIME_MODES,
   detectTestFixtureContamination,
   inferEnvStageFromUrl,
+  isAllowedExternalEndpointUrl,
+  isLoopbackHostname,
+  isPrivateOrTunnelHostname,
   isVerifiedTestShopTarget,
   loadDoudianShopProfilesFromEnv,
   normalizeDoudianPlatformShopId,
@@ -70,6 +73,32 @@ test("inferEnvStageFromUrl classifies loopback, legacy staging, and prod endpoin
     inferEnvStageFromUrl("https://wxtz-staging-disabled.example.com/wxtz-api", { prodUrls: ["https://wxtz-staging-disabled.example.com/wxtz-api"] }),
     "prod",
   );
+});
+
+test("isLoopbackHostname recognizes expanded IPv6 loopback/unspecified forms without widening outbound webhook allowlist", () => {
+  for (const host of [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "::",
+    "::ffff:127.0.0.1",
+    "0:0:0:0:0:0:0:1",
+    "[0:0:0:0:0:0:0:1]",
+    "0:0:0:0:0:0:0:0",
+    "::ffff:0.0.0.0",
+    "::ffff:0:0",
+  ]) {
+    assert.equal(isLoopbackHostname(host), true, `${host} must be loopback`);
+    assert.equal(isPrivateOrTunnelHostname(host), true, `${host} must be private/tunnel`);
+  }
+  assert.equal(isLoopbackHostname("open.feishu.cn"), false);
+  assert.equal(isLoopbackHostname("::ffff:8.8.8.8"), false);
+  assert.equal(isAllowedExternalEndpointUrl("http://0.0.0.0:8888/hook"), false);
+  assert.equal(isAllowedExternalEndpointUrl("http://[::]:8888/hook"), false);
+  assert.equal(isAllowedExternalEndpointUrl("http://[0:0:0:0:0:0:0:0]:8888/hook"), false);
+  assert.equal(isAllowedExternalEndpointUrl("https://[0:0:0:0:0:0:0:1]/hook"), false);
+  assert.equal(isAllowedExternalEndpointUrl("https://[0:0:0:0:0:0:0:0]/hook"), false);
 });
 
 test("prod contamination detector matches known test fixtures only", () => {
