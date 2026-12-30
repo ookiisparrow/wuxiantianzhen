@@ -833,11 +833,12 @@ test("Formal drift guard: check-dispatch-reship fails closed on missing covered 
 
   const live = evaluateFormalDrift();
   assert.equal(live.ok, true, `Unexpected formal drift on clean repo: ${JSON.stringify(live)}`);
-  assert.equal(live.effectiveCoveredFiles.length, 15, `Expected 15 covered files (10 root + 5 mutants), got ${live.effectiveCoveredFiles.length}`);
+  assert.equal(live.effectiveCoveredFiles.length, 16, `Expected 16 covered files (11 root + 5 mutants), got ${live.effectiveCoveredFiles.length}`);
   for (const mustCoverTier1 of [
     "packages/shared/src/shippingSchedule.ts",
     "packages/workstation/src/ego/bookingOutcome.ts",
     "packages/workstation/src/kernel/dispatchReship.kernel.ts",
+    "packages/workstation/src/drivers/dispatchWalReconciler.ts",
     "packages/cloud/src/services/douyinCsv/reshipAndReset.ts",
     "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
     "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
