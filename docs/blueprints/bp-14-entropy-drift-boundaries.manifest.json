@@ -503,7 +503,7 @@
       "id": "BP14-E2",
       "title": "收口独立低危存量 Issue（Closes #211, #214, #219）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [
@@ -525,7 +525,10 @@
       "branch": "fix/bp14-e2-standalone-issues-211-214-219",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-E2",
-      "acceptanceSummary": "收口与 BP-13 无关的 3 个存量 Issue：#211（listingAndAddressDom.ts:60 预售前置参数化或安全序列化并收紧 T11b.5 转义换行正则）、#214（autopilotEngine.ts:932-951 收窄 XLSX fallback try/catch，dev-flever.mjs:542-558 按槽位追踪漂移模块）、#219（buyer_waterfall_perf.test.ts 补断言 fresh-order PRODUCTS.get DB 错误显式上抛）。"
+      "acceptanceSummary": "收口与 BP-13 无关的 3 个存量 Issue：#211（listingAndAddressDom.ts:60 预售前置参数化或安全序列化并收紧 T11b.5 转义换行正则）、#214（autopilotEngine.ts:932-951 收窄 XLSX fallback try/catch，dev-flever.mjs:542-558 按槽位追踪漂移模块）、#219（buyer_waterfall_perf.test.ts 补断言 fresh-order PRODUCTS.get DB 错误显式上抛）。",
+      "netProdLines": 96,
+      "cloudBundleBytes": 999940,
+      "note": "Closed #211, #214, #219 within BP14-E2 touchPaths whitelist: (1) #211 removed buildPresalePreamble and __INJECTED_PRESALE_RULES in listingAndAddressDom.ts (+6), wrapping presale rules into structured { payload, rules } page.evaluate args via wrapPresaleEvalArg/serializeSafeEvalArg, and tightened T11b.5 regex to /(?:\\\\[rn]|\\b)const\\s+__\\w+\\s*=\\s*\\$\\{/g with escaped \\n/\\r negative assertions; (2) #214 narrowed createProductFromTemplate try/catch in autopilotEngine.ts (+2) strictly to generateProductImportXlsx/writeFallbackXlsxToDisk with truthful failure wording, and tracked per-slot drift modules in dev-flever.mjs (+88) via integrity-checked .slots.json sidecar (ownerShopSlot/ownerUpdatedAt/ownerModulesHash + prototype-key guards) without altering out-of-whitelist edgePackSchema.ts/edgePackLoader.ts (schema v2 modulesBySlot migration can be done in a separate card if desired); (3) #219 added fresh-order PRODUCTS.get failure-injection assertion in buyer_waterfall_perf.test.ts. netProdLines=96 (packages prod +8, scripts/dev-flever.mjs +88); dist/cloud/wxtz-api=999,940 B (976.5 KiB, headroom 559.5 KiB); smoke:cloud ok."
     },
     {
       "id": "BP14-D4",
