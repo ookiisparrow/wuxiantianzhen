@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseArgs as parseNodeArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { CONTRACT_COMPAT_BYPASS_PROBES } from "../check-contract-compat.mjs";
 import { isMainModule } from "../verify-receipt.mjs";
@@ -70,48 +71,29 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const ALL_WAVES = ["W1A", "W1B", "W2A", "W2B", "W2C", "W3A", "W3B", "W4", "P0"];
 
 function parseArgs(argv) {
-  let caseFilter = null;
-  let waveFilter = null;
-  let asJson = false;
-  let expectAllRed = false;
-  let listCases = false;
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--json") {
-      asJson = true;
-    } else if (arg === "--list-cases") {
-      listCases = true;
-    } else if (arg === "--expect-all-red") {
-      expectAllRed = true;
-    } else if (arg === "--case" && i + 1 < argv.length) {
-      caseFilter = new Set(
-        argv[i + 1].split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
-      );
-      i += 1;
-    } else if (arg === "--wave" && i + 1 < argv.length) {
-      waveFilter = argv[i + 1].trim().toUpperCase();
-      if (!ALL_WAVES.includes(waveFilter)) {
-        throw new Error(`Unknown wave "${waveFilter}". Expected one of: ${ALL_WAVES.join(", ")}`);
-      }
-      i += 1;
-    } else if (arg.startsWith("--case=")) {
-      caseFilter = new Set(
-        arg.slice("--case=".length).split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
-      );
-    } else if (arg.startsWith("--wave=")) {
-      waveFilter = arg.slice("--wave=".length).trim().toUpperCase();
-      if (!ALL_WAVES.includes(waveFilter)) {
-        throw new Error(`Unknown wave "${waveFilter}". Expected one of: ${ALL_WAVES.join(", ")}`);
-      }
-    } else {
-      throw new Error(`Unknown CLI argument: ${arg}`);
-    }
+  const { values } = parseNodeArgs({
+    args: argv,
+    options: {
+      json: { type: "boolean", default: false },
+      "list-cases": { type: "boolean", default: false },
+      "expect-all-red": { type: "boolean", default: false },
+      case: { type: "string", multiple: true },
+      wave: { type: "string" },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  const caseFilter = values.case !== undefined
+    ? new Set(values.case.flatMap((v) => v.split(",")).map((s) => s.trim().toUpperCase()).filter(Boolean))
+    : null;
+  const waveFilter = values.wave !== undefined ? values.wave.trim().toUpperCase() : null;
+  if (waveFilter !== null && !ALL_WAVES.includes(waveFilter)) {
+    throw new Error(`Unknown wave "${waveFilter}". Expected one of: ${ALL_WAVES.join(", ")}`);
   }
-  if (listCases && expectAllRed) {
+  if (values["list-cases"] && values["expect-all-red"]) {
     throw new Error("--list-cases cannot be combined with --expect-all-red");
   }
-  return { caseFilter, waveFilter, asJson, expectAllRed, listCases };
+  return { caseFilter, waveFilter, asJson: values.json, expectAllRed: values["expect-all-red"], listCases: values["list-cases"] };
 }
 
 function shouldSkipSyncRel(relPath) {

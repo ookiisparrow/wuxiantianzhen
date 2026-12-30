@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { lexJsTs, lineNumberAtOffset, parseJsTsAst } from "./js-lexer.mjs";
 import {
@@ -554,8 +555,7 @@ export function checkSuppressionGuard(opts = {}) {
 }
 
 function main() {
-  const args = new Set(process.argv.slice(2));
-  const asJson = args.has("--json");
+  const asJson = parseArgs({ args: process.argv.slice(2), options: { json: { type: "boolean", default: false } }, strict: true, allowPositionals: false }).values.json;
   const res = checkSuppressionGuard();
   if (asJson) {
     console.log(

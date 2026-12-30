@@ -3,6 +3,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { resolveWorktreeEnv, writeWorktreeEnvManifest } from "./worktree-env.mjs";
 
@@ -240,12 +241,14 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  let portOverride, host = process.env.WXTZ_PREVIEW_HOST ?? "0.0.0.0", dataDirOverride;
-  for (let i = 2; i < process.argv.length; i++) {
-    if (process.argv[i] === "--port" && process.argv[i + 1]) portOverride = Number(process.argv[++i]);
-    if (process.argv[i] === "--host" && process.argv[i + 1]) host = process.argv[++i];
-    if (process.argv[i] === "--data-dir" && process.argv[i + 1]) dataDirOverride = process.argv[++i];
-  }
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: { port: { type: "string" }, host: { type: "string", default: process.env.WXTZ_PREVIEW_HOST ?? "0.0.0.0" }, "data-dir": { type: "string" } },
+    strict: true,
+    allowPositionals: false,
+  });
+  const portOverride = values.port ? Number(values.port) : undefined;
+  const host = values.host, dataDirOverride = values["data-dir"] || undefined;
   const wtEnv = resolveWorktreeEnv(repoRoot, process.env, {
     ...(portOverride !== undefined ? { previewPort: portOverride } : {}),
     ...(dataDirOverride !== undefined ? { dataDir: dataDirOverride } : {}),

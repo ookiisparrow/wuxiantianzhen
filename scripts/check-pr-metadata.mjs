@@ -9,6 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -132,24 +133,18 @@ export function validatePrMetadata({
 }
 
 function parseCliArgs(argv) {
-  const args = { title: undefined, body: undefined, bodyFile: undefined, template: DEFAULT_TEMPLATE_PATH };
-  for (let i = 0; i < argv.length; i += 1) {
-    const tok = argv[i];
-    if (tok === "--title" && argv[i + 1] !== undefined) {
-      args.title = argv[i + 1];
-      i += 1;
-    } else if (tok === "--body" && argv[i + 1] !== undefined) {
-      args.body = argv[i + 1];
-      i += 1;
-    } else if (tok === "--body-file" && argv[i + 1] !== undefined) {
-      args.bodyFile = argv[i + 1];
-      i += 1;
-    } else if (tok === "--template" && argv[i + 1] !== undefined) {
-      args.template = path.resolve(argv[i + 1]);
-      i += 1;
-    }
-  }
-  return args;
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      title: { type: "string" },
+      body: { type: "string" },
+      "body-file": { type: "string" },
+      template: { type: "string", default: DEFAULT_TEMPLATE_PATH },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  return { title: values.title, body: values.body, bodyFile: values["body-file"], template: path.resolve(values.template) };
 }
 
 function main() {

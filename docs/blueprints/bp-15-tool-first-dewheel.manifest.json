@@ -106,7 +106,9 @@
       "id": "BP15-04",
       "title": "8 个门禁与运维 CLI 脚本参数解析统一收口至原生 node:util parseArgs",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
+      "netProdLines": -3,
+      "cloudBundleBytes": 954541,
       "profile": "light",
       "allowNetGrowth": false,
       "dependsOn": [

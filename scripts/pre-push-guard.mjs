@@ -7,6 +7,7 @@
  */
 import { spawnSync } from "node:child_process";
 import tty from "node:tty";
+import { parseArgs } from "node:util";
 import { ROOT, evaluateVerifyReceipt, isMainModule, resolveCommitSha } from "./verify-receipt.mjs";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -151,7 +152,17 @@ async function readStdinText() {
 }
 
 async function main() {
-  const checkHeadMode = process.argv.includes("--check-head");
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(2),
+    options: { "check-head": { type: "boolean", default: false } },
+    strict: true,
+    allowPositionals: true,
+  });
+  const checkHeadMode = values["check-head"];
+  if (checkHeadMode && positionals.length > 0) {
+    console.error(`[pre-push] FAILED — --check-head 不接受位置参数：${positionals.join(" ")}`);
+    process.exit(1);
+  }
   let refs;
   if (checkHeadMode) {
     const head = resolveCommitSha(ROOT, "HEAD");
