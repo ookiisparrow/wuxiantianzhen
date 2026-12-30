@@ -1,4 +1,4 @@
-import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, normalizeCarrierCode, stripSyntheticChildSuffix } from "@wxtz/shared";
+import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, isOutcome, normalizeCarrierCode, stripSyntheticChildSuffix } from "@wxtz/shared";
 import { errMsg, isRecord } from "../fsUtils.ts";
 import { failedOutcome, okOutcome, unknownOutcome, type Outcome } from "../outcome.ts";
 import {
@@ -461,9 +461,23 @@ export function finalizeTrackBDomBooking(params: {
   };
 }
 
-function isValidOutcome<T>(v: unknown): v is Outcome<T> {
-  return isRecord(v) && (v.status === "ok" || v.status === "failed" || v.status === "unknown");
-}
+const isDispatchBookingOutcomeValue = (v: unknown): v is DispatchBookingOutcomeValue =>
+  isRecord(v) && typeof v.submitted === "boolean" &&
+  Array.isArray(v.capturedTrackingNos) && v.capturedTrackingNos.every((s) => typeof s === "string") &&
+  Array.isArray(v.capturedWaybills) && v.capturedWaybills.every((w) =>
+    isRecord(w) && typeof w.externalOrderId === "string" && typeof w.trackingNo === "string" &&
+    (w.carrierCode === undefined || typeof w.carrierCode === "string"));
+
+const isStockWriteOutcomeValue = (v: unknown): v is StockWriteOutcomeValue =>
+  isRecord(v) && typeof v.skuCode === "string" &&
+  (v.productId === undefined || typeof v.productId === "string") &&
+  (v.previousStock === undefined || (typeof v.previousStock === "number" && Number.isFinite(v.previousStock))) &&
+  typeof v.readbackStock === "number" && Number.isFinite(v.readbackStock);
+
+const isCancelPickupOutcomeValue = (v: unknown): v is CancelPickupOutcomeValue =>
+  isRecord(v) && (v.status === "cancelled" || v.status === "already_picked_up") &&
+  (v.trackingNo === undefined || typeof v.trackingNo === "string") &&
+  typeof v.detail === "string";
 
 export function toDispatchExecutionOutcome(res: {
   ok: boolean;
@@ -476,7 +490,7 @@ export function toDispatchExecutionOutcome(res: {
   error?: string;
   outcome?: Outcome<DispatchBookingOutcomeValue>;
 }): Outcome<DispatchBookingOutcomeValue> {
-  if (isValidOutcome<DispatchBookingOutcomeValue>(res.outcome)) return res.outcome;
+  if (isOutcome(res.outcome, isDispatchBookingOutcomeValue)) return res.outcome;
   if (res.ambiguous) return unknownOutcome(res.error || "下单结果未确认，请人工核验防重发");
   if (res.ok) {
     return okOutcome({
@@ -503,7 +517,7 @@ export function toStockWriteOutcome(
   },
   targetStock?: number,
 ): Outcome<StockWriteOutcomeValue> {
-  if (isValidOutcome<StockWriteOutcomeValue>(res.outcome)) return res.outcome;
+  if (isOutcome(res.outcome, isStockWriteOutcomeValue)) return res.outcome;
   if (res.ok && typeof res.readbackStock === "number" && (targetStock === undefined || res.readbackStock === targetStock)) {
     return okOutcome({
       skuCode: res.skuCode,
@@ -529,7 +543,7 @@ export function toCancelPickupOutcome(res: {
   detail: string;
   writeOutcome?: Outcome<CancelPickupOutcomeValue>;
 }): Outcome<CancelPickupOutcomeValue> {
-  if (isValidOutcome<CancelPickupOutcomeValue>(res.writeOutcome)) return res.writeOutcome;
+  if (isOutcome(res.writeOutcome, isCancelPickupOutcomeValue)) return res.writeOutcome;
   if (res.outcome === "cancelled" || res.outcome === "already_picked_up") {
     return okOutcome({
       status: res.outcome,
