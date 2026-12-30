@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { normalizeTerritoryPath } from "./check-stitch-territory.mjs";
 import { isMainModule, resolveGitToplevel } from "./verify-receipt.mjs";
 
-const FORMAL_SCRIPT_RE = /^check-([a-z0-9-]+)\.mjs$/;
+const PLANNER_SCRIPT_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "blueprint/planner.py");
 const BLUEPRINT_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const DEFAULT_BLUEPRINT_ID = "stitch-insights-intake";
 const DEFAULT_DOC_PATH = "docs/blueprints/README.md";
@@ -48,130 +50,27 @@ function pathMatchesPrefix(filePath, prefixPath) {
   return true;
 }
 
-function stripJsCommentsRough(src) {
-  return String(src ?? "").replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " ");
-}
-
-function resolveLocalJsTsModule(rootDir, fromAbs, spec) {
-  let base;
-  if (spec === "@wxtz/shared") {
-    base = path.join(rootDir, "packages/shared/src/index.ts");
-  } else if (spec.startsWith("@wxtz/shared/")) {
-    base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
-  } else {
-    base = path.resolve(path.dirname(fromAbs), spec);
-  }
-  const candidates = [base];
-  if (/\.[cm]?js$/.test(base)) {
-    candidates.push(
-      base.replace(/\.js$/, ".ts"),
-      base.replace(/\.js$/, ".tsx"),
-      base.replace(/\.mjs$/, ".mts"),
-      base.replace(/\.cjs$/, ".cts"),
-    );
-  }
-  candidates.push(
-    `${base}.ts`,
-    `${base}.mts`,
-    `${base}.cts`,
-    `${base}.js`,
-    `${base}.mjs`,
-    `${base}.cjs`,
-    path.join(base, "index.ts"),
-    path.join(base, "index.mts"),
-    path.join(base, "index.js"),
-  );
-  for (const cand of candidates) {
-    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
-  }
-  return null;
-}
-
 export function loadFormalModelFileMap(rootDir) {
-  const formalDir = path.join(rootDir, "scripts/formal");
+  const stdout = execFileSync(
+    "python3",
+    [PLANNER_SCRIPT_PATH, "--dump-formal-coverage", "--json", "--repo-root", path.resolve(rootDir)],
+    { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+  );
+  const parsed = JSON.parse(stdout);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("planner.py --dump-formal-coverage --json returned non-object JSON");
+  }
   const modelFiles = new Map();
-  if (!fs.existsSync(formalDir)) return modelFiles;
-  const resolvedRoot = path.resolve(rootDir);
-  for (const name of fs.readdirSync(formalDir).sort()) {
-    const m = FORMAL_SCRIPT_RE.exec(name);
-    if (!m) continue;
-    const slug = m[1];
-    const src = fs.readFileSync(path.join(formalDir, name), "utf8");
-    const files = new Set();
-    const rootCodeFiles = [];
-
-    for (const blockMatch of src.matchAll(/\bCOVERED_FILES\s*=[\s\S]*?\[([\s\S]*?)\]/g)) {
-      for (const strMatch of blockMatch[1].matchAll(/["']([^"']+)["']/g)) {
-        const norm = normalizeTerritoryPath(strMatch[1]);
-        if (norm) {
-          files.add(norm);
-          rootCodeFiles.push(norm);
-        }
-      }
+  for (const [slug, files] of Object.entries(parsed)) {
+    if (!Array.isArray(files) || files.some((item) => typeof item !== "string")) {
+      throw new Error(`planner.py --dump-formal-coverage --json returned invalid file list for ${slug}`);
     }
-
-    const transBlockMatch = /TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/.exec(src);
-    if (transBlockMatch) {
-      const prefixes = [...transBlockMatch[1].matchAll(/["']([^"']+)["']/g)]
-        .map((hit) => hit[1].trim().replace(/\\/g, "/"))
-        .filter(Boolean);
-      const hubBlockMatch = /UNRELATED_HUB_IMPORTS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(src);
-      const unrelated = new Set(
-        hubBlockMatch
-          ? [...hubBlockMatch[1].matchAll(/["']([^"']+)["']/g)]
-              .map((hit) => normalizeTerritoryPath(hit[1]))
-              .filter(Boolean)
-          : [],
-      );
-      const mutantsDir = path.join(rootDir, "formal", slug, "mutants");
-      if (fs.existsSync(mutantsDir) && fs.statSync(mutantsDir).isDirectory()) {
-        for (const mf of fs.readdirSync(mutantsDir).sort()) {
-          if (mf.endsWith(".cfg") || mf.endsWith(".tla")) {
-            files.add(`formal/${slug}/mutants/${mf}`);
-          }
-        }
-      }
-      const queue = [...rootCodeFiles];
-      while (queue.length > 0 && prefixes.length > 0) {
-        const rel = queue.shift();
-        if (!rel || !/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
-        const absFile = path.join(rootDir, rel);
-        if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) continue;
-        const cleaned = stripJsCommentsRough(fs.readFileSync(absFile, "utf8"));
-        for (const impMatch of cleaned.matchAll(/(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)["']([^"']+)["']/g)) {
-          const spec = impMatch[1];
-          if (
-            !spec.startsWith("./")
-            && !spec.startsWith("../")
-            && spec !== "@wxtz/shared"
-            && !spec.startsWith("@wxtz/shared/")
-          ) {
-            continue;
-          }
-          const resolved = resolveLocalJsTsModule(rootDir, absFile, spec);
-          if (!resolved) continue;
-          const relFromRoot = path.relative(resolvedRoot, path.resolve(resolved)).replace(/\\/g, "/");
-          const targetRel = normalizeTerritoryPath(relFromRoot);
-          if (
-            !targetRel
-            || files.has(targetRel)
-            || targetRel.includes("/__tests__/")
-            || targetRel.includes("/__repro__/")
-            || unrelated.has(targetRel)
-          ) {
-            continue;
-          }
-          if (prefixes.some((prefix) => targetRel.startsWith(prefix))) {
-            files.add(targetRel);
-            queue.push(targetRel);
-          }
-        }
-      }
-    } else if (/TRANSITIVE_COVERED_PREFIXES[\s\S]*?packages\/shared\/src\//.test(src)) {
-      files.add("packages/shared/src/index.ts");
+    const normalized = new Set();
+    for (const raw of files) {
+      const norm = normalizeTerritoryPath(raw);
+      if (norm) normalized.add(norm);
     }
-
-    modelFiles.set(slug, files);
+    modelFiles.set(slug, normalized);
   }
   return modelFiles;
 }
@@ -320,7 +219,7 @@ export function buildBlueprintManifestFromInsights(rootDir, insights = [], opts 
     maxCardsPerRun:
       Number.isInteger(rawBrakes.maxCardsPerRun) && rawBrakes.maxCardsPerRun >= 1
         ? rawBrakes.maxCardsPerRun
-        : Math.max(DEFAULT_BRAKES.maxCardsPerRun, rawCards.length || 1),
+        : DEFAULT_BRAKES.maxCardsPerRun,
     maxWallSeconds:
       Number.isInteger(rawBrakes.maxWallSeconds) && rawBrakes.maxWallSeconds >= 60
         ? rawBrakes.maxWallSeconds

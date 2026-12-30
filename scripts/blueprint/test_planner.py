@@ -1986,6 +1986,52 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
         inferred = planner.infer_formal_models_for_card(card, repo_root, formal_coverage=coverage)
         self.assertIn("blind-qc-sla", inferred)
 
+    def test_dump_formal_coverage_cli_and_include_empty(self) -> None:
+        import subprocess
+
+        planner_path = SCRIPT_DIR / "planner.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            formal_dir = tmp_root / "scripts" / "formal"
+            formal_dir.mkdir(parents=True)
+            (formal_dir / "check-empty-model.mjs").write_text(
+                "export const NOTE = 'no paths';\n", encoding="utf-8"
+            )
+            self.assertEqual(planner.discover_formal_model_coverage(tmp_root), {})
+            self.assertEqual(
+                planner.discover_formal_model_coverage(tmp_root, include_empty=True),
+                {"empty-model": set()},
+            )
+            proc = subprocess.run(
+                [sys.executable, str(planner_path), "--dump-formal-coverage", "--json", "--repo-root", str(tmp_root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), {"empty-model": []})
+
+        repo_proc = subprocess.run(
+            [sys.executable, str(planner_path), "--dump-formal-coverage", "--json"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(repo_proc.returncode, 0, repo_proc.stderr)
+        expected = {k: sorted(v) for k, v in sorted(planner.discover_formal_model_coverage(REPO_ROOT).items())}
+        self.assertEqual(len(expected), 6)
+        self.assertEqual(json.loads(repo_proc.stdout), expected)
+
+        bad_proc = subprocess.run(
+            [sys.executable, str(planner_path), "--dump-formal-coverage"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+
     def test_cloud_cli_prompt_includes_auto_update_behind_and_merge_numstat_guidance(self) -> None:
         m = _make_manifest([_make_card("A", touch_paths=["packages/cloud/src/a.ts"])])
         card = m["cards"][0]
