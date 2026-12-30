@@ -941,9 +941,11 @@
       "id": "BP14-F4",
       "title": "将 dispatchWalReconciler.ts 纳入 DispatchReship COVERED_FILES",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
+      "netProdLines": 7,
+      "cloudBundleBytes": 1002627,
       "dependsOn": [
         "BP14-D1"
       ],
@@ -960,7 +962,8 @@
       "branch": "chore/bp14-f4-cover-wal-reconciler-formal",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-F4",
-      "acceptanceSummary": "对应 D3B-03 形式化纳管侧（BP13-02a 已退役 SYNC_COMMIT）：将 packages/workstation/src/drivers/dispatchWalReconciler.ts 加入 scripts/formal/check-dispatch-reship.mjs COVERED_FILES 并实跑 npm run formal:dispatch-reship 全绿。"
+      "acceptanceSummary": "对应 D3B-03 形式化纳管侧（BP13-02a 已退役 SYNC_COMMIT）：将 packages/workstation/src/drivers/dispatchWalReconciler.ts 加入 scripts/formal/check-dispatch-reship.mjs COVERED_FILES 并实跑 npm run formal:dispatch-reship 全绿。",
+      "note": "Added packages/workstation/src/drivers/dispatchWalReconciler.ts to COVERED_FILES (10->11 root, 15->16 effective) and its 6 direct unlisted leaf/support imports (shared/doudian/faultClassifier.ts, shared/envStage.ts, workstation/drivers/cdpDriverTypes.ts, workstation/egoDriver.ts, workstation/jsonParsers.ts, workstation/stateStore.ts) to TIER1_ALLOWED_SUPPORT_IMPORTS in scripts/formal/check-dispatch-reship.mjs (+7/-0, netProdLines=7). Synced .agents/skills/verify-dispatch-reship-formal/SKILL.md (+1/-0), updated cloud architecture-guards.test.ts expected count 15->16 (+2/-1), and moved dispatchWalReconciler.ts from benignTargets to REQUIRED_TIER1_FILES with a negative unlisted-sidecar test in wave2a_t10a_dispatch_dual_tier.test.ts (+19/-1). formal:dispatch-reship main (52,848 gen / 12,965 distinct / 0 deadlocks) + 5/5 mutants PASS; verify:fast 6/6 PASS (wave2a_t10a, stateful_wal_crash_conformance, wave4b, wave4c); cloud source untouched, dist/cloud/wxtz-api=1,002,627 B (smoke:cloud ok, coldStartMs=1)."
     },
     {
       "id": "BP14-F5",

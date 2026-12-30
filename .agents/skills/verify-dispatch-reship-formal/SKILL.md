@@ -20,6 +20,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 - `packages/shared/src/shippingSchedule.ts`
 - `packages/workstation/src/ego/bookingOutcome.ts`
 - `packages/workstation/src/kernel/dispatchReship.kernel.ts`
+- `packages/workstation/src/drivers/dispatchWalReconciler.ts`
 - `packages/cloud/src/services/douyinCsv/reshipAndReset.ts`
 - `packages/cloud/src/services/douyinCsv/logisticsSync.ts`
 - `packages/cloud/src/services/douyinCsv/dispatchQueue.ts`
