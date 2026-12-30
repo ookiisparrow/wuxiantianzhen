@@ -77,7 +77,9 @@
       "id": "BP15-03",
       "title": "planner.py 退役粗暴正则删注释与抠 import，统一复用 scanJsTsModuleSpecifiers",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
+      "netProdLines": 29,
+      "cloudBundleBytes": 954541,
       "profile": "light",
       "allowNetGrowth": false,
       "dependsOn": [

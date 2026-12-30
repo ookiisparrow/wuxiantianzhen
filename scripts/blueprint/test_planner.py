@@ -2023,6 +2023,57 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
         inferred = planner.infer_formal_models_for_card(card, repo_root, formal_coverage=coverage)
         self.assertIn("blind-qc-sla", inferred)
 
+    def test_discover_formal_model_coverage_uses_ast_for_tricky_specifiers_in_tmp_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            formal_dir = tmp_root / "scripts" / "formal"
+            src_dir = tmp_root / "packages" / "cloud" / "src"
+            formal_dir.mkdir(parents=True)
+            src_dir.mkdir(parents=True)
+            (formal_dir / "check-spec-model.mjs").write_text(
+                "\n".join(
+                    [
+                        "export const COVERED_FILES = Object.freeze([",
+                        '  "packages/cloud/src/entry.ts",',
+                        "]);",
+                        "export const TRANSITIVE_COVERED_PREFIXES = Object.freeze([",
+                        '  "packages/cloud/src/",',
+                        "]);",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (src_dir / "entry.ts").write_text(
+                "\n".join(
+                    [
+                        'export const API = "https://example.com/api"; import { sameLine } from "./same-line.ts";',
+                        'import { nextLine } from "./next-line.ts";',
+                        "import {",
+                        "  multiLine,",
+                        '} from "./multi-line.ts";',
+                        r'import { escaped } from ".\u002fescaped.ts";',
+                        'export const TRAP = "from \'./fake.ts\'";',
+                        'export const TRAP2 = \'import "./fake2.ts"\';',
+                        "export { sameLine, nextLine, multiLine, escaped };",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            for name in ("same-line.ts", "next-line.ts", "multi-line.ts", "escaped.ts", "fake.ts", "fake2.ts"):
+                (src_dir / name).write_text("export const v = 1;\n", encoding="utf-8")
+
+            coverage = planner.discover_formal_model_coverage(tmp_root)
+            self.assertEqual(
+                coverage["spec-model"],
+                {
+                    "packages/cloud/src/entry.ts",
+                    "packages/cloud/src/same-line.ts",
+                    "packages/cloud/src/next-line.ts",
+                    "packages/cloud/src/multi-line.ts",
+                    "packages/cloud/src/escaped.ts",
+                },
+            )
+
     def test_dump_formal_coverage_cli_and_include_empty(self) -> None:
         import subprocess
 
