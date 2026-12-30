@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,9 +10,27 @@ import { parseJsTsAst } from "../js-lexer.mjs";
 import {
   buildCsvRuleImports,
   buildSharedBrowserArtifacts,
-  findUnboundIdentifiers,
   stripAllowedImports,
 } from "../../sync-shared-browser.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+
+async function loadMutatedSyncModule(mutate, tag) {
+  const srcPath = path.join(REPO_ROOT, "scripts/sync-shared-browser.mjs");
+  const origSrc = fs.readFileSync(srcPath, "utf8");
+  const mutatedSrc = mutate(origSrc);
+  assert.notEqual(mutatedSrc, origSrc, `mutation ${tag} did not modify sync-shared-browser.mjs`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-sync-${tag}-`));
+  const tmpScripts = path.join(tmpRoot, "scripts");
+  fs.mkdirSync(tmpScripts, { recursive: true });
+  fs.symlinkSync(path.join(REPO_ROOT, "packages"), path.join(tmpRoot, "packages"), "dir");
+  fs.symlinkSync(path.join(REPO_ROOT, "scripts/audit"), path.join(tmpScripts, "audit"), "dir");
+  const tmpScript = path.join(tmpScripts, "sync-shared-browser.mjs");
+  fs.writeFileSync(tmpScript, mutatedSrc, "utf8");
+  const mod = await import(`${pathToFileURL(tmpScript).href}?t=${Date.now()}-${Math.random()}`);
+  return { mod, cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }) };
+}
 
 test("sync-shared-browser derives csv imports via AST across cst/extractors/rulesCore and preserves 20-key in-page _mod", () => {
   const art = buildSharedBrowserArtifacts();
@@ -71,28 +90,63 @@ test("stripAllowedImports rejects import attributes, re-exports, and dynamic imp
   assert.deepEqual(stripped.valueImports, [{ source: "./rulesCore.ts", imported: "bar", local: "bar" }]);
 });
 
-test("findUnboundIdentifiers catches ReferenceError hazards and respects JS lexical scopes including StaticBlock", () => {
-  const check = (src, expectedNames) => {
-    const got = findUnboundIdentifiers(src, "test.js").map((u) => u.name);
-    assert.deepEqual(got, expectedNames, `for: ${src}`);
-  };
-  check('function f() { return inferCarrierCodeFromTrackingNo("SF1"); }', ["inferCarrierCodeFromTrackingNo"]);
-  check("const a = { k: missingVal }; obj.missingProp;", ["missingVal", "obj"]);
-  check("const { a = missingDef } = srcObj;", ["missingDef", "srcObj"]);
-  check("let a = 1; ({ a: missingTarget } = { a });", ["missingTarget"]);
-  check("export { missingExp as okAlias };", ["missingExp"]);
-  check("function f(a = missingParam) { return a; }", ["missingParam"]);
-  check("class C extends MissingBase { m() {} }", ["MissingBase"]);
-  check("const fn = () => arguments.length;", ["arguments"]);
-  check("function outer() { const fn = () => arguments.length; return fn(); }", []);
-  check("for (const item of [1, 2]) { item; } item;", ["item"]);
-  check("try {} catch (err) { err; } err;", ["err"]);
-  check("switch (1) { case 1: const y = 2; break; case 2: y; break; }", []);
-  check("const v = fn(); function fn() { if (true) { var hoisted = 1; } return hoisted; }", []);
-  check('import { foo } from "./x.js"; export const y = foo;', []);
-  check("let x = 1; export { x as z };", []);
-  check("const obj = { [computedMissing]: 1, staticProp: 2 };", ["computedMissing"]);
-  check("class C { static { function inner() { var leaked = 1; let innerLet = 2; return leaked + innerLet; } leaked; innerLet; } }", ["leaked", "innerLet"]);
+test("oxlint no-undef rejects unbound identifiers and DOM globals across browser and mini-program artifacts", async () => {
+  const cases = [
+    {
+      tag: "mp-undef",
+      mutate: (src) => src.replace("export const apiErr =", "export const __bad = missingHelper();\nexport const apiErr ="),
+      pattern: /Unbound identifier.*mp-(?:weaver|buyer)\/utils\/sharedPrimitives\.ts.*missingHelper/,
+    },
+    {
+      tag: "mp-dom-window",
+      mutate: (src) => src.replace("export const apiErr =", "export const __bad = () => window.location.href;\nexport const apiErr ="),
+      pattern: /Unbound identifier.*mp-(?:weaver|buyer)\/utils\/sharedPrimitives\.ts.*'window' is not defined/,
+    },
+    {
+      tag: "mp-dom-document",
+      mutate: (src) => src.replace("export const apiErr =", "export const __bad = () => document.title;\nexport const apiErr ="),
+      pattern: /Unbound identifier.*mp-(?:weaver|buyer)\/utils\/sharedPrimitives\.ts.*'document' is not defined/,
+    },
+    {
+      tag: "admin-csv-undef",
+      mutate: (src) => src.replace(
+        'const adminCsvJs = `${csvHeader}\\n\\n${csvStripped}\\n${csvAliases}\\n`;',
+        'const adminCsvJs = `${csvHeader}\\n\\n${csvStripped}\\nvoid missingCsvHelper();\\n${csvAliases}\\n`;',
+      ),
+      pattern: /Unbound identifier.*sharedDoudianCsvParse\.js.*'missingCsvHelper' is not defined/,
+    },
+    {
+      tag: "inpage-wx-and-dom",
+      mutate: (src) => src.replace(
+        "function stripSyntheticOrderSlot(id) {",
+        "function stripSyntheticOrderSlot(id) { void window.location; void localStorage; void wx;",
+      ),
+      pattern: /Unbound identifier.*sharedRulesSnippet\.ts(?=.*'window' is not defined)(?=.*'localStorage' is not defined)(?=.*'wx' is not defined)/s,
+    },
+  ];
+  for (const c of cases) {
+    const { mod, cleanup } = await loadMutatedSyncModule(c.mutate, c.tag);
+    try {
+      assert.throws(() => mod.buildSharedBrowserArtifacts(), c.pattern, c.tag);
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test("sync-shared-browser CLI uses strict parseArgs and rejects unknown flags or positionals", () => {
+  const scriptPath = path.join(REPO_ROOT, "scripts/sync-shared-browser.mjs");
+  const badFlag = spawnSync(process.execPath, [scriptPath, "--chck"], { encoding: "utf8" });
+  assert.notEqual(badFlag.status, 0);
+  assert.match(badFlag.stderr, /Invalid CLI arguments/);
+
+  const badPos = spawnSync(process.execPath, [scriptPath, "extra"], { encoding: "utf8" });
+  assert.notEqual(badPos.status, 0);
+  assert.match(badPos.stderr, /Invalid CLI arguments/);
+
+  const ok = spawnSync(process.execPath, [scriptPath, "--check"], { encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(JSON.parse(ok.stdout).ok, true);
 });
 
 test("generated mini-program runtime primitives unify postLocalJson domain-list hint and isolate UpdateManager controllers", async () => {
@@ -151,26 +205,16 @@ test("generated mini-program runtime primitives unify postLocalJson domain-list 
 });
 
 test("buildSharedBrowserArtifacts rejects injected imports inside MP_RUNTIME_PRIMITIVES_TS", async () => {
-  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-  const srcPath = path.join(repoRoot, "scripts/sync-shared-browser.mjs");
-  const origSrc = fs.readFileSync(srcPath, "utf8");
-  const mutatedSrc = origSrc.replace(
-    "export const apiErr =",
-    'import { bogus } from "./nonexistent";\nexport const __bad = bogus();\nexport const apiErr =',
+  const { mod, cleanup } = await loadMutatedSyncModule(
+    (origSrc) => origSrc.replace(
+      "export const apiErr =",
+      'import { bogus } from "./nonexistent";\nexport const __bad = bogus();\nexport const apiErr =',
+    ),
+    "mp-zero-import",
   );
-  assert.notEqual(mutatedSrc, origSrc);
-
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-mp-zero-import-"));
   try {
-    const tmpScripts = path.join(tmpRoot, "scripts");
-    fs.mkdirSync(tmpScripts, { recursive: true });
-    fs.symlinkSync(path.join(repoRoot, "packages"), path.join(tmpRoot, "packages"), "dir");
-    fs.symlinkSync(path.join(repoRoot, "scripts/audit"), path.join(tmpScripts, "audit"), "dir");
-    const tmpScript = path.join(tmpScripts, "sync-shared-browser.mjs");
-    fs.writeFileSync(tmpScript, mutatedSrc, "utf8");
-    const mod = await import(`${pathToFileURL(tmpScript).href}?t=${Date.now()}`);
     assert.throws(() => mod.buildSharedBrowserArtifacts(), /zero-import/i);
   } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    cleanup();
   }
 });
