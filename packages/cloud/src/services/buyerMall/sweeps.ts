@@ -137,7 +137,7 @@ export async function sweepExpiredUnpaidOrdersCore(
       closedOrders++;
       releasedStockUnits += closeStep.value.releasedUnits;
     });
-    if (page.length < targetLimit) break;
+    if (page.length < pageLimit) break;
   }
 
   return {

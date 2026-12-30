@@ -147,6 +147,7 @@ export const CLOUD_INDEX_SPEC = {
   [C.REVIEW_DECISIONS]: [
     ix("reviewId"),
     ixn("idx_reviewer_createdAt", "reviewerId", "-createdAt"),
+    ixn("idx_reviewer_createdAt_id", "reviewerId", "-createdAt", "_id"),
   ],
   [C.SHIPMENTS]: [
     ix("packageId"),

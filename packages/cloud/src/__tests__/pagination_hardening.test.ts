@@ -503,3 +503,91 @@ test("BP14-D11: sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, 
   assert.ok(impRes.cancelPickupPendingPackageIds.includes(asPackageId("pkg_dy_cpp_204")));
   assert.ok(impRes.cancelPickupPendingPackageIds.includes(asPackageId("pkg_dy_z_orphan")));
 });
+
+test("BP14-D11 /interrogate: sweepExpiredUnpaidOrders continues paging when pageLimit shrinks below targetLimit and WxCloudDbAdapter does not skip equal-ts rows on concurrent removal", async () => {
+  // 1) REPRO 1: limit=5, 10 orders; ord_0 closes in page 1 (shrinking pageLimit to 4), ord_1..8 return USERPAYING, ord_9 MUST still be scanned and closed
+  const db = new InMemoryDb();
+  for (let i = 0; i < 10; i++) {
+    await db.insert(COLLECTIONS.ORDERS, mkOrder(`ord_p1_${i}`, { channel: "mp_wechat", status: "unpaid", createdAt: T0 + i }));
+  }
+  const seen: string[] = [];
+  const res = await sweepExpiredUnpaidOrders(db, T0 + 60 * MINUTE_MS, {
+    limit: 5,
+    paymentPort: {
+      async queryOrder(req) {
+        seen.push(req.outTradeNo);
+        return { tradeState: req.outTradeNo === "ord_p1_0" || req.outTradeNo === "ord_p1_9" ? "NOTPAY" : "USERPAYING" };
+      },
+    },
+  });
+  assert.equal(seen.length, 10, `expected all 10 orders scanned after pageLimit shrank, got ${seen.length}`);
+  assert.equal(res.closedOrders, 2);
+  assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_p1_9")))?.status, "closed");
+
+  // 2) REPRO 2: 101 equal-ts unpaid orders on WxCloudDbAdapter; ord_000 exits filter after batch 1 -> ord_100 MUST NOT be skipped
+  const rows = Array.from({ length: 101 }, (_, i) => ({
+    ...mkOrder(`ord_cm_${String(i).padStart(3, "0")}`, { channel: "mp_wechat", status: "unpaid", createdAt: T0 }),
+  })) as Array<Record<string, unknown>>;
+  type CondFn = { __pred: (v: unknown) => boolean; and?: (o: CondFn) => CondFn };
+  const mkCond = (pred: (v: unknown) => boolean): CondFn => ({
+    __pred: pred,
+    and(o) { return mkCond((v) => pred(v) && o.__pred(v)); },
+  });
+  let mutated = false;
+  const cmd = {
+    in: (vals: unknown[]) => mkCond((v) => vals.includes(v)),
+    gt: (x: number | string) => mkCond((v) => (typeof v === typeof x ? (v as number | string) > x : false)),
+    gte: (x: number) => mkCond((v) => typeof v === "number" && v >= x),
+    lt: (x: number) => mkCond((v) => typeof v === "number" && v < x),
+    lte: (x: number) => mkCond((v) => typeof v === "number" && v <= x),
+    and: (...cs: unknown[]) => mkCond((v) => cs.every((c) => (c as CondFn).__pred(v))),
+  };
+  const matches = (doc: Record<string, unknown>, q: Record<string, unknown>) =>
+    Object.entries(q).every(([k, c]) => (c && typeof c === "object" && "__pred" in c ? (c as CondFn).__pred(doc[k]) : doc[k] === c));
+  const mkQuery = (qObj: Record<string, unknown>, sorts: Array<[string, "asc" | "desc"]> = [], offset = 0): WxCloudQuery => ({
+    orderBy: (field, order) => mkQuery(qObj, [...sorts, [field, order]], offset),
+    skip: (n) => mkQuery(qObj, sorts, n),
+    limit: (lim) => ({
+      get: async () => {
+        const filtered = rows.filter((d) => matches(d, qObj));
+        filtered.sort((a, b) => {
+          for (const [f, dir] of sorts) {
+            const av = a[f] as number | string, bv = b[f] as number | string;
+            const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+            if (cmp !== 0) return dir === "desc" ? -cmp : cmp;
+          }
+          return 0;
+        });
+        const data = filtered.slice(offset, offset + lim).map((d) => structuredClone(d));
+        if (!mutated && data.length === 100) {
+          mutated = true;
+          const first = rows.find((d) => d._id === "ord_cm_000");
+          if (first) first.status = "paid";
+        }
+        return { data };
+      },
+    }),
+  });
+  const wxDb: WxCloudDatabase = {
+    command: cmd,
+    collection: () => ({
+      doc: (id) => ({
+        get: async () => { const f = rows.find((r) => r._id === id); return f ? { data: structuredClone(f) } : {}; },
+        set: async () => ({}),
+        remove: async () => ({ stats: { removed: 0 } }),
+      }),
+      add: async () => ({}),
+      where: (q) => mkQuery(q),
+    }),
+    runTransaction: async (fn) => fn(wxDb),
+  };
+  const wxAdapter = new WxCloudDbAdapter(wxDb);
+  const found = await wxAdapter.findWhere<OrderDoc>(
+    COLLECTIONS.ORDERS,
+    { channel: "mp_wechat", status: "unpaid", createdAt: { $gte: T0, $lte: T0 + 1000 } },
+    (o) => o._id === "ord_cm_100",
+    { orderBy: { field: "createdAt", direction: "asc" }, limit: 1 },
+  );
+  assert.equal(mutated, true);
+  assert.deepEqual(found.map((d) => d._id), ["ord_cm_100"]);
+});
