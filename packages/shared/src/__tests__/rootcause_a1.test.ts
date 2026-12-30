@@ -5,6 +5,7 @@ import {
   ERROR_CODES,
   classifyGatewayError,
   failedOutcome,
+  isOutcome,
   okOutcome,
   outcomeFromGatewayError,
   outcomeFromPostSubmitError,
@@ -77,4 +78,41 @@ test("A1 outcome contract: Outcome<T> constructors and classifyGatewayError fail
   assert.equal(notEnoughOutcome.retryable, false);
   const kdBizOutcome = outcomeFromGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 400", { provider: "kuaidi100", returnCode: "400" }));
   assert.deepEqual(kdBizOutcome, { status: "failed", retryable: false, reason: "kd100 400", faultCode: ERROR_CODES.EXTERNAL_GATEWAY_ERROR });
+});
+
+test("[D3A-03] isOutcome validates discriminated union structure and optional value predicate", () => {
+  const isNum = (v: unknown): v is number => typeof v === "number";
+  const isUndef = (v: unknown): v is undefined => v === undefined;
+
+  assert.equal(isOutcome(okOutcome(42), isNum), true);
+  assert.equal(isOutcome(okOutcome(undefined)), true);
+  assert.equal(isOutcome(okOutcome(undefined), isUndef), true);
+  assert.equal(isOutcome(failedOutcome("declined", { retryable: false, faultCode: "E1" }), isNum), true);
+  assert.equal(isOutcome(failedOutcome("retry", { retryable: true })), true);
+  assert.equal(isOutcome(unknownOutcome("timeout"), isNum), true);
+  assert.equal(isOutcome({ status: "failed", retryable: false, reason: "err", faultCode: "" }), true);
+
+  const inheritedOk = Object.assign(Object.create({ value: 42 }), { status: "ok" });
+  const rejectedCases: Array<{ label: string; value: unknown; pred?: (v: unknown) => v is unknown }> = [
+    { label: "null", value: null },
+    { label: "array", value: ["ok"] },
+    { label: "primitive", value: "ok" },
+    { label: "unknown status", value: { status: "pending", value: 1 } },
+    { label: "ok missing value", value: { status: "ok" } },
+    { label: "ok missing value with undef predicate", value: { status: "ok" }, pred: isUndef },
+    { label: "ok inherited value", value: inheritedOk },
+    { label: "ok wrong value type", value: { status: "ok", value: "nope" }, pred: isNum },
+    { label: "failed missing retryable", value: { status: "failed", reason: "err" } },
+    { label: "failed non-boolean retryable", value: { status: "failed", retryable: "no", reason: "err" } },
+    { label: "failed empty reason", value: { status: "failed", retryable: false, reason: "  " } },
+    { label: "failed non-string reason", value: { status: "failed", retryable: false, reason: 1 } },
+    { label: "failed non-string faultCode", value: { status: "failed", retryable: false, reason: "err", faultCode: 500 } },
+    { label: "unknown missing reconcileRequired", value: { status: "unknown", reason: "timeout" } },
+    { label: "unknown false reconcileRequired", value: { status: "unknown", reason: "timeout", reconcileRequired: false } },
+    { label: "unknown empty reason", value: { status: "unknown", reason: "   ", reconcileRequired: true } },
+    { label: "unknown bare status", value: { status: "unknown" } },
+  ];
+  for (const c of rejectedCases) {
+    assert.equal(isOutcome(c.value, c.pred), false, `expected isOutcome to reject ${c.label}`);
+  }
 });

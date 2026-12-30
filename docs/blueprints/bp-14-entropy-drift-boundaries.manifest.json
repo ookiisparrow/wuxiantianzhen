@@ -468,9 +468,11 @@
       "id": "BP14-D3",
       "title": "packages/shared/src/outcome.ts 新增单一真源 isOutcome 并收口 bookingOutcome",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 29,
+      "cloudBundleBytes": 998695,
       "dependsOn": [
         "BP14-D1",
         "BP14-D2"
@@ -491,7 +493,8 @@
       "branch": "fix/bp14-d3-outcome-ssot-guard",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-D3",
-      "acceptanceSummary": "对应 D3A-03：在 packages/shared/src/outcome.ts 新增单一真源 isOutcome(v, isValue?) 并由 bookingOutcome.ts:464 复用，拒绝畸形 { status: 'ok'|'unknown' } 并映射为 failedOutcome('发件执行未通过', { retryable: false })；Spike 实测 +9 净行、云包 0 B；同步运行 formal:dispatch-reship 与 formal:order-split-stock （SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。"
+      "acceptanceSummary": "对应 D3A-03：在 packages/shared/src/outcome.ts 新增单一真源 isOutcome(v, isValue?) 并由 bookingOutcome.ts:464 复用，拒绝畸形 { status: 'ok'|'unknown' } 并映射为 failedOutcome('发件执行未通过', { retryable: false })；Spike 实测 +9 净行、云包 0 B；同步运行 formal:dispatch-reship 与 formal:order-split-stock （SYNC_COMMIT 已由 BP13-02a 退役，统一经 npm run pr:merge 合入）。",
+      "note": "Added single-source-of-truth isOutcome(v, isValue?) in packages/shared/src/outcome.ts (+14, using Object.hasOwn and clientPrimitives.isRecord), removed shallow isValidOutcome in packages/workstation/src/ego/bookingOutcome.ts (+21/-7) and passed value predicates at all 3 call sites (toDispatchExecutionOutcome/toStockWriteOutcome/toCancelPickupOutcome), and allowlisted packages/shared/src/outcome.ts in scripts/formal/check-dispatch-reship.mjs TIER1_ALLOWED_SUPPORT_IMPORTS (+1) to keep workstation/src/outcome.ts untouched (outside planner scope whitelist). netProdLines=29 (packages +28, formal script +1); dist/cloud/wxtz-api=998,695 B (isOutcome pruned, 0 B vs BP14-A3+BP14-D2); formal:dispatch-reship (52,848 gen / 12,965 distinct / 0 deadlocks + 5/5 mutants) and formal:order-split-stock (842 gen / 252 distinct / 0 deadlocks + 4/4 mutants) PASS; smoke:cloud ok."
     },
     {
       "id": "BP14-E2",
