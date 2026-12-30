@@ -579,3 +579,140 @@ test("BP14-D5.3: sweepUnscheduledMpPickups trips BatchSystemicFaultTracker on 5t
   await assert.rejects(() => sweepUnscheduledMpPickups(db, ports.logistics, T0), /ECONNRESET/);
   assert.equal(pickupLockFails, SYSTEMIC_DB_IO_FAILURE_THRESHOLD);
 });
+
+test("BP14-D5.4 (/interrogate): preserves faultTracker on TxAbortSentinel & already-alerted skip, maps DATABASE_TRANSACTION_CONFLICT to cas_skipped, quarantines invalid targetId, and survives 2-call DB blip in pickup sweep", async () => {
+  // 1) dispatch.ts: TxAbortSentinel between 4 and 1 DB IO error must NOT reset faultTracker
+  const dbDisp = new InMemoryDb();
+  const w = mkWeaver("usr_d5_int_w", { weaverNo: "ZJ26601", pool: "mp", acceptingOrders: true, consecutiveTimeouts: 0 });
+  await putMany(dbDisp, [[COLLECTIONS.USERS, w]]);
+  for (let i = 1; i <= 6; i++) {
+    const pid = asPackageId(`pkg_d5_txab_${i}`);
+    await putMany(dbDisp, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { status: "offered", assignedWeaverId: w._id, attemptCount: 1, orderIds: [asOrderId(`ord_d5_txab_${i}`)] })],
+      [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pid, 1), pid, w._id, { attemptNo: 1, status: "pending", expireAt: T0 - MINUTE_MS })],
+    ]);
+  }
+  let txIdx = 0;
+  const origDispTx = dbDisp.transaction.bind(dbDisp);
+  dbDisp.transaction = (async <T>(fn: Parameters<typeof dbDisp.transaction<T>>[0]): Promise<T> => {
+    txIdx++;
+    if (txIdx <= 4 || txIdx === 6) throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" });
+    return origDispTx(async (tx) => {
+      const origAu = tx.atomicUpdate.bind(tx);
+      const auWrapper: typeof tx.atomicUpdate = async (col, id, guard, mutate) => {
+        if (col === COLLECTIONS.ORDER_PACKAGES && String(id) === "pkg_d5_txab_5") return { updated: false, doc: null };
+        return origAu(col, id, guard, mutate);
+      };
+      tx.atomicUpdate = auWrapper;
+      return fn(tx);
+    });
+  }) as typeof dbDisp.transaction;
+  await assert.rejects(() => sweepOffersAndStalledPackages(dbDisp, T0), /ECONNRESET/);
+  assert.equal(txIdx, 6);
+
+  // 2) dispatch.ts: exhausted DATABASE_TRANSACTION_CONFLICT maps to cas_skipped (no quarantine DLQ)
+  const dbConf = new InMemoryDb();
+  const pkgC = mkPkg("pkg_d5_conf", { status: "offered", assignedWeaverId: w._id, attemptCount: 1, orderIds: [asOrderId("ord_d5_conf")] });
+  const offC = mkOffer(dispatchOfferId(pkgC._id, 1), pkgC._id, w._id, { attemptNo: 1, status: "pending", expireAt: T0 - MINUTE_MS });
+  await putMany(dbConf, [[COLLECTIONS.USERS, w], [COLLECTIONS.ORDER_PACKAGES, pkgC], [COLLECTIONS.DISPATCH_OFFERS, offC]]);
+  dbConf.transaction = (async () => {
+    throw Object.assign(new Error("DATABASE_TRANSACTION_CONFLICT"), { code: "DATABASE_TRANSACTION_CONFLICT" });
+  }) as typeof dbConf.transaction;
+  const confRes = await sweepOffersAndStalledPackages(dbConf, T0);
+  assert.equal(confRes.timedOutOffers, 0);
+  assert.equal((await listOpenDeadLetters(dbConf, 10)).filter((d) => d.scene === DLQ_INVARIANT_QUARANTINE_SCENE).length, 0);
+
+  // 3) photoReviewOps.ts: invalid targetId is quarantined without blocking healthy overdue review
+  const dbBad = new InMemoryDb();
+  const pkgOk = mkPkg("pkg_d5_valid", { status: "photo_review", assignedWeaverId: w._id, orderIds: [asOrderId("ord_d5_valid")] });
+  const mkRevDoc = (id: string, targetId: string, extra?: Partial<PhotoReviewDoc>): PhotoReviewDoc => ({
+    _id: asPhotoReviewId(id),
+    scene: "shipment_qc",
+    targetId: targetId as PhotoReviewDoc["targetId"],
+    weaverId: w._id,
+    skuCode: asSkuCode("TZ-SASA-01"),
+    photoSlots: { frontOnScaleCard: "cloud://f.jpg", sidePlumpness: "cloud://s.jpg" },
+    photoFileIds: ["cloud://f.jpg", "cloud://s.jpg"],
+    imageHashes: ["h1", "h2"],
+    isCalibrationSample: false,
+    duplicateFlag: false,
+    requiredVotes: 1,
+    voteCount: 0,
+    status: "pending",
+    slaDeadlineAt: T0 - MINUTE_MS,
+    version: 1,
+    createdAt: T0 - 3 * HOUR_MS,
+    ...extra,
+  });
+  await putMany(dbBad, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, pkgOk],
+    [COLLECTIONS.PHOTO_REVIEWS, mkRevDoc("rev_d5_bad_tgt", "pkg/bad")],
+    [COLLECTIONS.PHOTO_REVIEWS, mkRevDoc("rev_d5_valid", pkgOk._id)],
+  ]);
+  const badTgtRes = await sweepPhotoReviewSla(dbBad, T0);
+  assert.equal(badTgtRes.escalatedToAdmin, 1);
+  assert.ok((await dbBad.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId("rev_d5_valid")))?.slaAlertedAt);
+  assert.equal((await listOpenDeadLetters(dbBad, 10)).some((d) => d.scene === DLQ_INVARIANT_QUARANTINE_SCENE && d.targetId === "rev_d5_bad_tgt"), true);
+
+  // 4) photoReviewOps.ts: already-alerted review skip does not reset faultTracker
+  const dbSkip2 = new InMemoryDb();
+  const skipItems2: Array<[Parameters<typeof putMany>[1][number][0], Parameters<typeof putMany>[1][number][1]]> = [[COLLECTIONS.USERS, w]];
+  for (let i = 0; i < 17; i++) {
+    const pid = asPackageId(`pkg_d5_s2_${i}`);
+    skipItems2.push([COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { status: "photo_review", assignedWeaverId: w._id, orderIds: [asOrderId(`ord_d5_s2_${i}`)] })]);
+    skipItems2.push([COLLECTIONS.PHOTO_REVIEWS, mkRevDoc(`rev_d5_s2_${i}`, pid, i === 16 ? { slaAlertedAt: T0 - 1000 } : undefined)]);
+  }
+  await putMany(dbSkip2, skipItems2);
+  const origFwSkip = dbSkip2.findWhere.bind(dbSkip2);
+  dbSkip2.findWhere = (async (...args: Parameters<typeof dbSkip2.findWhere>) => {
+    const rows = await origFwSkip(...args);
+    if (args[0] === COLLECTIONS.PHOTO_REVIEWS) {
+      return [...rows].sort((a, b) => Number(String((a as { _id?: unknown })._id).split("_")[3]) - Number(String((b as { _id?: unknown })._id).split("_")[3]));
+    }
+    return rows;
+  }) as typeof dbSkip2.findWhere;
+  let s2Started = 0;
+  let s2ReadyRes: (() => void) | undefined;
+  const s2Ready = new Promise<void>((r) => { s2ReadyRes = r; });
+  const s2Gates = new Map<number, () => void>();
+  dbSkip2.transaction = (async () => {
+    const idx = s2Started++;
+    if (s2Started === 16) s2ReadyRes?.();
+    await new Promise<void>((r) => { s2Gates.set(idx, r); });
+    if (idx < 8) throw Object.assign(new Error(`ECONNRESET_${idx}`), { code: "ECONNRESET" });
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "cas");
+  }) as typeof dbSkip2.transaction;
+  const s2Promise = sweepPhotoReviewSla(dbSkip2, T0);
+  await s2Ready;
+  for (let i = 0; i < 4; i++) s2Gates.get(i)?.();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  for (let i = 4; i < 16; i++) s2Gates.get(i)?.();
+  await assert.rejects(() => s2Promise, /ECONNRESET_4/);
+
+  // 5) fulfillment.ts: 2-call transient db.transaction outage survives entity #1 inside recordDeadLetter and completes healthy shipments
+  const dbPu = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const wAddr = { _id: "addr_d5p_w" as const, ownerUserId: w._id, type: "weaver_send" as const, contactName: "张织女", contactPhone: "13800001111", province: "浙江省", city: "杭州市", district: "西湖区", detail: "测试路1号", isDefault: true, updatedAt: T0 };
+  const bAddr = { _id: "addr_d5p_b" as const, ownerUserId: asUserId("usr_d5p_b"), type: "buyer_recv" as const, contactName: "李买家", contactPhone: "13900002222", province: "上海市", city: "上海市", district: "徐汇区", detail: "测试路2号", isDefault: true, updatedAt: T0 };
+  await putMany(dbPu, [[COLLECTIONS.ADDRESSES, wAddr], [COLLECTIONS.ADDRESSES, bAddr]]);
+  for (let i = 1; i <= 3; i++) {
+    const pid = asPackageId(`pkg_d5p_${i}`);
+    const oid = asOrderId(`ord_d5p_${i}`);
+    await putMany(dbPu, [
+      [COLLECTIONS.ORDERS, mkOrder(oid, { buyerUserId: bAddr.ownerUserId, receiverAddrId: bAddr._id })],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "ready_to_ship", assignedWeaverId: w._id, orderIds: [oid] })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "ready_to_ship", senderAddrId: wAddr._id, receiverAddrId: bAddr._id })],
+    ]);
+  }
+  let puTxCalls = 0;
+  const origPuTx = dbPu.transaction.bind(dbPu);
+  dbPu.transaction = (async <T>(fn: Parameters<typeof dbPu.transaction<T>>[0]): Promise<T> => {
+    puTxCalls++;
+    if (puTxCalls <= 2) throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" });
+    return origPuTx(fn);
+  }) as typeof dbPu.transaction;
+  const puRes = await sweepUnscheduledMpPickups(dbPu, ports.logistics, T0);
+  assert.equal(puRes.scheduledCount, 2);
+  assert.equal(puRes.errors.length, 1);
+});

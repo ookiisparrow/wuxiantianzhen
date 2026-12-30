@@ -308,20 +308,26 @@ export async function sweepUnscheduledMpPickups(db: DbAdapter, logisticsPort: Lo
       faultTracker.recordSuccess();
       if (res.scheduled) scheduledCount++; if (res.movedToManualHold) escalatedToManualHold++;
     } catch (err: unknown) {
-      if (isSystemicDbIoError(err)) faultTracker.recordDbIoFailure(err);
+      const isSysIo = isSystemicDbIoError(err);
+      if (isSysIo) faultTracker.recordDbIoFailure(err);
       else if (!(err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT)) faultTracker.recordSuccess();
       const msg = err instanceof Error ? err.message : String(err);
       errors.push({ packageId: s.packageId, error: msg });
-      await recordDeadLetter(db, {
-        service: "kuaidi100", operation: "sweep_schedule_mp_pickup", targetId: s.packageId,
-        errorMessage: msg, payload: { shipmentId: s._id }, nowUtcMs,
-      });
-      await emitFulfillmentAlert(db, {
-        key: `kd100_sweep_err_${s.packageId}`, userId: pkg.assignedWeaverId ?? pkg.buyerUserId ?? "admin", role: pkg.assignedWeaverId ? "weaver" : "buyer",
-        relatedId: s.packageId, scene: "kuaidi100_sweep_schedule_error", nowUtcMs,
-        content: `小程序包裹 ${s.packageId} 定时补约快递100发生异常：${msg}，请及时核实发件状态`,
-        payload: { packageId: s.packageId, shipmentId: s._id, error: msg },
-      });
+      try {
+        await recordDeadLetter(db, {
+          service: "kuaidi100", operation: "sweep_schedule_mp_pickup", targetId: s.packageId,
+          errorMessage: msg, payload: { shipmentId: s._id }, nowUtcMs,
+        });
+        await emitFulfillmentAlert(db, {
+          key: `kd100_sweep_err_${s.packageId}`, userId: pkg.assignedWeaverId ?? pkg.buyerUserId ?? "admin", role: pkg.assignedWeaverId ? "weaver" : "buyer",
+          relatedId: s.packageId, scene: "kuaidi100_sweep_schedule_error", nowUtcMs,
+          content: `小程序包裹 ${s.packageId} 定时补约快递100发生异常：${msg}，请及时核实发件状态`,
+          payload: { packageId: s.packageId, shipmentId: s._id, error: msg },
+        });
+      } catch (alertErr: unknown) {
+        if (!isSysIo || !isSystemicDbIoError(alertErr)) throw alertErr;
+        console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepUnscheduledMpPickups.alertWriteSkippedOnDbIo", packageId: s.packageId, message: alertErr instanceof Error ? alertErr.message : String(alertErr) }));
+      }
     }
   }
   return { retriedCount, scheduledCount, escalatedToManualHold, errors };

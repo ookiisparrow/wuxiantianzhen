@@ -9,7 +9,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver, summarizeWeaverBacklog, toCapacityWeaverInput } from "../kit/capacity.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { isWithinDispatchWindowCst } from "../kit/config.ts";
-import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds, releaseConfigLease, type DbAdapter, type TxDbAdapter } from "../kit/db.ts";
+import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds, isRetryableTxConflictError, releaseConfigLease, type DbAdapter, type TxDbAdapter } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId } from "../kit/ids.ts";
@@ -895,7 +895,9 @@ export async function sweepOffersAndStalledPackages(
           return true;
         });
       } catch (err: unknown) {
-        if (err instanceof TxAbortSentinel) return false;
+        if (err instanceof TxAbortSentinel || isRetryableTxConflictError(err)) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约超时回退并发冲突");
+        }
         throw err;
       }
     });
