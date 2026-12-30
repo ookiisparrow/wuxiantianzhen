@@ -369,3 +369,36 @@ void test("Repository integration: suppression-guard and ratchet baseline stay g
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+void test("SSOT exports: WORKSPACE_PACKAGES, regex/validators, ratchet aliases, and AGENTS.md thresholds match baseline", async () => {
+  const guard = (await loadSuppressionGuard()) as SuppressionGuardModule & {
+    PROD_PACKAGE_DIRS: readonly { name: string; relDir: string }[];
+    WORKSPACE_PACKAGES: readonly string[];
+    LINT_DISABLE_TEST_RE: RegExp;
+    TS_SUPPRESSION_RE: RegExp;
+    WORKAROUND_MARKER_RE: RegExp;
+    inspectLintDisableComment: (text: string) => { ok: boolean; ruleId?: string; message?: string };
+    inspectSuppressionMetadata: (text: string, todayIso: string, maxExpiresIso: string) => string[];
+    inspectSuppressionComment: (text: string, todayIso: string, maxExpiresIso: string, isProd?: boolean) => Array<{ ruleId: string; message: string }>;
+  };
+  const ratchet = (await loadRatchet()) as RatchetModule & {
+    RATCHET_PACKAGES: readonly string[];
+    ALL_LINE_GUARD_PACKAGES: readonly { name: string; relDir: string }[];
+  };
+
+  assert.equal(ratchet.RATCHET_PACKAGES, guard.WORKSPACE_PACKAGES);
+  assert.equal(ratchet.ALL_LINE_GUARD_PACKAGES, guard.PROD_PACKAGE_DIRS);
+  assert.deepEqual(guard.WORKSPACE_PACKAGES, ["shared", "cloud", "workstation", "admin", "mp-weaver", "mp-buyer"]);
+  assert.equal(guard.WORKAROUND_MARKER_RE.test('reason="workaround: temp"'), true);
+  assert.equal(guard.LINT_DISABLE_TEST_RE.test("// oxlint-disable-next-line eqeqeq"), true);
+  assert.equal(guard.TS_SUPPRESSION_RE.test("// @ts-expect-error"), true);
+  assert.equal(guard.inspectLintDisableComment("/* oxlint-disable wxtz/pure-kernel */").ok, false);
+  const maxIso = guard.addDaysIso(FIXED_TODAY, 90);
+  assert.ok(guard.inspectSuppressionMetadata("// @ts-ignore", FIXED_TODAY, maxIso).length > 0);
+  assert.ok(guard.inspectSuppressionComment('// reason="workaround: temp"', FIXED_TODAY, maxIso, true).some((h) => h.ruleId === "B02_workaround_marker"));
+
+  const baseline = ratchet.loadBaseline();
+  const agentsMd = fs.readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
+  assert.match(agentsMd, new RegExp(`单文件 \`<= ${String(baseline.defaultMaxFileLines)}\` 行`));
+  assert.match(agentsMd, new RegExp(`叙事注释 \`<= ${String(baseline.maxProseCommentLines)}\` 行`));
+});

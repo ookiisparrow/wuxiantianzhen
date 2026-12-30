@@ -18,12 +18,12 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
+import { WORKSPACE_PACKAGES } from "./audit/suppression-guard.mjs";
 import { isFixPrTitle } from "./check-pr-metadata.mjs";
 import { collectChangedRepoFiles, resolveDiffBase } from "./diff-base.mjs";
 import { evaluateTestRun } from "./run-tests.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const WORKSPACE_PACKAGES = ["shared", "cloud", "admin", "mp-buyer", "mp-weaver", "workstation"];
 
 const JS_TEST_FILE_RE = /(?:^|\/)(?:[^/]+\.(?:test|spec)\.(?:[cm]?[jt]sx?))$/;
 const PY_TEST_FILE_RE = /(?:^|\/)test_[^/]+\.py$/;
