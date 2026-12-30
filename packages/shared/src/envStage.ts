@@ -58,7 +58,10 @@ export function resolveEnvStageFromEnv(
   return String(env.NODE_ENV ?? "").trim().toLowerCase() === "production" ? "prod" : "local";
 }
 
-const EXACT_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"]);
+const EXACT_LOOPBACK_HOSTS = new Set([
+  "localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1",
+  "0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:0:0",
+]);
 
 export function isLoopbackHostname(rawHostname: string): boolean {
   const norm = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
