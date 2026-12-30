@@ -733,9 +733,12 @@
       "id": "BP14-D8",
       "title": "ExternalOrderIndexDoc 写侧判别联合与旧文档读侧兼容",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 11,
+      "cloudBundleBytes": 940963,
+      "note": "Added unexported ExternalOrderIndexBase, FulfillmentExternalOrderIndex (indexPurpose: 'fulfillment', returnStationResale?: never, resaleRefundId?: never), ResaleDedupExternalOrderIndex (parentExternalOrderId?: never, indexPurpose: 'resale_dedup', returnStationResale: true, resaleRefundId: RefundId), and ExternalOrderIndexWriteDoc discriminated union in packages/shared/src/schemas.ts (+15/-4), keeping ExternalOrderIndexDoc intact for legacy read compatibility and classifyExternalOrderIndex. Tightened buildFulfillmentIdx, insertFulfillmentExternalOrderIndex, rebindFulfillmentExternalOrderIndexTx, and claimResaleDedupExternalOrderIndexTx return types and narrowed all 4 db.insert/tx.insert/tx.put calls in packages/cloud/src/kit/orderLifecycle.ts (+13/-13) to single-member <FulfillmentExternalOrderIndex> / <ResaleDedupExternalOrderIndex> (avoiding pre-existing kit/db.ts DbRelaxedDocInput<NoInfer<Union>> collapse found by /interrogate; tracked in #309). Added 13 compile-time @ts-expect-error proofs (including 4 direct tx.insert/tx.put single-member proofs), positive proofs, and a runtime Object.hasOwn canonical-shape test in packages/cloud/src/__tests__/typed_db_compile_guards.test.ts (+106/-0). netProdLines=+11; dist/cloud/wxtz-api=940,963 B (0 B delta vs BP14-D7; headroom 72,797 B / 71.09 KiB); smoke:cloud ok (coldStartMs=0.91ms); formal:blind-qc-sla (6,975/1,877/0 + 4/4), order-split-stock (842/252/0 + 4/4), and webhook-out-of-order (68,699/3,077/0 + 6/6) all PASS. Fixes F-e6550b57.",
       "dependsOn": [
         "BP14-D7"
       ],
