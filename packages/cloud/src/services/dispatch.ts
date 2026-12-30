@@ -131,8 +131,9 @@ async function releaseDispatchTickLock(db: DbAdapter, holderId: string, now: num
   if (!released) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId, ...(releaseErr ? { error: releaseErr } : {}) }));
 }
 const EMPTY_ORDER_IDS_HOLD_REASON = "包裹关联子订单列表为空（orderIds 为空），已拦截自动派单并转人工核查";
-const hasEmptyOrderIds = (pkg: OrderPackageDoc): boolean => !Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0;
-const normalizeOrderIdList = (ids: unknown): OrderPackageDoc["orderIds"] => (Array.isArray(ids) ? ids : []);
+const normalizeOrderIdList = (ids: unknown): string[] =>
+  Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()) : [];
+const hasEmptyOrderIds = (pkg: OrderPackageDoc): boolean => normalizeOrderIdList(pkg.orderIds).length === 0;
 async function emitDispatchPkgAlert(db: DbAdapter, pkg: OrderPackageDoc, p: { ticketId: string; alertId: string; scene: string; reason: string; contentPrefix: string; contentSuffix: string; now: number }): Promise<void> {
   const safeExternalOrderIds = Array.isArray(pkg.externalOrderIds) ? pkg.externalOrderIds : [];
   const label = safeExternalOrderIds.join("/") || normalizeOrderIdList(pkg.orderIds).join("/") || "无关联订单号";
@@ -178,14 +179,15 @@ async function holdPackageAndReleaseStockTx(
   opts: { expectedStatus: "confirming" | "waiting_dispatch"; requireSameVersion: boolean; requireEmptyOrderIds?: boolean; now: number },
 ): Promise<boolean> {
   const preStockIds = await findStockDocIdsForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id });
+  let heldOrderIds: string[] | null = null;
   try {
-    return await db.transaction(async (tx) => {
+    heldOrderIds = await db.transaction(async (tx) => {
       const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-      if (!freshPkg || freshPkg.status !== opts.expectedStatus || hasActiveAftersaleFreeze(freshPkg)) return false;
-      if (opts.requireSameVersion && freshPkg.version !== pkg.version) return false;
-      if (opts.requireEmptyOrderIds && !hasEmptyOrderIds(freshPkg)) return false;
+      if (!freshPkg || freshPkg.status !== opts.expectedStatus || hasActiveAftersaleFreeze(freshPkg)) return null;
+      if (opts.requireSameVersion && freshPkg.version !== pkg.version) return null;
+      if (opts.requireEmptyOrderIds && !hasEmptyOrderIds(freshPkg)) return null;
       const freshOrderIds = normalizeOrderIdList(freshPkg.orderIds);
-      const stockDocIds = new Set<string>(preStockIds);
+      const stockDocIds = new Set<WeaverStockId>(preStockIds);
       if (freshPkg.reservedStockDocId) stockDocIds.add(freshPkg.reservedStockDocId);
       if (freshPkg.isReadyStockReuse && freshPkg.assignedWeaverId) {
         for (const item of freshPkg.itemsSnapshot) stockDocIds.add(weaverStockId(freshPkg.assignedWeaverId, item.skuCode));
@@ -195,18 +197,31 @@ async function holdPackageAndReleaseStockTx(
           if (ord.reservedStockDocId) stockDocIds.add(ord.reservedStockDocId);
         }
       }
+      await releaseStockReservationByIdsTx(tx, { stockDocIds: [...stockDocIds], orderIds: freshOrderIds, packageId: freshPkg._id, nowUtcMs: opts.now });
+      const hasStockPtr = Boolean(freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId);
+      const hasRemaining = hasStockPtr && stockDocIds.size > 0 && [...(await getManyByIds<WeaverStockDoc>(tx, COLLECTIONS.WEAVER_STOCK, [...stockDocIds])).values()]
+        .some((st) => st.reservations.some((r) => r.packageId === freshPkg._id || String(r.orderId) === freshPkg._id));
       const clearStockPatch = {
-        ...(freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
+        ...(hasStockPtr && !hasRemaining ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
         ...(Array.isArray(freshPkg.orderIds) ? {} : { orderIds: [] }),
       };
-      if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", clearStockPatch, opts.now)).moved) return false;
-      await releaseStockReservationByIdsTx(tx, { stockDocIds: [...stockDocIds], orderIds: freshOrderIds, packageId: freshPkg._id, nowUtcMs: opts.now });
-      return true;
+      if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", clearStockPatch, opts.now)).moved) throw new TxAbortSentinel();
+      return freshOrderIds;
     });
   } catch (err: unknown) {
     if (isCasAbort(err)) return false;
     throw err;
   }
+  if (!heldOrderIds) return false;
+  const leftoverIds = await findStockDocIdsForOrderOrPackage(db, { orderIds: heldOrderIds, packageId: pkg._id });
+  if (leftoverIds.length > 0) {
+    await db.transaction(async (tx) => {
+      const live = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+      if (!live || live.status !== "manual_hold") return;
+      await releaseStockReservationByIdsTx(tx, { stockDocIds: leftoverIds, orderIds: heldOrderIds!, packageId: pkg._id, nowUtcMs: opts.now });
+    });
+  }
+  return true;
 }
 async function notifyWeaverEvent(
   db: DbAdapter,

@@ -479,15 +479,16 @@ async function buildBagStickerReplenishReplay(db: DbAdapter, p: { weaverId: User
   return { ...p, status: "sent" as const, createdCount: codes.length, remainingCountAfter: unusedStickers.length, codes, csvContent: buildBagStickerCsv(codes, p.weaverNo, p.weaverId, p.batchId), idempotentReplay: true };
 }
 const shaHex = (s: string, len: number): string => crypto.createHash("sha256").update(s).digest("hex").slice(0, len).toUpperCase();
-const buildDeterministicReplenishCodes = (weaverNo: string, batchId: string, qty: number): string[] => {
-  const prefix = weaverNo.toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "WVR", tag = shaHex(batchId, 8);
+const buildDeterministicReplenishCodes = (prefix: string, weaverId: string, batchId: string, qty: number): string[] => {
+  const tag = shaHex(`${weaverId}:${batchId}`, 8);
   return Array.from({ length: qty }, (_, i) => `${prefix}-R${tag}-${String(i + 1).padStart(3, "0")}`);
 };
 function isReplenishClaimable(doc: SystemConfigDoc, now: number): boolean {
   if (readConfigValue<string | undefined>(doc, "batchId", undefined)) return false;
   if (readConfigValue<boolean>(doc, "inFlight", true) === false) return true;
   const exp = readConfigValue<number | undefined>(doc, "inFlightExpiresAt", undefined);
-  return typeof exp === "number" && Number.isFinite(exp) && exp > 0 ? exp <= now : typeof doc.updatedAt === "number" && Number.isFinite(doc.updatedAt) && now - doc.updatedAt >= BAG_REPLENISH_INFLIGHT_TTL_MS;
+  if (typeof exp === "number" && Number.isFinite(exp) && exp > 0) return exp <= now;
+  return now - (typeof doc.updatedAt === "number" && Number.isFinite(doc.updatedAt) ? doc.updatedAt : 0) >= BAG_REPLENISH_INFLIGHT_TTL_MS;
 }
 export async function recordBagStickerReplenishment(
   db: DbAdapter, params: { weaverId: UserId; mode: "solo" | "yarn"; qty?: number; note?: string; batchId?: string; idempotencyKey?: string; operatorId: string; nowUtcMs?: number },
@@ -497,6 +498,7 @@ export async function recordBagStickerReplenishment(
   const customNote = params.note?.trim() || undefined, explicitBatchId = params.batchId?.trim() || undefined, idempotencyKey = params.idempotencyKey?.trim() || undefined;
   const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
   if (!weaver || weaver.funnelStage !== "approved" || weaver.exitStatus === "exited") vErr("仅可为正式在岗织女登记袋码补寄");
+  if (!Number.isSafeInteger(qty) || qty < 1 || qty > MAX_STICKER_BATCH_SIZE) vErr(`参数 qty 必须在 1 到 ${MAX_STICKER_BATCH_SIZE} 之间`);
   const weaverNo = weaver.weaverNo ?? weaver._id;
   const idemDocId = idempotencyKey ? `${BAG_REPLENISH_PREFIX}idem:${idempotencyKey}` : explicitBatchId ? `${BAG_REPLENISH_PREFIX}batch:${explicitBatchId}` : undefined;
   const dupErr = (msg: string) => new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, msg);
@@ -506,13 +508,28 @@ export async function recordBagStickerReplenishment(
   const tryReplay = (doc: SystemConfigDoc | null) => {
     const doneBatchId = readStr(doc, "batchId");
     if (!doc || !doneBatchId) return null;
-    if (readConfigValue<string | undefined>(doc, "weaverId", weaverId) !== weaverId) throw dupErr("幂等键已绑定其他织女，请勿复用");
+    if (readStr(doc, "weaverId") !== weaverId) throw dupErr("幂等键已绑定其他织女，请勿复用");
     return buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode: readConfigValue<"solo" | "yarn">(doc, "mode", mode), qty: readConfigValue<number>(doc, "qty", qty), batchId: doneBatchId });
   };
   let plannedBatchId = explicitBatchId ?? (idempotencyKey ? `BAG_IDEM_${shaHex(`${weaverId}:${idempotencyKey}`, 10)}` : undefined);
-  let leaseToken: string | undefined, tookOverInFlight = false;
+  let codePrefix = weaverNo.toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "WVR", leaseToken: string | undefined;
   const isMyLease = (cur: SystemConfigDoc) => !readStr(cur, "batchId") && readStr(cur, "leaseToken") === leaseToken;
-  const claimVal = (inFlightBatchId: string | undefined) => ({ weaverId, mode, qty, inFlight: true, inFlightBatchId, leaseToken, inFlightExpiresAt: now + BAG_REPLENISH_INFLIGHT_TTL_MS });
+  const claimVal = (inFlightBatchId: string | undefined) => ({ weaverId, mode, qty, inFlight: true, inFlightBatchId, inFlightCodePrefix: codePrefix, leaseToken, inFlightExpiresAt: now + BAG_REPLENISH_INFLIGHT_TTL_MS });
+  const mkRec = (batchId: string, wNo: string, remBefore: number, remAfter: number, codeLen: number): BagStickerReplenishRecord => ({
+    weaverId, weaverNo: wNo, mode, qty, batchId, ...(idempotencyKey ? { idempotencyKey } : {}), remainingBefore: remBefore, unusedCountAfter: remAfter, replenishedAt: now, operatorId: params.operatorId,
+    note: customNote ?? `${mode === "yarn" ? "随本周毛线合并" : "异地独立"}补寄 ${codeLen} 枚（批次 ${batchId}）`,
+  });
+  const finalizeTx = async (rec: BagStickerReplenishRecord) => {
+    const latestDoc = mkCfgDoc(`${BAG_REPLENISH_PREFIX}${weaverId}`, BAG_REPLENISH_KIND, { ...rec });
+    if (!(idemDocId && leaseToken)) { await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, latestDoc); return null; }
+    const fin = await db.transaction(async (tx) => {
+      const saved = await tx.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId, isMyLease, () => mkCfgDoc(idemDocId, BAG_REPLENISH_IDEM_KIND, { ...rec }));
+      if (!saved.updated) return { ok: false as const, doc: saved.doc };
+      await tx.put<SystemConfigDoc>(COLLECTIONS.CONFIG, latestDoc);
+      return { ok: true as const, doc: saved.doc };
+    });
+    return fin.ok ? null : (tryReplay(fin.doc) ?? (() => { throw dupErr("袋码补寄租约已被接管，请勿重复提交"); })());
+  };
   if (idemDocId) {
     const existingReplay = tryReplay(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId));
     if (existingReplay) return existingReplay;
@@ -522,19 +539,20 @@ export async function recordBagStickerReplenishment(
       const takeover = await db.atomicUpdate<SystemConfigDoc>(
         COLLECTIONS.CONFIG, idemDocId,
         (cur) => {
-          const curW = readStr(cur, "weaverId"), curQ = readConfigValue<number | undefined>(cur, "qty", undefined);
-          if ((curW && curW !== weaverId) || (readStr(cur, "inFlightBatchId") && typeof curQ === "number" && curQ !== qty)) { mismatch = true; return false; }
+          const curW = readStr(cur, "weaverId"), curQ = readConfigValue<number | undefined>(cur, "qty", undefined), curM = readStr(cur, "mode"), curB = readStr(cur, "inFlightBatchId");
+          if (curW !== weaverId || (typeof curQ === "number" && curQ !== qty) || (curM && curM !== mode) || (explicitBatchId && curB && curB !== explicitBatchId)) { mismatch = true; return false; }
           return isReplenishClaimable(cur, now);
         },
-        (cur) => { plannedBatchId = readStr(cur, "inFlightBatchId") ?? plannedBatchId; return mkCfgDoc(idemDocId, BAG_REPLENISH_IDEM_KIND, claimVal(plannedBatchId), { weaverId, mode, qty }); },
+        (cur) => {
+          plannedBatchId = readStr(cur, "inFlightBatchId") ?? plannedBatchId;
+          codePrefix = readStr(cur, "inFlightCodePrefix") ?? codePrefix;
+          return mkCfgDoc(idemDocId, BAG_REPLENISH_IDEM_KIND, claimVal(plannedBatchId), { weaverId, mode, qty });
+        },
       );
       if (!takeover.updated) {
         if (mismatch) throw dupErr("幂等键参数与原请求不一致，请勿复用");
-        const racedReplay = tryReplay(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId));
-        if (racedReplay) return racedReplay;
-        throw dupErr("袋码补寄请求正在处理中，请勿重复提交");
+        return (await tryReplay(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId))) ?? (() => { throw dupErr("袋码补寄请求正在处理中，请勿重复提交"); })();
       }
-      tookOverInFlight = true;
     }
   } else {
     const prevDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${BAG_REPLENISH_PREFIX}${weaverId}`);
@@ -543,43 +561,33 @@ export async function recordBagStickerReplenishment(
       return buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode, qty, batchId: prevBatchId });
     }
   }
-  if (!tookOverInFlight && explicitBatchId && (await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, batchId: explicitBatchId }, undefined, { limit: 1 })).length > 0) {
-    if (idemDocId && leaseToken) {
-      const done = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId, isMyLease, () => mkCfgDoc(idemDocId, BAG_REPLENISH_IDEM_KIND, { weaverId, mode, qty, batchId: explicitBatchId }));
-      if (!done.updated) return tryReplay(done.doc) ?? (() => { throw dupErr("袋码补寄请求已被其他请求接管，请刷新重试"); })();
+  const detCodes = idemDocId && plannedBatchId ? buildDeterministicReplenishCodes(codePrefix, weaverId, plannedBatchId, qty) : undefined;
+  if (explicitBatchId) {
+    const existing = await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, batchId: explicitBatchId });
+    const detSet = detCodes ? new Set(detCodes) : null;
+    if (existing.length > 0 && (existing.length >= qty || !detSet || existing.some((s) => !detSet.has(s.code)))) {
+      const replay = await buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode, qty, batchId: explicitBatchId });
+      const raced = await finalizeTx(mkRec(explicitBatchId, weaverNo, Math.max(0, replay.remainingCountAfter - replay.codes.length), replay.remainingCountAfter, replay.codes.length));
+      return raced ?? replay;
     }
-    return buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode, qty, batchId: explicitBatchId });
   }
   let batch: BagStickerBatchResult;
   const remainingBefore = (await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, status: "unused" })).length;
-  const detCodes = idemDocId && plannedBatchId ? buildDeterministicReplenishCodes(weaverNo, plannedBatchId, qty) : undefined;
   try {
     batch = await generateBagStickerBatch(db, { weaverId, qty, ...(plannedBatchId ? { batchId: plannedBatchId } : {}), ...(detCodes ? { codes: detCodes } : {}), nowUtcMs: now });
   } catch (err) {
     if (idemDocId && leaseToken) {
-      const rel = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId, isMyLease, (cur) => ({ ...cur, value: { weaverId, mode, qty, inFlight: false, inFlightBatchId: plannedBatchId }, updatedBy: params.operatorId, updatedAt: now }))
+      const rel = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId, isMyLease, (cur) => ({ ...cur, value: { weaverId, mode, qty, inFlight: false, inFlightBatchId: plannedBatchId, inFlightCodePrefix: codePrefix }, updatedBy: params.operatorId, updatedAt: now }))
         .catch((rmErr: unknown) => { console.warn("[cloud:catalogAdmin] release idemDoc failed:", idemDocId, rmErr instanceof Error ? rmErr.message : String(rmErr)); return null; });
       if (rel && !rel.updated) console.warn("[cloud:catalogAdmin] release idemDoc skipped (lease changed):", idemDocId);
     }
     throw err;
   }
   const remainingCountAfter = remainingBefore + batch.createdCount;
-  const record: BagStickerReplenishRecord = {
-    weaverId, weaverNo: batch.weaverNo, mode, qty, batchId: batch.batchId, ...(idempotencyKey ? { idempotencyKey } : {}),
-    remainingBefore, unusedCountAfter: remainingCountAfter, replenishedAt: now, operatorId: params.operatorId,
-    note: customNote ?? `${mode === "yarn" ? "随本周毛线合并" : "异地独立"}补寄 ${batch.codes.length} 枚（批次 ${batch.batchId}）`,
-  };
-  const latestDoc = mkCfgDoc(`${BAG_REPLENISH_PREFIX}${weaverId}`, BAG_REPLENISH_KIND, { ...record });
-  if (idemDocId && leaseToken) {
-    const finalized = await db.transaction(async (tx) => {
-      const saved = await tx.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId, isMyLease, () => mkCfgDoc(idemDocId, BAG_REPLENISH_IDEM_KIND, { ...record }));
-      if (!saved.updated) return { ok: false as const, doc: saved.doc };
-      await tx.put<SystemConfigDoc>(COLLECTIONS.CONFIG, latestDoc);
-      return { ok: true as const, doc: saved.doc };
-    });
-    if (!finalized.ok) return tryReplay(finalized.doc) ?? (() => { throw dupErr("袋码补寄租约已被接管，请勿重复提交"); })();
-  } else await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, latestDoc);
-  return { weaverId, weaverNo: batch.weaverNo, mode, qty, status: "sent", batchId: batch.batchId, createdCount: batch.createdCount, remainingCountAfter, codes: batch.codes, csvContent: batch.csvContent };
+  const raced = await finalizeTx(mkRec(batch.batchId, batch.weaverNo, remainingBefore, remainingCountAfter, batch.codes.length));
+  if (raced) return raced;
+  const isFullReplay = Boolean(detCodes && batch.codes.length === qty && batch.skippedCount === qty);
+  return { weaverId, weaverNo: batch.weaverNo, mode, qty, status: "sent", batchId: batch.batchId, createdCount: isFullReplay ? batch.codes.length : batch.createdCount, remainingCountAfter, codes: batch.codes, csvContent: batch.csvContent, ...(isFullReplay ? { idempotentReplay: true } : {}) };
 }
 export const upsertSystemConfig = (db: DbAdapter, k: string, v: Record<string, unknown>, u: string, n = Date.now()) =>
   k.trim().startsWith(PHONE_LOCK_PREFIX) ? denyCfgKey() : mergeSystemConfig(db, k, v, n, undefined, u, { ordinaryOnly: true });

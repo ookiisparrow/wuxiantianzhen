@@ -9,6 +9,7 @@ import {
   MINUTE_MS,
   WEAVER_DEPOSIT_FEN,
   ZERO_FEN,
+  asBagStickerBatchId,
   asFen,
   asOrderId,
   asPackageId,
@@ -52,9 +53,11 @@ import { recordWeaverDeposit } from "../kit/ledger.ts";
 import {
   commitPaidStockReservationStrict,
   consumeReadyStockForAcceptedOffer,
+  findStockDocIdsForOrderOrPackage,
   releaseExpiredReservations,
   releasePackageStockReservationsTx,
   releaseReservationsByDocIdsTx,
+  releaseStockReservationByIdsTx,
   releaseStockReservationForOrderOrPackage,
   reserveReadyStock,
 } from "../kit/stockLock.ts";
@@ -941,4 +944,98 @@ test("BP14-D6.4: confirmPendingAftersaleRefundWorkflow atomically inserts realId
     packageId: survId, confirmedExternalOrderIds: ["200001_1"], resolvedRealRefundIds: ["888888"], now: T0 + 400, commitRefunds: commitRefundsMock,
   });
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, survId))?.status, "waiting_dispatch");
+});
+
+test("BP14-D6.5: interrogate hardening covers TOCTOU stock sweep, exit lease fence, bag sticker guards, and split-retry isolation", async () => {
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
+  const w = mkWeaver("usr_w_d65", { weaverNo: "ZJ26501" });
+  const sId = weaverStockId(w._id, "TZ-SASA-01"), sId2 = weaverStockId(w._id, "TZ-SASA-02");
+  const ordRace = mkOrder("ord_d65_r", { status: "paid" }), ordKeep = mkOrder("ord_d65_k", { status: "paid" });
+  const pkgRace = mkPkg("pkg_d65_r", { orderIds: [ordRace._id], buyerUserId: w._id, status: "waiting_dispatch", totalMin: 0, dispatchableAt: T0 - 1000, itemsSnapshot: [{ ...mkPkg("t_d65").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1 }] });
+  const pkgKeep = mkPkg("pkg_d65_k", { orderIds: [ordKeep._id], status: "waiting_dispatch", attemptCount: 5, isReadyStockReuse: true, reservedStockDocId: sId2, dispatchableAt: T0 - 1000, itemsSnapshot: [{ ...mkPkg("t_d65").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-02"), qty: 1 }] });
+  await putMany(db, [[COLLECTIONS.USERS, w], [COLLECTIONS.ORDERS, ordRace], [COLLECTIONS.ORDERS, ordKeep], [COLLECTIONS.ORDER_PACKAGES, pkgRace], [COLLECTIONS.ORDER_PACKAGES, pkgKeep],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", { availableQty: 1, reservedQty: 0, items: [{ sourceType: "cancelled_order", createdAt: T0 - DAY_MS }] })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-02", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_d65_other"), packageId: pkgKeep._id, qty: 1, expireAt: T0 + DAY_MS, paid: true }], items: [{ sourceType: "cancelled_order", createdAt: T0 - DAY_MS }] })],
+  ]);
+  assert.deepEqual(await findStockDocIdsForOrderOrPackage(db, { orderIds: [null as unknown as string, "   "], packageId: "   " }), []);
+  assert.equal(await db.transaction((tx) => releaseStockReservationByIdsTx(tx, { stockDocIds: [sId], orderIds: [null as unknown as string, "  "], packageId: " ", nowUtcMs: T0 })), 0);
+  let raced = false;
+  const raceDb: InMemoryDb = Object.create(db);
+  raceDb.transaction = async <T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> => {
+    if (!raced) { raced = true; await commitPaidStockReservationStrict(db, { orderId: ordRace._id, packageId: pkgRace._id, stockDocId: sId, qty: 1, nowUtcMs: T0 }); }
+    return db.transaction(fn);
+  };
+  await dispatchPoolTick(raceDb, { nowUtcMs: T0, maxDispatchAttempts: 5 });
+  assert.equal((await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sId))?.reservedQty, 0);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKeep._id))?.reservedStockDocId, sId2);
+
+  // Governance: cycle-2 deposit_out retry + stale exit lease holder rejected with CAS_CONFLICT
+  const wE = mkWeaver("usr_w_d65e");
+  await db.put(COLLECTIONS.USERS, wE);
+  await seedDoc(db, COLLECTIONS.RECRUIT_FUNNEL, { _id: recruitFunnelId(wE._id), userId: wE._id, stage: "approved", regionCheckPassed: true, quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 1, depositStatus: "paid", version: 1, updatedAt: T0 });
+  await recordWeaverDeposit(db, wE._id, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, T0 - DAY_MS);
+  await requestWeaverExit(db, { weaverId: wE._id, nowUtcMs: T0 });
+  await recordWeaverDeposit(db, wE._id, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, T0 + 1000);
+  await patchDoc(db, COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(wE._id), { depositStatus: "paid" });
+  assert.equal((await requestWeaverExit(db, { weaverId: wE._id, nowUtcMs: T0 + 2000 })).refundedFen, WEAVER_DEPOSIT_FEN);
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(wE._id)))?.depositStatus, "refunded");
+  assert.ok(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyDepositOut(wE._id, 2)));
+  const wL = mkWeaver("usr_w_d65l");
+  await db.put(COLLECTIONS.USERS, wL);
+  let releaseA!: () => void, aReady!: () => void;
+  const pAReady = new Promise<void>((r) => { aReady = r; }), pAGate = new Promise<void>((r) => { releaseA = r; });
+  let stallOnce = true;
+  const dbA: InMemoryDb = Object.create(db);
+  dbA.transaction = async <T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> => {
+    if (stallOnce) { stallOnce = false; aReady(); await pAGate; }
+    return db.transaction(fn);
+  };
+  const callA = requestWeaverExit(dbA, { weaverId: wL._id, nowUtcMs: T0 });
+  await pAReady;
+  await requestWeaverExit(db, { weaverId: wL._id, nowUtcMs: T0 + 6 * MINUTE_MS });
+  releaseA();
+  await assert.rejects(() => callA, (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT);
+
+  // CatalogAdmin: invalid qty rejected before claim; legacy TTL=0 reclaimed; explicitBatchId takeover replays; weaverNo rename stable
+  await assert.rejects(() => recordBagStickerReplenishment(db, { weaverId: w._id, mode: "solo", qty: 1.5, idempotencyKey: "k_bad", operatorId: "adm", nowUtcMs: T0 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
+  assert.equal(await db.get(COLLECTIONS.CONFIG, "bag_sticker_replenish:idem:k_bad"), null);
+  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: "bag_sticker_replenish:idem:k_miss", kind: "bag_sticker_replenish_idem", value: { mode: "solo", qty: 2, inFlight: true, inFlightExpiresAt: 0 }, updatedBy: "adm", updatedAt: Number.NaN });
+  await assert.rejects(() => recordBagStickerReplenishment(db, { weaverId: w._id, mode: "solo", qty: 2, idempotencyKey: "k_miss", operatorId: "adm", nowUtcMs: T0 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY);
+  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: "bag_sticker_replenish:batch:EX_B1", kind: "bag_sticker_replenish_idem", value: { weaverId: w._id, mode: "solo", qty: 2, inFlight: true, inFlightBatchId: "EX_B1", inFlightExpiresAt: 0 }, updatedBy: "adm", updatedAt: Number.NaN });
+  await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("LEG-1"), code: "LEG-1", weaverId: w._id, batchId: asBagStickerBatchId("EX_B1"), status: "unused", version: 1 });
+  await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("LEG-2"), code: "LEG-2", weaverId: w._id, batchId: asBagStickerBatchId("EX_B1"), status: "unused", version: 1 });
+  await assert.rejects(() => recordBagStickerReplenishment(db, { weaverId: w._id, mode: "yarn", qty: 2, batchId: "EX_B1", operatorId: "adm", nowUtcMs: T0 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY);
+  const repEx = await recordBagStickerReplenishment(db, { weaverId: w._id, mode: "solo", qty: 2, batchId: "EX_B1", operatorId: "adm", nowUtcMs: T0 });
+  assert.deepEqual([repEx.idempotentReplay, (await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: w._id, batchId: "EX_B1" })).length], [true, 2]);
+  let failAt2 = true, insN = 0;
+  const flakyBag: InMemoryDb = Object.create(db);
+  flakyBag.insert = async (col, doc) => { if (failAt2 && col === COLLECTIONS.BAG_STICKERS && ++insN >= 2) throw new Error("MID"); return db.insert(col, doc); };
+  await assert.rejects(() => recordBagStickerReplenishment(flakyBag, { weaverId: w._id, mode: "solo", qty: 2, idempotencyKey: "k_ren", operatorId: "adm", nowUtcMs: T0 }), /MID/);
+  failAt2 = false;
+  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, w._id, () => true, (u) => ({ ...u, weaverNo: "ZJ99999" }));
+  const renDone = await recordBagStickerReplenishment(db, { weaverId: w._id, mode: "solo", qty: 2, idempotencyKey: "k_ren", operatorId: "adm", nowUtcMs: T0 + 1000 });
+  assert.equal((await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: w._id, batchId: renDone.batchId })).length, 2);
+  assert.ok(renDone.codes.every((c) => c.startsWith("ZJ26501-")));
+
+  // AdminConsoleService: blank ID rejection, empty realIds unfreeze, 2-child/foreign-alias/mixed guards
+  const snap = { ...mkPkg("t_d65s").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1 };
+  const sA = asPackageId("pkg_d65_sa"), sB = asPackageId("pkg_d65_sb"), oldS = asPackageId("pkg_d65_old");
+  const o1 = mkOrder("ord_d65_a1", { channel: "douyin_online", externalOrderId: "400001_1", status: "refunded" });
+  const o2 = mkOrder("ord_d65_a2", { channel: "douyin_online", externalOrderId: "400001_2", status: "paid" });
+  const o3 = mkOrder("ord_d65_a3", { channel: "douyin_online", externalOrderId: "400001_3", status: "paid" });
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, o1], [COLLECTIONS.ORDERS, o2], [COLLECTIONS.ORDERS, o3],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(oldS, { channel: "douyin_online", poolTarget: "live", orderIds: [o1._id], externalOrderIds: ["400001_1"], itemsSnapshot: [snap], status: "cancelled_full", aftersaleState: "resolved" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(sA, { channel: "douyin_online", poolTarget: "live", orderIds: [o2._id], externalOrderIds: ["400001_2"], itemsSnapshot: [snap], status: "manual_hold", aftersaleState: "pending_review", orderAftersaleMap: { "400001_2": "pending_review" }, aftersaleOrderIds: ["400001_2"], pendingAftersaleOrderIds: ["400001_2"], aftersaleNote: "多SKU合成子单局部退单待核对" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(sB, { channel: "douyin_online", poolTarget: "live", orderIds: [o2._id, o3._id], externalOrderIds: ["400001_2", "400001_3"], itemsSnapshot: [snap, snap], status: "manual_hold", aftersaleState: "pending_review", orderAftersaleMap: { "400001_2": "pending_review", "400001_3": "pending_review" }, aftersaleOrderIds: ["400001_2", "400001_3"], pendingAftersaleOrderIds: ["400001_2", "400001_3"], aftersaleNote: "多SKU合成子单局部退单待核对" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "400001_1"), orderId: o1._id, packageId: oldS, parentExternalOrderId: "400001", indexPurpose: "fulfillment", createdAt: T0 }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "400001_2"), orderId: o2._id, packageId: sA, parentExternalOrderId: "400001", indexPurpose: "fulfillment", createdAt: T0 }],
+  ]);
+  await assert.rejects(() => confirmPendingAftersaleRefundWorkflow(db, { packageId: sA, confirmedExternalOrderIds: ["   "], resolvedRealRefundIds: [], now: T0, commitRefunds: async () => ({ ok: true }) }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
+  await assert.rejects(() => confirmPendingAftersaleRefundWorkflow(db, { packageId: sB, confirmedExternalOrderIds: ["400001_1", "400001_2"], resolvedRealRefundIds: [], now: T0, commitRefunds: async () => ({ ok: true }) }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
+  await confirmPendingAftersaleRefundWorkflow(db, { packageId: sA, confirmedExternalOrderIds: ["400001_1"], resolvedRealRefundIds: [], now: T0 + 100, commitRefunds: async () => ({ ok: true }) });
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sA))?.status, "waiting_dispatch");
+  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "777701"), orderId: o1._id, packageId: oldS, parentExternalOrderId: "400001", indexPurpose: "fulfillment", createdAt: T0 });
+  await assert.rejects(() => confirmPendingAftersaleRefundWorkflow(db, { packageId: sB, confirmedExternalOrderIds: ["400001_1"], resolvedRealRefundIds: ["888801"], now: T0 + 200, commitRefunds: async () => ({ ok: true }) }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sB))?.status, "manual_hold");
 });

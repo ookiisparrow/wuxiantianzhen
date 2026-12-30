@@ -208,7 +208,7 @@ async function refundLegacyPilotDeposit(
         return { refundedFen: ZERO_FEN, wxRefundId, refundId: rId, refundStatus: "refunding" };
       }
       depRes = await db.transaction(async (tx) => {
-        const res = await settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: funnel ? fId : undefined, now });
+        const res = await settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: fId, now });
         const curRef = await tx.get<RefundDoc>(C.REFUNDS, rId);
         if (curRef && curRef.status === "refunding") {
           await mustTransitionDoc(tx, C.REFUNDS, curRef, "succeeded", { wxRefundId, completedAt: now }, now, depCasErr);
@@ -217,23 +217,31 @@ async function refundLegacyPilotDeposit(
       });
       return { refundedFen: depRes.posted ? WEAVER_DEPOSIT_FEN : ZERO_FEN, wxRefundId, refundId: rId, refundStatus: "succeeded" };
     }
-    depRes = await db.transaction((tx) => settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: funnel ? fId : undefined, now }));
+    depRes = await db.transaction((tx) => settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: fId, now }));
   } else {
     const priorOuts = await db.findWhere<LedgerEntryDoc>(C.LEDGER_ENTRIES, { bizId: weaverId, eventType: "deposit_out" }, (e) => e.payeeId === weaverId);
-    const entryId = ledgerKeyDepositOut(weaverId, priorOuts.length + 1);
-    depRes = await db.transaction(async (tx) => {
-      const [liveAcc, liveFunnel] = await Promise.all([
-        tx.get<WeaverAccountDoc>(C.WEAVER_ACCOUNTS, weaverAccountId(weaverId)),
-        tx.get<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, asRecruitFunnelId(fId)),
-      ]);
-      if (!liveAcc || liveAcc.depositFen <= 0) return { posted: false, alreadyExists: priorOuts.length > 0 };
-      const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, now, entryId);
-      if (res.posted && liveFunnel) {
-        const fUpd = await atomicPatchStateDoc(tx, C.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
-        if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗保证金状态并发变更，请重试");
-      }
-      return res;
-    });
+    const baseCycle = priorOuts.length + 1;
+    let lastRes: { posted: boolean; alreadyExists: boolean } | null = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const entryId = ledgerKeyDepositOut(weaverId, baseCycle + attempt);
+      const res = await db.transaction(async (tx) => {
+        const [liveAcc, liveFunnel] = await Promise.all([
+          tx.get<WeaverAccountDoc>(C.WEAVER_ACCOUNTS, weaverAccountId(weaverId)),
+          tx.get<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, asRecruitFunnelId(fId)),
+        ]);
+        if (!liveAcc || liveAcc.depositFen <= 0) return { posted: false, alreadyExists: priorOuts.length > 0 || attempt > 0, retry: false };
+        const r = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, now, entryId);
+        if (r.alreadyExists) return { ...r, retry: true };
+        if (r.posted && liveFunnel) {
+          const fUpd = await atomicPatchStateDoc(tx, C.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
+          if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗保证金状态并发变更，请重试");
+        }
+        return { ...r, retry: false };
+      });
+      if (!res.retry) { lastRes = { posted: res.posted, alreadyExists: res.alreadyExists }; break; }
+    }
+    if (!lastRes) throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金退还账本序号并发冲突，请重试");
+    depRes = lastRes;
   }
   return { refundedFen: depRes.posted ? WEAVER_DEPOSIT_FEN : ZERO_FEN, wxRefundId };
 }
@@ -279,7 +287,6 @@ export async function requestWeaverExit(
           tx.get<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, fId),
         ]);
         if (!liveUser) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
-        if (liveUser.exitStatus === "exited") return;
         if (liveUser.exitStatus !== "exiting" || liveUser.exitLeaseHolderId !== leaseHolderId) {
           throw new AppError(ERROR_CODES.CAS_CONFLICT, "退团申请租约已被其他请求接管，请刷新后重试");
         }
