@@ -928,27 +928,29 @@ export class WorkstationAutopilotEngine {
     const hit = this.findProdDriftDegrade("productClone", "presaleRules");
     if (hit) {
       const resolvedSpec = this.resolveListingDraftTemplate(spec);
-      const baseDetail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已自动将主店 ${this.st.config.doudianShopId} 建品 ${resolvedSpec.skuCode} 降级至官方 .xlsx 模板`;
+      const driftPrefix = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}）`;
+      let xlsx: ReturnType<typeof generateProductImportXlsx> | null = null;
       try {
-        const xlsx = Array.isArray(resolvedSpec.skus) && resolvedSpec.skus.length > 0 ? generateProductImportXlsx([resolvedSpec]) : null;
+        xlsx = Array.isArray(resolvedSpec.skus) && resolvedSpec.skus.length > 0 ? generateProductImportXlsx([resolvedSpec]) : null;
         if (xlsx) writeFallbackXlsxToDisk(xlsx);
-        this.log("warn", baseDetail);
-        this.pushException({ kind: "listing_fallback", severity: "warn", title: `抖店结构漂移：建品 ${resolvedSpec.skuCode} 已降级 .xlsx`, detail: baseDetail, fallbackXlsxAction: "product", skuCode: resolvedSpec.skuCode });
-        riskOps.notifyHumanAlertOp(this.ctx, "doudian_drift_breaker", "无限天真 · 抖店漂移断路器已降级建品", baseDetail, "warn", `drift:${hit.module}`);
-        this.emit();
-        return {
-          ok: false, driver: this.st.config.channelDriver, mode: "XlsxFallback",
-          readbackVerified: { title: "", skuCodes: [], pricesFen: [], stocks: [] },
-          warnings: [baseDetail], ...(xlsx ? { fallbackXlsxFileName: xlsx.fileName } : {}),
-        };
       } catch (err) {
-        const detail = `${baseDetail}（兜底 .xlsx 生成/写入失败：${errMsg(err)}）`;
+        const detail = `${driftPrefix}，主店 ${this.st.config.doudianShopId} 建品 ${resolvedSpec.skuCode} 兜底 .xlsx 生成/写入失败：${errMsg(err)}`;
         this.log("error", detail);
         this.pushException({ kind: "listing_fallback", severity: "critical", title: `抖店结构漂移：建品 ${resolvedSpec.skuCode} 兜底 .xlsx 写入失败`, detail, fallbackXlsxAction: "product", skuCode: resolvedSpec.skuCode });
         riskOps.notifyHumanAlertOp(this.ctx, "doudian_drift_breaker", "无限天真 · 抖店漂移断路器兜底建品写入失败", detail, "critical", `drift:${hit.module}`);
         this.emit();
         throw err;
       }
+      const baseDetail = `${driftPrefix}，已自动将主店 ${this.st.config.doudianShopId} 建品 ${resolvedSpec.skuCode} 降级至官方 .xlsx 模板`;
+      this.log("warn", baseDetail);
+      this.pushException({ kind: "listing_fallback", severity: "warn", title: `抖店结构漂移：建品 ${resolvedSpec.skuCode} 已降级 .xlsx`, detail: baseDetail, fallbackXlsxAction: "product", skuCode: resolvedSpec.skuCode });
+      riskOps.notifyHumanAlertOp(this.ctx, "doudian_drift_breaker", "无限天真 · 抖店漂移断路器已降级建品", baseDetail, "warn", `drift:${hit.module}`);
+      this.emit();
+      return {
+        ok: false, driver: this.st.config.channelDriver, mode: "XlsxFallback",
+        readbackVerified: { title: "", skuCodes: [], pricesFen: [], stocks: [] },
+        warnings: [baseDetail], ...(xlsx ? { fallbackXlsxFileName: xlsx.fileName } : {}),
+      };
     }
     return schedOps.createProductFromTemplateOp(this.ctx, spec);
   }
