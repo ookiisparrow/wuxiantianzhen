@@ -2,11 +2,36 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_TIMEOUT,
+  collectDiffContext,
+  isExcludedReviewFilePath,
+  isHighRiskFilesSummary,
+  isThirdPartyQuotaError,
+  resolveReviewerRouting,
+  runReviewChunks,
+} from "./ai-review.mjs";
+import {
+  decideLocalClaudeReview,
+  hasReviewableCodeChanges,
+  isCloudDevboxEnv,
+  probeAgyClaudeQuota,
+} from "./ai-review-quota.mjs";
 import {
   DEFAULT_CLAUDE_REVIEW_MODEL,
   evaluateAiReviewReceiptForCommit,
   isGenuineClaudePassReceipt,
+  writeArchivedCommitAiReviewReceipt,
 } from "./ai-review-receipt.mjs";
+import {
+  invokeAgyReviewChunk,
+  invokeClaudeReviewChunk,
+  makeRunnerError,
+  resolveActiveRunner,
+} from "./ai-review-runner.mjs";
+
+export { isCloudDevboxEnv };
 import { validatePrMetadata } from "./check-pr-metadata.mjs";
 import {
   evaluateRemoteCheckRuns,
@@ -242,14 +267,71 @@ export function evaluateDeepseekPrComment({
   };
 }
 
-export function isCloudDevboxEnv(env = process.env, opts = {}) {
-  const platform = opts.platform ?? process.platform;
-  const fsExists = opts.fsExists ?? fs.existsSync;
-  return (
-    platform === "linux" &&
-    String(env?.ANTIGRAVITY_APP_DATA_DIR ?? "").trim() === "/opt/antigravity" &&
-    fsExists("/opt/antigravity/bin/run-repo-env.sh")
-  );
+function defaultAutoClaudeRunner({
+  rootDir,
+  diffContext,
+  model,
+  effort,
+  highRiskChunksOnly,
+  agyBin = "agy",
+  claudeBin = "claude",
+  timeout = DEFAULT_TIMEOUT,
+  env = process.env,
+}) {
+  const activeRunner = resolveActiveRunner({
+    runner: "auto",
+    agyBin,
+    claudeBin,
+    env,
+  });
+  if (activeRunner.runner === "none") {
+    return makeRunnerError(activeRunner.reason, "");
+  }
+  const absSchemaPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ai-review-schema.json");
+  const routing = resolveReviewerRouting({
+    model,
+    effort,
+    explicitEffort: true,
+    fallbackOnQuota: false,
+    highRisk: isHighRiskFilesSummary(diffContext.filesSummary),
+  });
+  const invoke = () =>
+    runReviewChunks(diffContext, {
+      routing,
+      highRiskChunksOnly,
+      fallbackOnQuota: false,
+      invokeChunk(prompt, _chunk, chunkRouting = routing) {
+        if (activeRunner.runner === "claude") {
+          return invokeClaudeReviewChunk({
+            claudeBin: activeRunner.bin,
+            rootDir,
+            absSchemaPath,
+            timeout,
+            modelArg: chunkRouting.modelArg,
+            effort: chunkRouting.effort,
+            prompt,
+            env,
+          });
+        }
+        return invokeAgyReviewChunk({
+          agyBin: activeRunner.bin,
+          rootDir,
+          absSchemaPath,
+          timeout,
+          modelArg: chunkRouting.modelArg,
+          effort: chunkRouting.effort,
+          prompt,
+        });
+      },
+    });
+  let verdict = invoke();
+  if (verdict?.kind === "runner_error" && !isThirdPartyQuotaError(verdict)) {
+    verdict = invoke();
+  }
+  if (verdict?.kind === "reviewed" && verdict.meta) {
+    verdict.meta.runner = activeRunner.runner;
+  }
+  return verdict;
 }
 
 export function parsePrMergeArgs(argv) {
@@ -260,6 +342,7 @@ export function parsePrMergeArgs(argv) {
     requestedMethod: null,
     claudeReceiptPath: null,
     requireClaude: false,
+    skipAutoClaude: false,
     cloudDeepseekOnly: false,
     autoUpdateBehind: false,
     help: false,
@@ -279,6 +362,8 @@ export function parsePrMergeArgs(argv) {
       opts.json = true;
     } else if (arg === "--require-claude") {
       opts.requireClaude = true;
+    } else if (arg === "--skip-auto-claude") {
+      opts.skipAutoClaude = true;
     } else if (arg === "--cloud-deepseek-only") {
       opts.cloudDeepseekOnly = true;
     } else if (arg === "--auto-update-behind") {
@@ -712,6 +797,156 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
       return { ok: false, stage: "deepseek-review", summary: deepseekRes.reason };
     }
 
+    const autoClaudeEnabled =
+      !requireClaude &&
+      !opts.cloudDeepseekOnly &&
+      !opts.skipAutoClaude &&
+      (opts.autoClaudeQuota !== undefined ? Boolean(opts.autoClaudeQuota) : !opts.execGh);
+
+    if (autoClaudeEnabled && reviewPolicy !== "dual-llm") {
+      const env = opts.env ?? process.env;
+      const inCloud = isCloudDevboxEnv(env, { platform: opts.platform, fsExists: opts.fsExists });
+      let diffContext;
+      try {
+        diffContext = collectDiffContext(rootDir, { base: baseSha, head: headSha });
+      } catch (err) {
+        return {
+          ok: false,
+          stage: "claude-review",
+          summary: `收集 PR #${prNumber} 范围 diff 失败，无法执行本地 Claude 自动复核：${String(err)}`,
+        };
+      }
+      const nonExcludedFiles = diffContext.allChangedFiles.filter((p) => !isExcludedReviewFilePath(p));
+      const hasCodeChanges = hasReviewableCodeChanges(nonExcludedFiles);
+      const isHighRisk = isHighRiskFilesSummary(diffContext.filesSummary);
+      const quota = (opts.quotaProbe ?? probeAgyClaudeQuota)({
+        agyBin: opts.agyBin || env.AI_REVIEW_AGY_BIN || "agy",
+        env,
+      });
+      const decision = decideLocalClaudeReview({
+        quota,
+        isCloudDevbox: inCloud,
+        isStitch: Boolean(stitchActor.isStitch),
+        hasChanges: diffContext.hasChanges,
+        hasCodeChanges,
+        isHighRisk,
+        env,
+      });
+
+      if (
+        claudeEval.ok &&
+        decision.mode === "high-risk-only" &&
+        isGenuineClaudePassReceipt(claudeEval.receipt, { allowHighRiskOnly: true })
+      ) {
+        claudeWarnings = claudeEval.receipt.warningCount;
+        reviewPolicy = "dual-llm";
+        claudePayload = {
+          status: claudeEval.receipt.status,
+          vendor: claudeEval.receipt.reviewerVendor,
+          model: claudeEval.receipt.reviewerModel,
+          warnings: claudeEval.receipt.warningCount,
+          receiptPath: claudeEval.receiptPath,
+          quotaTier: decision.tier,
+          quotaScope: claudeEval.receipt.quotaScope ?? "full",
+        };
+      } else if (!decision.shouldRun) {
+        claudePayload = {
+          skipped: true,
+          reason: decision.reason,
+          quotaTier: decision.tier,
+          weeklyRemaining: quota?.weeklyRemaining ?? null,
+          fiveHourRemaining: quota?.fiveHourRemaining ?? null,
+        };
+      } else if (opts.dryRun) {
+        claudePayload = {
+          skipped: false,
+          pendingAutoRunOnMerge: true,
+          quotaTier: decision.tier,
+          mode: decision.mode,
+          model: decision.model,
+          effort: decision.effort,
+          weeklyRemaining: quota.weeklyRemaining,
+          fiveHourRemaining: quota.fiveHourRemaining,
+        };
+      } else {
+        if (!opts.json) {
+          console.error(
+            `[pr:merge] CLAUDE — 远端门禁已全绿，按本机额度档位 (${decision.tier}, 5h=${Math.round(quota.fiveHourRemaining * 100)}%, weekly=${Math.round(quota.weeklyRemaining * 100)}%, mode=${decision.mode}) 启动 1 次本地 ${decision.model} 复核...`,
+          );
+        }
+        const runnerFn = opts.autoClaudeRunner ?? defaultAutoClaudeRunner;
+        const verdict = runnerFn({
+          rootDir,
+          diffContext,
+          model: decision.model,
+          effort: decision.effort,
+          highRiskChunksOnly: decision.mode === "high-risk-only",
+          agyBin: opts.agyBin || env.AI_REVIEW_AGY_BIN || "agy",
+          claudeBin: opts.claudeBin || env.AI_REVIEW_CLAUDE_BIN || "claude",
+          env,
+        });
+        if (verdict?.kind === "reviewed") {
+          const quotaScope = decision.mode === "high-risk-only" ? "high-risk-chunks" : undefined;
+          let archivedPath = null;
+          try {
+            const archived = writeArchivedCommitAiReviewReceipt(rootDir, verdict, {
+              headCommit: headSha,
+              baseRef: `origin/${baseRef}`,
+              baseCommit: baseSha,
+              quotaScope,
+            });
+            archivedPath = archived.archivePath;
+          } catch {
+            archivedPath = null;
+          }
+          const blockers = Array.isArray(verdict.blockers) ? verdict.blockers : [];
+          if (verdict.status === "block" || blockers.length > 0) {
+            const blockerLines = blockers
+              .slice(0, 5)
+              .map((b) => `${b.file}${b.line ? `:${b.line}` : ""} — ${b.title}`)
+              .join("；");
+            return {
+              ok: false,
+              stage: "claude-review",
+              claude: {
+                status: "block",
+                blockers: blockers.length,
+                model: verdict.meta?.reviewerModel ?? decision.model,
+                quotaTier: decision.tier,
+              },
+              summary: `本地 ${verdict.meta?.reviewerModel ?? decision.model}（tier=${decision.tier}）报告 ${blockers.length} 个 blocker，已拦截合入：${blockerLines || verdict.summary || "详见本地回执"}`,
+            };
+          }
+          claudeWarnings = Array.isArray(verdict.warnings) ? verdict.warnings.length : 0;
+          reviewPolicy = "dual-llm";
+          claudePayload = {
+            status: verdict.status,
+            vendor: verdict.meta?.reviewerVendor ?? "anthropic",
+            model: verdict.meta?.reviewerModel ?? decision.model,
+            warnings: claudeWarnings,
+            receiptPath: archivedPath,
+            quotaTier: decision.tier,
+            quotaScope: quotaScope ?? "full",
+          };
+        } else if (isThirdPartyQuotaError(verdict)) {
+          reviewPolicy = "deepseek-only";
+          claudePayload = {
+            skipped: true,
+            reason: "runtime_quota_exhausted",
+            quotaTier: decision.tier,
+            weeklyRemaining: quota.weeklyRemaining,
+            fiveHourRemaining: quota.fiveHourRemaining,
+          };
+        } else {
+          return {
+            ok: false,
+            stage: "claude-review",
+            summary: `本地 Claude 自动审查执行异常：${verdict?.reason ?? "unknown runner error"}（如属本机 CLI 故障可排查 agy 状态或显式传 --skip-auto-claude）`,
+          };
+        }
+      }
+    }
+
     let formalDiff = "";
     try {
       formalDiff = execGit(["diff", `${baseSha}...${headSha}`, "--", "scripts/formal/"]);
@@ -753,7 +988,9 @@ function runPrMergeUnlocked(rootDir, opts = {}) {
     if (opts.dryRun) {
       const reviewSummary = reviewPolicy === "dual-llm"
         ? `Claude ${claudePayload.model} ${claudePayload.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`
-        : `DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}（本地 Claude 按需可选）`;
+        : claudePayload?.pendingAutoRunOnMerge
+          ? `DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}，将在正式合入时按 ${claudePayload.quotaTier} 档位自动加跑 1 次本地 ${claudePayload.model}（mode=${claudePayload.mode}）`
+          : `DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}（本地 Claude 按需可选）`;
       return {
         ...payload,
         summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、${reviewSummary}），将使用 --${mergeMethod} 合入`,
@@ -879,6 +1116,7 @@ Options:
   --squash                 Merge with squash commit (default for non-SYNC_COMMIT PRs)
   --auto-update-behind     When behind main, call update-branch, wait for CI + DeepSeek, and retry merge (up to 2x)
   --require-claude         Enforce local genuine Claude v4 receipt (dual-LLM mode)
+  --skip-auto-claude       Skip automatic local Claude quota-tiered review on merge
   --claude-receipt <path>  Explicit local Claude v4 receipt path (implies --require-claude)
   --cloud-deepseek-only    Backward-compatible alias for default Verify + remote DeepSeek gate
   --json                   Output JSON result

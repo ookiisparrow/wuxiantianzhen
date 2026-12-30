@@ -13,6 +13,12 @@ import {
   normalizeRepoPath,
 } from "./ai-review-gate.mjs";
 import {
+  decideLocalClaudeReview,
+  hasReviewableCodeChanges,
+  isCloudDevboxEnv,
+  probeAgyClaudeQuota,
+} from "./ai-review-quota.mjs";
+import {
   AI_REVIEW_RECEIPT_REL_PATH,
   AI_REVIEW_RECEIPT_SCHEMA_VERSION,
   DEFAULT_CLAUDE_REVIEW_MODEL,
@@ -24,6 +30,7 @@ import {
   hasGitHead,
   runGit,
   writeAiReviewReceipt,
+  writeArchivedCommitAiReviewReceipt,
 } from "./ai-review-receipt.mjs";
 import {
   evaluateAgyReviewOutput,
@@ -229,6 +236,8 @@ export function parseCliArgs(argv) {
     claudeBin: process.env.AI_REVIEW_CLAUDE_BIN || "claude",
     explicitAgyBin: Boolean(process.env.AI_REVIEW_AGY_BIN),
     explicitClaudeBin: Boolean(process.env.AI_REVIEW_CLAUDE_BIN),
+    quotaAuto: false,
+    highRiskChunksOnly: false,
     help: false,
   };
 
@@ -238,6 +247,10 @@ export function parseCliArgs(argv) {
       opts.cached = true;
     } else if (arg === "--no-fallback") {
       opts.fallbackOnQuota = false;
+    } else if (arg === "--quota-auto") {
+      opts.quotaAuto = true;
+    } else if (arg === "--high-risk-chunks-only") {
+      opts.highRiskChunksOnly = true;
     } else if (arg === "--json") {
       opts.json = true;
     } else if (arg === "-h" || arg === "--help") {
@@ -838,15 +851,30 @@ export function isThirdPartyQuotaError(verdict) {
   return QUOTA_OR_CAPACITY_ERROR_RE.test(haystack);
 }
 
+export function filterHighRiskChunks(diffContext) {
+  const sourceChunks = Array.isArray(diffContext?.chunks) ? diffContext.chunks : [];
+  const kept = sourceChunks.filter((chunk) => isHighRiskFilesSummary(chunk?.filesSummary));
+  const total = kept.length;
+  return kept.map((chunk, idx) => ({
+    ...chunk,
+    index: idx + 1,
+    total,
+  }));
+}
+
 export function runReviewChunks(diffContext, opts = {}) {
+  const highRiskChunksOnly = Boolean(opts.highRiskChunksOnly);
   const overallHighRisk = isHighRiskFilesSummary(diffContext.filesSummary);
   const primaryRouting = opts.routing ?? resolveReviewerRouting({ ...opts, highRisk: overallHighRisk });
   const standardRouting = primaryRouting.tier === "high-risk"
     ? resolveReviewerRouting({ ...opts, reviewerModel: null, model: null, highRisk: false })
     : primaryRouting;
-  const chunks = Array.isArray(diffContext.chunks) && diffContext.chunks.length > 0
+  const rawChunks = Array.isArray(diffContext.chunks) && diffContext.chunks.length > 0
     ? diffContext.chunks
     : [{ index: 1, total: 1, packageKey: "all", files: [], filesSummary: diffContext.filesSummary ?? "", diffText: diffContext.diffText ?? "", bytes: Buffer.byteLength(diffContext.diffText ?? "", "utf8"), partIndex: 1, partCount: 1 }];
+  const chunks = highRiskChunksOnly
+    ? filterHighRiskChunks({ chunks: rawChunks })
+    : rawChunks;
   const chunkCount = chunks.length;
   const truncatedBytes = Number(diffContext.truncatedBytes ?? 0);
   const invokeChunk = opts.invokeChunk;
@@ -982,6 +1010,7 @@ export function runReviewChunks(diffContext, opts = {}) {
       truncatedBytes,
       downgradedCount: gated.downgradedCount,
       outsideDiffFileCount: gated.outsideDiffFileCount,
+      ...(highRiskChunksOnly ? { quotaScope: "high-risk-chunks" } : {}),
     },
   };
 }
@@ -1026,6 +1055,8 @@ Options:
   --reviewer-model <name>    Reviewer model override (or WXTZ_REVIEWER_MODEL / AI_REVIEW_MODEL)
   --model <name>             Alias for --reviewer-model (or AI_REVIEW_MODEL env var)
   --high-risk-model <name>   Auto model for high-risk paths (default: ${DEFAULT_HIGH_RISK_MODEL}; off/default disables)
+  --quota-auto               Probe agy Claude quota and auto-select full / high-risk-only / skip (${DEFAULT_HIGH_RISK_MODEL} ${DEFAULT_EFFORT})
+  --high-risk-chunks-only    Review only diff chunks touching high-risk paths (marks receipt quotaScope=high-risk-chunks)
   --no-fallback              Disable automatic Gemini fallback when third-party quota is exhausted
   --effort <level>           Set reasoning effort level (default: ${DEFAULT_EFFORT}, or AI_REVIEW_EFFORT)
   --timeout <dur>            Set runner timeout (default: ${DEFAULT_TIMEOUT})
@@ -1093,6 +1124,58 @@ function main() {
       console.log(JSON.stringify({ status: "skipped", summary: "No changes to review", findings: [] }, null, 2));
     } else {
       console.log(`[review:ai] SKIPPED — No changes to review (${diffContext.scopeLabel}).`);
+    }
+    process.exit(0);
+  }
+
+  if (opts.quotaAuto) {
+    const inCloud = isCloudDevboxEnv(process.env);
+    const nonExcludedFiles = diffContext.allChangedFiles.filter((p) => !isExcludedReviewFilePath(p));
+    const hasCodeChanges = hasReviewableCodeChanges(nonExcludedFiles);
+    const isHighRisk = isHighRiskFilesSummary(diffContext.filesSummary);
+    const quota = probeAgyClaudeQuota({ agyBin: opts.agyBin });
+    const decision = decideLocalClaudeReview({
+      quota,
+      isCloudDevbox: inCloud,
+      hasChanges: diffContext.hasChanges,
+      hasCodeChanges,
+      isHighRisk,
+    });
+    if (!decision.shouldRun) {
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              kind: "skipped",
+              status: "skipped",
+              reason: decision.reason,
+              tier: decision.tier,
+              quota,
+              summary: `Skipped local Claude review (tier=${decision.tier}, reason=${decision.reason})`,
+              findings: [],
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(`[review:ai] SKIPPED (quota-auto) — tier=${decision.tier} reason=${decision.reason}`);
+      }
+      process.exit(0);
+    }
+    opts.model = decision.model;
+    opts.reviewerModel = decision.model;
+    opts.effort = decision.effort;
+    opts.explicitEffort = true;
+    opts.fallbackOnQuota = false;
+    opts.highRiskChunksOnly = decision.mode === "high-risk-only";
+  }
+
+  if (opts.highRiskChunksOnly && filterHighRiskChunks(diffContext).length === 0) {
+    if (opts.json) {
+      console.log(JSON.stringify({ kind: "skipped", status: "skipped", reason: "no_high_risk_chunks", summary: "No high-risk chunks to review", findings: [] }, null, 2));
+    } else {
+      console.log(`[review:ai] SKIPPED — No high-risk chunks to review (${diffContext.scopeLabel}).`);
     }
     process.exit(0);
   }
@@ -1180,12 +1263,28 @@ function main() {
           effort: verdict.meta.effort,
           chunkCount: verdict.meta.chunkCount,
           truncatedBytes: verdict.meta.truncatedBytes,
+          quotaScope: verdict.meta.quotaScope,
         });
       } else {
         receiptSkippedReason = "审查期间检测到提交、基准分支或工作区内容发生变化，拒绝写入回执，请保持文件稳定后重跑 npm run review:ai。";
       }
     } catch {
       // Receipt persistence is best-effort and must not change review:ai exit code.
+    }
+  } else if (!opts.cached && opts.base !== null && opts.head !== null && verdict.kind === "reviewed") {
+    try {
+      const resolvedBase = resolveCommitSha(rootDir, String(opts.base).trim());
+      const resolvedHead = resolveCommitSha(rootDir, String(opts.head).trim());
+      if (resolvedBase && resolvedHead) {
+        writeArchivedCommitAiReviewReceipt(rootDir, verdict, {
+          headCommit: resolvedHead,
+          baseRef: String(opts.base).trim(),
+          baseCommit: resolvedBase,
+          quotaScope: verdict.meta.quotaScope,
+        });
+      }
+    } catch {
+      // Best-effort commit-range receipt archival.
     }
   }
 
