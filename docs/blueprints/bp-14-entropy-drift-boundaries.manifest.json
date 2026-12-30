@@ -825,9 +825,12 @@
       "id": "BP14-D11",
       "title": "补齐 (field, _id) 复合索引并治理全链路游标确定性排序与队头饥饿（Closes #239）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 125,
+      "cloudBundleBytes": 952507,
+      "note": "Closes #239 (D3B-01 / HD-D3-06). Added 22 compound (..., field, _id) indexes (110 -> 132) in packages/shared/src/indexes.ts while keeping existing index names intact (ORDER_PACKAGES capped at 19 custom indexes to fit CloudBase's 20-index limit incl. _id_; idx_updatedAt_desc_id deferred until superseded prefix indexes are dropped); check:indexes ok (30 collections, 132 indexes). Appended secondary .orderBy('_id','asc') in wxCloudAdapter.paginateWhere when orderBy.field !== '_id' and added compareWithIdTieBreak for !hasNativeOrderBy and $in>200 merges. Switched buyerMall/sweeps.ts, fulfillment.ts (exporting AscKeysetCursor reused by fulfillment/sweeps.ts) to equal-timestamp-safe keyset cursor helpers, looped sweepOverdueSelfShipAutoConfirm past head-of-line skips, removed limit:200 caps on douyinCsv.ts cancel-pickup/orphan queries, and dropped dead skipRetryIncrementOnError hint in pickupOps.ts/kuaidi100Webhook.ts/fulfillment.ts (governance.ts unchanged). netProdLines=+125; dist/cloud/wxtz-api=952,507 B (930.18 KiB, headroom 61,253 B / 59.82 KiB); smoke:cloud ok (coldStartMs=0.85ms); all 6 formal models + 29/29 mutants PASS.",
       "dependsOn": [
         "BP14-D9",
         "BP14-D10"

@@ -710,7 +710,7 @@ test("BP12-D3 (#204): settled_fee uploaded-track & 0-cost, metadata guards, post
     packageId: "pkg_204_can_epoch", thirdOrderId: "pkg_204_can_epoch_r4", taskId: "t4", state: "picked_up", nowUtcMs: T0 + 250,
   })).shipmentStatus, "in_transit");
 
-  // 4) Definitive failure during immediate rebook (skipRetryIncrementOnError: true) still increments retry so next sweep uses _r2 not duplicate _r1
+  // 4) Definitive failure during immediate rebook still increments retry so next sweep uses _r2 not duplicate _r1
   await seedPickupPkg(db, "pkg_204_rebook_def");
   const sentIds: string[] = [];
   const defFailPort = createKuaidi100LogisticsPort(

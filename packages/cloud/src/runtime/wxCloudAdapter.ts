@@ -30,6 +30,11 @@ export type CloudDatabaseLike = WxCloudDatabase | TcbCloudDatabase;
 const FORBIDDEN_WRITE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const TCB_ESCAPED_CODE_KEY = "__wxtz_code";
 const CLOUD_IN_CHUNK_LIMIT = 200;
+const compareWithIdTieBreak = (a: BaseDoc, b: BaseDoc, orderBy: NonNullable<DbFindWhereOptions["orderBy"]>): number => {
+  const cmp = compareByOrderField(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, orderBy);
+  if (cmp !== 0 || orderBy.field === "_id") return cmp;
+  return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
+};
 function sanitizeForCloudWrite(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(sanitizeForCloudWrite);
@@ -370,8 +375,10 @@ export class WxCloudDbAdapter implements DbAdapter {
       }
       return out;
     }
-    if (options?.orderBy && hasNativeOrderBy) baseQuery = baseQuery.orderBy!(this.sdkFlavor === "tcb" && options.orderBy.field === "code" ? TCB_ESCAPED_CODE_KEY : options.orderBy.field, options.orderBy.direction);
-    else if (!options?.orderBy && hasNativeOrderBy && typeof baseQuery.skip === "function" && (limit === undefined || limit > pageSize)) baseQuery = baseQuery.orderBy!("_id", "asc");
+    if (options?.orderBy && hasNativeOrderBy) {
+      baseQuery = baseQuery.orderBy!(this.sdkFlavor === "tcb" && options.orderBy.field === "code" ? TCB_ESCAPED_CODE_KEY : options.orderBy.field, options.orderBy.direction);
+      if (options.orderBy.field !== "_id") baseQuery = baseQuery.orderBy!("_id", "asc");
+    } else if (!options?.orderBy && hasNativeOrderBy && typeof baseQuery.skip === "function" && (limit === undefined || limit > pageSize)) baseQuery = baseQuery.orderBy!("_id", "asc");
     if (typeof baseQuery.skip === "function") {
       for (let offset = 0; ;) {
         const take = nextTake(); if (take <= 0) break;
@@ -380,7 +387,7 @@ export class WxCloudDbAdapter implements DbAdapter {
         offset += batch.length;
       }
     } else collectBatch((await baseQuery.limit(Number.MAX_SAFE_INTEGER).get()).data ?? []);
-    if (options?.orderBy && !hasNativeOrderBy && out.length > 1) out.sort((a, b) => compareByOrderField(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, options.orderBy!));
+    if (options?.orderBy && !hasNativeOrderBy && out.length > 1) out.sort((a, b) => compareWithIdTieBreak(a, b, options.orderBy!));
     return limit !== undefined && out.length > limit ? out.slice(0, limit) : out;
   }
   private async findRaw<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
@@ -408,7 +415,7 @@ export class WxCloudDbAdapter implements DbAdapter {
               if (!seen.has(d._id)) { seen.add(d._id); merged.push(d); }
             }
           }
-          if (options?.orderBy && merged.length > 1) merged.sort((a, b) => compareByOrderField(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, options.orderBy!));
+          if (options?.orderBy && merged.length > 1) merged.sort((a, b) => compareWithIdTieBreak(a, b, options.orderBy!));
           return options?.limit !== undefined && Number.isFinite(options.limit) ? merged.slice(0, Math.max(0, Math.floor(options.limit))) : merged;
         }
         normalizedFilter = { ...(normalizedFilter ?? filter), [k]: { $in: uniqueVals } };

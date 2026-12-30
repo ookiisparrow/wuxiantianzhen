@@ -11,6 +11,32 @@ import type { PaymentPort } from "../../ports/index.ts";
 const BATCH_CONCURRENCY = 16;
 const UNPAID_ORDER_CLOSE_GRACE_MS = 10 * MINUTE_MS;
 
+interface AscKeysetCursor {
+  value: number;
+  seenAtValue: Set<string>;
+}
+const isAfterAscKeysetCursor = (cursor: AscKeysetCursor | undefined, value: number, id: string): boolean =>
+  !cursor || value > cursor.value || (value === cursor.value && !cursor.seenAtValue.has(id));
+function advanceAscKeysetCursor<T extends { _id: string }>(
+  prev: AscKeysetCursor | undefined,
+  page: readonly T[],
+  readValue: (doc: T) => number,
+): AscKeysetCursor | undefined {
+  let maxVal = prev?.value;
+  let seenAtValue = prev ? new Set(prev.seenAtValue) : new Set<string>();
+  let advanced = false;
+  for (const doc of page) {
+    const val = readValue(doc);
+    if (!Number.isFinite(val)) continue;
+    if (maxVal === undefined || val > maxVal) {
+      maxVal = val;
+      seenAtValue = new Set([doc._id]);
+      advanced = true;
+    } else if (val === maxVal) seenAtValue.add(doc._id);
+  }
+  return maxVal === undefined ? prev : advanced || !prev ? { value: maxVal, seenAtValue } : { value: prev.value, seenAtValue };
+}
+
 export interface SweepExpiredUnpaidOrdersOptions {
   ttlMs?: number;
   limit?: number;
@@ -30,27 +56,28 @@ export async function sweepExpiredUnpaidOrdersCore(
   const faultTracker = new BatchSystemicFaultTracker();
   const healErrors: string[] = [];
   const seenOrderIds = new Set<string>();
-  let cursorCreatedAt: number | undefined;
+  let cursor: AscKeysetCursor | undefined;
   let totalScanned = 0;
+  let pageLimit = targetLimit;
 
   while (totalScanned < maxScan && closedOrders + healedPaidOrders < targetLimit) {
-    const createdAtFilter: Record<string, number> = cursorCreatedAt !== undefined
-      ? { $gte: cursorCreatedAt, $lte: cutoff }
+    const curCursor = cursor;
+    pageLimit = Math.min(targetLimit, maxScan - totalScanned, targetLimit - (closedOrders + healedPaidOrders));
+    const createdAtFilter: Record<string, number> = curCursor
+      ? { $gte: curCursor.value, $lte: cutoff }
       : { $lte: cutoff };
     const page = await db.findWhere<OrderDoc>(
       COLLECTIONS.ORDERS,
       { channel: "mp_wechat", status: "unpaid", createdAt: createdAtFilter },
-      undefined,
-      { orderBy: { field: "createdAt", direction: "asc" }, limit: targetLimit },
+      (o) => isAfterAscKeysetCursor(curCursor, o.createdAt, o._id) && !seenOrderIds.has(o._id),
+      { orderBy: { field: "createdAt", direction: "asc" }, limit: pageLimit },
     );
-    const freshBatch = page.filter((o) => !seenOrderIds.has(o._id));
-    if (freshBatch.length === 0) break;
-    for (const o of freshBatch) seenOrderIds.add(o._id);
-    totalScanned += freshBatch.length;
-    const lastCreatedAt = page[page.length - 1]!.createdAt;
-    cursorCreatedAt = page.length >= targetLimit && lastCreatedAt === cursorCreatedAt ? lastCreatedAt + 1 : lastCreatedAt;
+    if (page.length === 0) break;
+    cursor = advanceAscKeysetCursor(curCursor, page, (o) => o.createdAt);
+    for (const o of page) seenOrderIds.add(o._id);
+    totalScanned += page.length;
 
-    await runBounded(freshBatch, BATCH_CONCURRENCY, async (ord) => {
+    await runBounded(page, BATCH_CONCURRENCY, async (ord) => {
       if (opts.paymentPort?.queryOrder) {
         const pay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, ord.paymentId ?? paymentId(ord._id));
         const outTradeNo = pay?.outTradeNo?.trim() || ord._id;

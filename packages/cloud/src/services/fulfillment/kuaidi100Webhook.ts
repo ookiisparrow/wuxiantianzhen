@@ -85,7 +85,7 @@ export async function handleKuaidi100Webhook(
         const sTr = await transitionDoc(db, COLLECTIONS.SHIPMENTS, curFailShip, "ready_to_ship", { pickupRetryCount: nextRetry, ...CLEAR_PICKUP_TASK_PATCH, ...voidedTrackingPatch(curFailShip) }, now);
         if (sTr.moved && sTr.doc) {
           if (params.state === "pickup_failed" && params.logisticsPort && pkg.status === "ready_to_ship" && curFailShip.fulfillMode === "kuaidi100_pickup" && !hasActiveAftersaleFreeze(pkg)) {
-            const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, { pkg, ship: sTr.doc, skipRetryIncrementOnError: true });
+            const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, { pkg, ship: sTr.doc });
             const [latestShip, latestPkg] = await Promise.all([db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id), db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id)]);
             return { packageId: pkg._id, shipmentStatus: latestShip?.status ?? curFailShip.status, packageStatus: latestPkg?.status ?? pkg.status, retries: latestShip?.pickupRetryCount ?? nextRetry, movedToManualHold: Boolean(reSched.movedToManualHold) };
           }

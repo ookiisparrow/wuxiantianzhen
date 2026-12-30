@@ -7,11 +7,53 @@ import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
 import { hasActiveAftersaleFreeze, tryHoldUnpickedPackageForQuarantine } from "../../kit/orderLifecycle.ts";
 import { BatchSystemicFaultTracker, runQuarantinedEntityStep } from "../../kit/resilience.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
-import { confirmPackageSigned, weaverReportCourierNoShow } from "../fulfillment.ts";
+import { type AscKeysetCursor, advanceAscKeysetCursor, confirmPackageSigned, isAfterAscKeysetCursor, weaverReportCourierNoShow } from "../fulfillment.ts";
 
 const SELF_SHIP_AUTO_CONFIRM_MS = 10 * DAY_MS;
 const OVERDUE_MP_PICKUP_MS = 6 * HOUR_MS;
 const SWEEP_BATCH_LIMIT = 50;
+
+async function scanShipmentsByUpdatedAt<T>(
+  db: DbAdapter,
+  baseFilter: { fulfillMode: ShipmentDoc["fulfillMode"]; status: ShipmentDoc["status"] },
+  shipRefine: (s: ShipmentDoc) => boolean,
+  targetLimit: number,
+  matchPkg: (ship: ShipmentDoc, pkg: OrderPackageDoc | undefined) => T | null,
+): Promise<{ matched: T[]; checkedCount: number; skippedCount: number }> {
+  const pageSize = Math.max(targetLimit, SWEEP_BATCH_LIMIT);
+  const maxScan = Math.min(Math.max(targetLimit * 5, 200), 1000);
+  const matched: T[] = [];
+  const seenShipIds = new Set<string>();
+  let cursor: AscKeysetCursor | undefined, totalScanned = 0, checkedCount = 0, skippedCount = 0;
+  while (totalScanned < maxScan && matched.length < targetLimit) {
+    const curCursor = cursor;
+    const page = await db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { ...baseFilter, ...(curCursor ? { updatedAt: { $gte: curCursor.value } } : {}) },
+      (s) => isAfterAscKeysetCursor(curCursor, s.updatedAt, s._id) && !seenShipIds.has(s._id) && shipRefine(s),
+      { orderBy: { field: "updatedAt", direction: "asc" }, limit: pageSize },
+    );
+    if (page.length === 0) break;
+    const remaining = maxScan - totalScanned;
+    const batch = page.length > remaining ? page.slice(0, remaining) : page;
+    cursor = advanceAscKeysetCursor(curCursor, batch, (s) => s.updatedAt);
+    for (const s of batch) seenShipIds.add(s._id);
+    totalScanned += batch.length;
+    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, batch.map((s) => s.packageId));
+    for (const ship of batch) {
+      checkedCount++;
+      const hit = matchPkg(ship, pkgMap.get(ship.packageId));
+      if (hit === null) {
+        skippedCount++;
+        continue;
+      }
+      matched.push(hit);
+      if (matched.length >= targetLimit) break;
+    }
+    if (page.length < pageSize) break;
+  }
+  return { matched, checkedCount, skippedCount };
+}
 
 export async function sweepOverdueSelfShipAutoConfirm(
   db: DbAdapter,
@@ -19,22 +61,18 @@ export async function sweepOverdueSelfShipAutoConfirm(
   opts: { autoConfirmAfterMs?: number; limit?: number } = {},
 ): Promise<{ checkedCount: number; confirmedCount: number; skippedCount: number }> {
   const cutoff = nowUtcMs - (opts.autoConfirmAfterMs ?? SELF_SHIP_AUTO_CONFIRM_MS);
-  const candidates = await db.findWhere<ShipmentDoc>(
-    COLLECTIONS.SHIPMENTS,
+  const targetLimit = Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT));
+  const { matched: eligible, checkedCount, skippedCount: initialSkipped } = await scanShipmentsByUpdatedAt(
+    db,
     { fulfillMode: "weaver_self_ship", status: "in_transit" },
     (s) => (s.pickedUpAt ?? s.updatedAt) <= cutoff,
-    { orderBy: { field: "updatedAt", direction: "asc" }, limit: Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT)) },
+    targetLimit,
+    (_ship, pkg) => (!pkg || pkg.status !== "shipped" || hasActiveAftersaleFreeze(pkg) || (pkg.shippedAt ?? nowUtcMs) > cutoff ? null : pkg),
   );
-  if (candidates.length === 0) return { checkedCount: 0, confirmedCount: 0, skippedCount: 0 };
-  const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, candidates.map((s) => s.packageId));
-  let confirmedCount = 0, skippedCount = 0;
+  if (eligible.length === 0) return { checkedCount, confirmedCount: 0, skippedCount: initialSkipped };
+  let confirmedCount = 0, skippedCount = initialSkipped;
   const faultTracker = new BatchSystemicFaultTracker();
-  await runBounded(candidates, 8, async (ship) => {
-    const pkg = pkgMap.get(ship.packageId);
-    if (!pkg || pkg.status !== "shipped" || hasActiveAftersaleFreeze(pkg) || (pkg.shippedAt ?? nowUtcMs) > cutoff) {
-      skippedCount++;
-      return;
-    }
+  await runBounded(eligible, 8, async (pkg) => {
     const step = await runQuarantinedEntityStep(
       { db, service: "fulfillment_sweep", operation: "self_ship_auto_confirm", entityId: pkg._id, packageId: pkg._id, nowUtcMs, tracker: faultTracker },
       () => confirmPackageSigned(db, { packageId: pkg._id, signedAtMs: nowUtcMs, operatorId: "system_self_ship_10d_fallback", now: nowUtcMs }),
@@ -42,7 +80,7 @@ export async function sweepOverdueSelfShipAutoConfirm(
     if (step.status === "ok") confirmedCount++;
     else skippedCount++;
   });
-  return { checkedCount: candidates.length, confirmedCount, skippedCount };
+  return { checkedCount, confirmedCount, skippedCount };
 }
 
 export async function sweepOverdueMpPickups(
@@ -59,38 +97,15 @@ export async function sweepOverdueMpPickups(
   }
   const cutoff = nowUtcMs - (opts.overdueMs ?? OVERDUE_MP_PICKUP_MS);
   const targetLimit = Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT));
-  const pageSize = Math.max(targetLimit, SWEEP_BATCH_LIMIT);
-  const maxScan = Math.min(Math.max(targetLimit * 5, 200), 1000);
-  const eligible: Array<{ ship: ShipmentDoc; weaverId: NonNullable<OrderPackageDoc["assignedWeaverId"]> }> = [];
-  const seenShipIds = new Set<string>();
-  let cursorUpdatedAt: number | undefined, totalScanned = 0, checkedCount = 0, reshippedCount = 0, escalatedCount = 0, skippedCount = 0;
-  while (totalScanned < maxScan && eligible.length < targetLimit) {
-    const page = await db.findWhere<ShipmentDoc>(
-      COLLECTIONS.SHIPMENTS,
-      { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", ...(cursorUpdatedAt !== undefined ? { updatedAt: { $gte: cursorUpdatedAt } } : {}) },
-      (s) => !s.pickedUpAt && (s.pickupScheduledAt ?? s.updatedAt) <= cutoff && (s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT,
-      { orderBy: { field: "updatedAt", direction: "asc" }, limit: pageSize },
-    );
-    const freshBatch = page.filter((s) => !seenShipIds.has(s._id));
-    if (freshBatch.length === 0) break;
-    for (const s of freshBatch) seenShipIds.add(s._id);
-    totalScanned += freshBatch.length;
-    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, freshBatch.map((s) => s.packageId));
-    for (const ship of freshBatch) {
-      checkedCount++;
-      const pkg = pkgMap.get(ship.packageId);
-      if (!pkg || pkg.channel !== "mp_wechat" || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg)) {
-        skippedCount++;
-        continue;
-      }
-      eligible.push({ ship, weaverId: pkg.assignedWeaverId });
-      if (eligible.length >= targetLimit) break;
-    }
-    if (page.length < pageSize) break;
-    const lastUpdatedAt = page[page.length - 1]!.updatedAt;
-    cursorUpdatedAt = lastUpdatedAt === cursorUpdatedAt || page[0]!.updatedAt === lastUpdatedAt ? lastUpdatedAt + 1 : lastUpdatedAt;
-  }
-  if (eligible.length === 0) return { checkedCount, reshippedCount, escalatedCount, skippedCount };
+  const { matched: eligible, checkedCount, skippedCount: initialSkipped } = await scanShipmentsByUpdatedAt(
+    db,
+    { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled" },
+    (s) => !s.pickedUpAt && (s.pickupScheduledAt ?? s.updatedAt) <= cutoff && (s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT,
+    targetLimit,
+    (ship, pkg) => (!pkg || pkg.channel !== "mp_wechat" || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg) ? null : { ship, weaverId: pkg.assignedWeaverId }),
+  );
+  if (eligible.length === 0) return { checkedCount, reshippedCount: 0, escalatedCount: 0, skippedCount: initialSkipped };
+  let reshippedCount = 0, escalatedCount = 0, skippedCount = initialSkipped;
   const faultTracker = new BatchSystemicFaultTracker();
   await runBounded(eligible, 4, async ({ ship, weaverId }) => {
     const pkgId = ship.packageId;
