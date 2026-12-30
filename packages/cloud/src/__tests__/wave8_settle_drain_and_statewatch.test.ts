@@ -295,6 +295,22 @@ test("BP14-D2 (#215): empty yarn exports allocate collision-free exportBatchId w
     () => redownloadSupplierYarnCsv(h.db, emptyMissingAddr.exportBatchId),
     (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.NOT_FOUND),
   );
+
+  // Empty exports must not write/remove CONFIG docs even when remove would fail
+  let configWrites = 0;
+  const noConfigWriteDb: DbAdapter = {
+    get: h.db.get.bind(h.db),
+    find: h.db.find.bind(h.db),
+    findWhere: h.db.findWhere.bind(h.db),
+    async insert(col, doc) { if (col === COLLECTIONS.CONFIG) configWrites++; return h.db.insert(col, doc); },
+    async put(col, doc) { if (col === COLLECTIONS.CONFIG) configWrites++; return h.db.put(col, doc); },
+    atomicUpdate: h.db.atomicUpdate.bind(h.db),
+    async remove(col, id) { if (col === COLLECTIONS.CONFIG) throw new Error("MUST_NOT_WRITE_OR_REMOVE_CONFIG"); return h.db.remove(col, id); },
+    transaction: h.db.transaction.bind(h.db),
+  };
+  const noWriteRes = await exportSupplierCsvAndMarkDispatched(noConfigWriteDb, { weekKey, nowUtcMs: weekTime + 4000 });
+  assert.notEqual(noWriteRes.exportBatchId, prior.exportBatchId);
+  assert.equal(configWrites, 0);
 });
 
 test("BP14-D2: exportSupplierCsvAndMarkDispatched persists moved claimIds in finally on partial failure after in-flight transitions settle", async () => {
@@ -411,5 +427,96 @@ test("BP14-D2: exportSupplierCsvAndMarkDispatched persists moved claimIds in fin
     () => exportSupplierCsvAndMarkDispatched(maskCheckDb, { weekKey, nowUtcMs: weekTime + 3000 }),
     /SIM_ZERO_MOVED_BOOM/,
   );
+
+  // Post-commit lost ACK (partial & zero-acked) must reconcile committed claims into manifest and prevent batchId reuse
+  const h3 = createHarness({ now: weekTime });
+  await seedCatalog(h3.db, { now: weekTime });
+  const ack1 = mkClaim("yclaim_bp14d2_ack_1", w1._id, addr1._id);
+  const ack2 = mkClaim("yclaim_bp14d2_ack_2", w2._id, addr2._id);
+  await putMany(h3.db, [
+    [COLLECTIONS.USERS, w1], [COLLECTIONS.USERS, w2],
+    [COLLECTIONS.ADDRESSES, addr1], [COLLECTIONS.ADDRESSES, addr2],
+    [COLLECTIONS.YARN_CLAIMS, ack1], [COLLECTIONS.YARN_CLAIMS, ack2],
+  ]);
+  let ackBatchId = "";
+  const lostAckPartialDb: DbAdapter = {
+    get: h3.db.get.bind(h3.db),
+    find: h3.db.find.bind(h3.db),
+    findWhere: h3.db.findWhere.bind(h3.db),
+    async insert(col, doc) {
+      if (col === COLLECTIONS.CONFIG && String(doc._id).startsWith("yarnExport_")) ackBatchId = String(doc._id).slice("yarnExport_".length);
+      return h3.db.insert(col, doc);
+    },
+    put: h3.db.put.bind(h3.db),
+    async atomicUpdate(col, id, guard, mutate) {
+      const res = await h3.db.atomicUpdate(col, id, guard, mutate);
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === ack2._id) throw new Error("SIM_POST_COMMIT_LOST_ACK");
+      return res;
+    },
+    remove: h3.db.remove.bind(h3.db),
+    transaction: h3.db.transaction.bind(h3.db),
+  };
+  await assert.rejects(() => exportSupplierCsvAndMarkDispatched(lostAckPartialDb, { weekKey, nowUtcMs: weekTime + 4000 }), /SIM_POST_COMMIT_LOST_ACK/);
+  const ackManifest = await h3.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${ackBatchId}`);
+  assert.deepEqual([...((ackManifest?.value as { claimIds?: string[] })?.claimIds ?? [])].sort(), [ack1._id, ack2._id].sort());
+  assert.equal((await redownloadSupplierYarnCsv(h3.db, ackBatchId)).exportedClaimCount, 2);
+
+  // Zero-acked lost ACK must retain manifest & block reusing batchId; failed reconcile read must keep reservation intact
+  const h4 = createHarness({ now: weekTime });
+  await seedCatalog(h4.db, { now: weekTime });
+  const z1 = mkClaim("yclaim_bp14d2_zack_1", w1._id, addr1._id);
+  await putMany(h4.db, [[COLLECTIONS.USERS, w1], [COLLECTIONS.ADDRESSES, addr1], [COLLECTIONS.YARN_CLAIMS, z1]]);
+  let zBatchId = "";
+  const lostAckZeroDb: DbAdapter = {
+    get: h4.db.get.bind(h4.db),
+    find: h4.db.find.bind(h4.db),
+    findWhere: h4.db.findWhere.bind(h4.db),
+    async insert(col, doc) {
+      if (col === COLLECTIONS.CONFIG && String(doc._id).startsWith("yarnExport_")) zBatchId = String(doc._id).slice("yarnExport_".length);
+      return h4.db.insert(col, doc);
+    },
+    put: h4.db.put.bind(h4.db),
+    async atomicUpdate(col, id, guard, mutate) {
+      const res = await h4.db.atomicUpdate(col, id, guard, mutate);
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === z1._id) throw new Error("SIM_ZERO_LOST_ACK");
+      return res;
+    },
+    remove: h4.db.remove.bind(h4.db),
+    transaction: h4.db.transaction.bind(h4.db),
+  };
+  await assert.rejects(() => exportSupplierCsvAndMarkDispatched(lostAckZeroDb, { weekKey, nowUtcMs: weekTime + 5000 }), /SIM_ZERO_LOST_ACK/);
+  const z2 = mkClaim("yclaim_bp14d2_zack_2", w2._id, addr2._id);
+  await putMany(h4.db, [[COLLECTIONS.USERS, w2], [COLLECTIONS.ADDRESSES, addr2], [COLLECTIONS.YARN_CLAIMS, z2]]);
+  const nextExp = await exportSupplierCsvAndMarkDispatched(h4.db, { weekKey, nowUtcMs: weekTime + 5500 });
+  assert.notEqual(nextExp.exportBatchId, zBatchId, "next export must never reuse batchId of a committed lost-ACK claim");
+  assert.equal((await redownloadSupplierYarnCsv(h4.db, zBatchId)).exportedClaimCount, 1);
+
+  const z3 = mkClaim("yclaim_bp14d2_unk_3", w3._id, addr3._id);
+  await putMany(h4.db, [[COLLECTIONS.USERS, w3], [COLLECTIONS.ADDRESSES, addr3], [COLLECTIONS.YARN_CLAIMS, z3]]);
+  let unkBatchId = "";
+  const reconcileFailDb: DbAdapter = {
+    async get(col, id) {
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === z3._id) throw new Error("SIM_RECONCILE_READ_FAIL");
+      return h4.db.get(col, id);
+    },
+    find: h4.db.find.bind(h4.db),
+    findWhere: h4.db.findWhere.bind(h4.db),
+    async insert(col, doc) {
+      if (col === COLLECTIONS.CONFIG && String(doc._id).startsWith("yarnExport_")) unkBatchId = String(doc._id).slice("yarnExport_".length);
+      return h4.db.insert(col, doc);
+    },
+    put: h4.db.put.bind(h4.db),
+    async atomicUpdate(col, id, guard, mutate) {
+      const res = await h4.db.atomicUpdate(col, id, guard, mutate);
+      if (col === COLLECTIONS.YARN_CLAIMS && String(id) === z3._id) throw new Error("SIM_UNK_LOST_ACK");
+      return res;
+    },
+    remove: h4.db.remove.bind(h4.db),
+    transaction: h4.db.transaction.bind(h4.db),
+  };
+  await assert.rejects(() => exportSupplierCsvAndMarkDispatched(reconcileFailDb, { weekKey, nowUtcMs: weekTime + 6000 }), /SIM_UNK_LOST_ACK/);
+  const unkManifest = await h4.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${unkBatchId}`);
+  assert.ok(unkManifest, "failed reconcile read must retain reservation manifest instead of deleting it");
+  assert.equal((await redownloadSupplierYarnCsv(h4.db, unkBatchId)).exportedClaimCount, 1);
 });
 

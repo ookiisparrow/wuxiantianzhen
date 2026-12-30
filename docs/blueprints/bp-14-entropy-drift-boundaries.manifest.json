@@ -340,9 +340,9 @@
       "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
-      "netProdLines": 24,
-      "cloudBundleBytes": 1001934,
-      "note": "Closes #215, #226. Made allocateSameDayBatchId throw AppError(CAS_CONFLICT) on 100-slot exhaustion (removing batch_${ymd} fallback in createSettlementBatchAndExportBankCsv). Unified empty claims and empty eligibleClaims paths in exportSupplierCsvAndMarkDispatched onto atomic reserve-and-finally-cleanup allocation for collision-free exportBatchId. Switched dispatch loop to runBoundedSettled with abort flag so all in-flight transitionDoc calls settle before finally persists moved claimIds (or removes empty reservation) without masking primary errors. supplyAndPayout.ts +37/-13 (netProdLines=24); cloud bundle 1,001,934 B (+326 B vs 1,001,608 B); formal:payout-settlement main (37,585 gen / 13,819 distinct / 0 deadlocks) + 5/5 mutants PASS; smoke:cloud ok.",
+      "netProdLines": 47,
+      "cloudBundleBytes": 1002488,
+      "note": "Closes #215, #226. Made allocateSameDayBatchId throw AppError(CAS_CONFLICT) on 100-slot exhaustion (removing batch_${ymd} fallback in createSettlementBatchAndExportBankCsv). Hardened after /interrogate: empty claims and empty eligibleClaims in exportSupplierCsvAndMarkDispatched use read-only CONFIG existence check (zero writes, no orphan/phantom empty manifests); non-empty dispatch uses runBoundedSettled + abort flag and reconciles rejected claim IDs via getManyByIds before finally seals moved claimIds or removes empty reservation (retaining reservation if outcome is unknown) without masking primary errors. supplyAndPayout.ts +60/-13 (netProdLines=47); cloud bundle 1,002,488 B (+880 B vs 1,001,608 B); formal:payout-settlement main (37,585 gen / 13,819 distinct / 0 deadlocks) + 5/5 mutants PASS; smoke:cloud ok.",
       "dependsOn": [
         "BP14-D1"
       ],

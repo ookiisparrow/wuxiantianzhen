@@ -335,40 +335,63 @@ export async function exportSupplierCsvAndMarkDispatched(
   const [addrMap, weaverMap] = claims.length === 0 ? [new Map<string, AddressDoc>(), new Map<string, UserDoc>()] : await loadClaimAddressAndWeaverMaps(db, claims);
   const eligibleClaims: YarnClaimDoc[] = [], skippedMissingAddressClaimIds: string[] = [];
   for (const c of claims) (addrMap.has(c.sendAddrId) ? eligibleClaims.push(c) : skippedMissingAddressClaimIds.push(c._id));
+  if (eligibleClaims.length === 0) {
+    const emptyBatchId = await allocateSameDayBatchId(
+      baseBatchId,
+      async (candidate) => !(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(candidate))),
+      "线材导出",
+    );
+    return { ...buildSupplierYarnCsv(emptyBatchId, [], addrMap, weaverMap), skippedMissingAddressClaimIds };
+  }
   const toManifestDoc = (bid: string, claimIds: string[]): SystemConfigDoc => {
     const payload = { exportBatchId: bid, weekKey: normalizedWeekKey, claimIds, skippedMissingAddressClaimIds, createdAt: now };
     return { _id: yarnExportManifestId(bid), kind: YARN_EXPORT_MANIFEST_KIND, ...payload, value: payload, updatedAt: now };
   };
   const exportBatchId = await allocateSameDayBatchId(baseBatchId, async (candidate) => (await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(candidate, []))).inserted, "线材导出");
   const movedFlags = new Array<boolean>(eligibleClaims.length).fill(false);
-  let aborted = false, hasDispatchErr = false;
+  let aborted = false, hasDispatchErr = false, outcomeUnknown = false;
+  let rejectedIds: YarnClaimId[] = [];
   try {
-    if (eligibleClaims.length > 0) {
-      const settled = await runBoundedSettled(eligibleClaims, BATCH_CONCURRENCY, async (claim, idx) => {
-        if (aborted) return;
-        try {
-          const tr = await transitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "dispatched", { exportBatchId }, now);
-          if (tr.moved) movedFlags[idx] = true;
-        } catch (err: unknown) {
-          aborted = true;
-          throw err;
-        }
-      });
-      if (settled.rejected.length > 0) throw settled.rejected[0]!.reason;
+    const settled = await runBoundedSettled(eligibleClaims, BATCH_CONCURRENCY, async (claim, idx) => {
+      if (aborted) return;
+      try {
+        const tr = await transitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "dispatched", { exportBatchId }, now);
+        if (tr.moved) movedFlags[idx] = true;
+      } catch (err: unknown) {
+        aborted = true;
+        throw err;
+      }
+    });
+    if (settled.rejected.length > 0) {
+      rejectedIds = settled.rejected.map((r) => r.item._id);
+      throw settled.rejected[0]!.reason;
     }
   } catch (err: unknown) {
     hasDispatchErr = true;
+    if (rejectedIds.length === 0) outcomeUnknown = true;
     throw err;
   } finally {
-    const movedIds = eligibleClaims.filter((_, idx) => movedFlags[idx]).map((c) => c._id);
-    const persist = () => (movedIds.length > 0
-      ? db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(exportBatchId, movedIds))
-      : db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId)));
-    if (hasDispatchErr) {
-      await persist().catch((err: unknown) => {
-        console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "exportSupplierCsv.finalizeManifestFailed", exportBatchId, movedCount: movedIds.length, error: err instanceof Error ? err.message : String(err) }));
-      });
-    } else await persist();
+    const finalIdSet = new Set<string>(eligibleClaims.filter((_, idx) => movedFlags[idx]).map((c) => c._id));
+    if (hasDispatchErr && !outcomeUnknown) {
+      try {
+        const curMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, rejectedIds);
+        for (const doc of curMap.values()) if (doc.exportBatchId === exportBatchId) finalIdSet.add(doc._id);
+      } catch (err: unknown) {
+        outcomeUnknown = true;
+        console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "exportSupplierCsv.reconcileClaimsFailed", exportBatchId, error: err instanceof Error ? err.message : String(err) }));
+      }
+    }
+    if (!outcomeUnknown) {
+      const movedIds = eligibleClaims.map((c) => c._id).filter((id) => finalIdSet.has(id));
+      const persist = () => (movedIds.length > 0
+        ? db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(exportBatchId, movedIds))
+        : db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId)));
+      if (hasDispatchErr) {
+        await persist().catch((err: unknown) => {
+          console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "exportSupplierCsv.finalizeManifestFailed", exportBatchId, movedCount: movedIds.length, error: err instanceof Error ? err.message : String(err) }));
+        });
+      } else await persist();
+    }
   }
   const movedClaims = eligibleClaims.filter((_, idx) => movedFlags[idx]);
   return { ...buildSupplierYarnCsv(exportBatchId, movedClaims, addrMap, weaverMap), skippedMissingAddressClaimIds };
