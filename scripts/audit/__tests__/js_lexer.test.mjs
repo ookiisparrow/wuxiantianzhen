@@ -180,6 +180,12 @@ test("BP10-02: gate CLI scripts reject unknown flags via strict util.parseArgs",
     ["scripts/formal/check-order-split-stock.mjs", "--bad-flag"],
     ["scripts/formal/check-payout-settlement.mjs", "--bad-flag"],
     ["scripts/formal/check-webhook-out-of-order.mjs", "--bad-flag"],
+    ["scripts/sync-shared-browser.mjs", "--bad-flag"],
+    ["scripts/stitch-intake-insights.mjs", "--bad-flag"],
+    ["scripts/audit/bypass-range.mjs", "--bad-flag"],
+    ["scripts/bootstrap-cloud-dev.mjs", "--bad-flag"],
+    ["scripts/check-pr-metadata.mjs", "--bad-flag"],
+    ["scripts/audit/suppression-guard.mjs", "--bad-flag"],
   ];
   for (const [scriptRel, badFlag] of cases) {
     const res = spawnSync(process.execPath, [path.join(REPO_ROOT, scriptRel), badFlag], {

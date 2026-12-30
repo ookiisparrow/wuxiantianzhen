@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { inspectCloudDevReadiness } from "./bootstrap-cloud-dev.mjs";
@@ -201,7 +202,7 @@ function inspectPortOwner(port) {
 }
 
 async function runDoctorCli() {
-  const PROD_MODE = process.argv.includes("--prod");
+  const PROD_MODE = parseArgs({ args: process.argv.slice(2), options: { prod: { type: "boolean", default: false } }, strict: true, allowPositionals: false }).values.prod;
   const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
   const results = [];
   const record = (ok, label, detail, hint) => results.push({ ok, label, detail, hint });

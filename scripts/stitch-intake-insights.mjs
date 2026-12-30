@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs as parseNodeArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { normalizeTerritoryPath } from "./check-stitch-territory.mjs";
 import { isMainModule, resolveGitToplevel } from "./verify-receipt.mjs";
@@ -266,23 +267,23 @@ export function buildBlueprintManifestFromInsights(rootDir, insights = [], opts 
 }
 
 function parseArgs(argv) {
-  const opts = { input: null, stdin: false, blueprintId: DEFAULT_BLUEPRINT_ID, docPath: DEFAULT_DOC_PATH };
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === "--input" && argv[i + 1]) opts.input = argv[++i];
-    else if (a === "--blueprint-id" && argv[i + 1]) opts.blueprintId = argv[++i];
-    else if (a === "--doc-path" && argv[i + 1]) opts.docPath = argv[++i];
-    else if (a === "--stdin") opts.stdin = true;
-    else if (a === "-h" || a === "--help") {
-      console.log(
-        "Usage: npm run stitch:intake-insights -- --input <insights.json> | --stdin [--blueprint-id <id>] [--doc-path <rel>]",
-      );
-      process.exit(0);
-    } else {
-      throw new Error(`Unknown CLI argument: ${a}`);
-    }
+  const { values } = parseNodeArgs({
+    args: argv,
+    options: {
+      input: { type: "string" },
+      "blueprint-id": { type: "string", default: DEFAULT_BLUEPRINT_ID },
+      "doc-path": { type: "string", default: DEFAULT_DOC_PATH },
+      stdin: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  if (values.help) {
+    console.log("Usage: npm run stitch:intake-insights -- --input <insights.json> | --stdin [--blueprint-id <id>] [--doc-path <rel>]");
+    process.exit(0);
   }
-  return opts;
+  return { input: values.input ?? null, stdin: values.stdin, blueprintId: values["blueprint-id"], docPath: values["doc-path"] };
 }
 
 function main() {

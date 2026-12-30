@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { installGitHooks } from "./install-hooks.mjs";
 import {
   TLA_JAR_REL_PATH,
@@ -15,26 +16,29 @@ import { ROOT, isMainModule } from "./verify-receipt.mjs";
 export { TLA_JAR_REL_PATH, TLA_JAR_SHA256 };
 
 export function parseBootstrapArgs(argv) {
-  const opts = {
-    check: false,
-    nonInteractive: false,
-    json: false,
-    skipUnshallow: false,
-    skipInstall: false,
-    skipFormal: false,
-    help: false,
-  };
-  for (const arg of argv) {
-    if (arg === "--check") opts.check = true;
-    else if (arg === "--non-interactive") opts.nonInteractive = true;
-    else if (arg === "--json") opts.json = true;
-    else if (arg === "--skip-unshallow") opts.skipUnshallow = true;
-    else if (arg === "--skip-install") opts.skipInstall = true;
-    else if (arg === "--skip-formal") opts.skipFormal = true;
-    else if (arg === "-h" || arg === "--help") opts.help = true;
-    else throw new Error(`Unknown argument: ${arg}`);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        check: { type: "boolean", default: false },
+        "non-interactive": { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
+        "skip-unshallow": { type: "boolean", default: false },
+        "skip-install": { type: "boolean", default: false },
+        "skip-formal": { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (err) {
+    throw new Error(`Unknown argument: ${err instanceof Error ? err.message : String(err)}`);
   }
-  return opts;
+  return {
+    check: values.check, nonInteractive: values["non-interactive"], json: values.json,
+    skipUnshallow: values["skip-unshallow"], skipInstall: values["skip-install"], skipFormal: values["skip-formal"], help: values.help,
+  };
 }
 
 function defaultRunText(cmd, args, cwd) {
