@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, ZERO_FEN,
-  asFen, asLedgerEntryId, asNotificationId, asPackageId, asSettlementBatchId, asTicketId, asUserId, formatCstWeekKey,
+  asFen, asLedgerEntryId, asNotificationId, asPackageId, asSettlementBatchId, asTicketId, asUserId, formatCstCompactYmd, formatCstWeekKey,
   type LedgerEntryDoc, type NotificationDoc, type OrderPackageDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc,
   type WeaverAccountDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
@@ -38,6 +38,7 @@ import {
   voidSettlementBatch,
   weaverAccountId,
   type AuditLogDoc,
+  type DbAdapter,
 } from "../index.ts";
 import { syncWeChatShippingInfoBestEffort } from "../services/fulfillment/sharedHelpers.ts";
 import {
@@ -990,3 +991,64 @@ test("PR-07c: unauthorized callers are rejected on DLQ & ticket admin routes wit
   assert.ok(audits.some((a) => a.action === "admin.resolveDeadLetter" && a.actorUserId === "usr_admin_test" && a.targetId === dlq.id));
   assert.ok(audits.some((a) => a.action === "resolveTicket" && a.actorUserId === "usr_admin_test" && a.targetId === ticket._id));
 });
+
+test("BP14-D2 (#226): createSettlementBatchAndExportBankCsv allocates slot 100 and fails fast with CAS_CONFLICT when all 100 same-day slots are exhausted", async () => {
+  const h = createHarness({ now: T_DEC_SECOND_HALF });
+  const ymd = formatCstCompactYmd(T_DEC_SECOND_HALF);
+  const c1 = encryptBankCardV2("6222021111222233999", TEST_BANK_KEY, "k1");
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, mkWeaver("usr_bp14d2_slot", { realName: "王芳", bankName: "招行", bankCardEncrypted: c1.encrypted, bankCardLast4: c1.last4, weaverNo: "ZJ26999" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_bp14d2_slot", { assignedWeaverId: "usr_bp14d2_slot", status: "settled_ready", reviewMode: "skip" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_bp14d2_slot", { status: "signed", pickedUpAt: T_DEC_SECOND_HALF - 2 * DAY_MS, updatedAt: T_DEC_SECOND_HALF - DAY_MS })],
+  ]);
+  await postLedgerEntry(h.db, {
+    _id: asLedgerEntryId("accrue:pkg_bp14d2_slot"), eventType: "pkg_accrue", bizId: "pkg_bp14d2_slot", memo: "accrue", createdAt: T_DEC_SECOND_HALF - DAY_MS,
+    lines: [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(2800), creditFen: ZERO_FEN },
+      { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: "usr_bp14d2_slot", debitFen: ZERO_FEN, creditFen: asFen(2800) },
+    ],
+  });
+
+  // Seed slots 1..99 as closed paid batches
+  const batchEntries = Array.from({ length: 99 }, (_, i) => {
+    const seq = i + 1;
+    const bid = asSettlementBatchId(seq === 1 ? `batch_${ymd}` : `batch_${ymd}_${seq}`);
+    const doc: SettlementBatchDoc = {
+      _id: bid, batchDate: ymd, payeeCount: 0, totalAmountFen: ZERO_FEN, items: [], status: "paid",
+      createdAt: T_DEC_SECOND_HALF - 10_000 + seq, paidAt: T_DEC_SECOND_HALF - 5_000 + seq,
+    };
+    return [COLLECTIONS.SETTLEMENT_BATCHES, doc] as const;
+  });
+  await putMany(h.db, batchEntries);
+
+  // Slot 100 succeeds cleanly
+  const slot100 = await createSettlementBatchAndExportBankCsv(h.db, T_DEC_SECOND_HALF, TEST_BANK_KEY);
+  assert.equal(slot100.batchId, asSettlementBatchId(`batch_${ymd}_100`));
+  await voidSettlementBatch(h.db, { batchId: slot100.batchId, reason: "占满100槽位边界测试", now: T_DEC_SECOND_HALF + 100 });
+
+  // Track downstream reads once all 100 slots are occupied
+  let userOrLedgerReads = 0;
+  const spyDb: DbAdapter = {
+    async get(col, id) {
+      if (col === COLLECTIONS.USERS || col === COLLECTIONS.LEDGER_ENTRIES) userOrLedgerReads++;
+      return h.db.get(col, id);
+    },
+    find: h.db.find.bind(h.db),
+    async findWhere(col, filter, refine, options) {
+      if (col === COLLECTIONS.USERS || col === COLLECTIONS.LEDGER_ENTRIES) userOrLedgerReads++;
+      return h.db.findWhere(col, filter, refine, options);
+    },
+    insert: h.db.insert.bind(h.db),
+    put: h.db.put.bind(h.db),
+    atomicUpdate: h.db.atomicUpdate.bind(h.db),
+    remove: h.db.remove.bind(h.db),
+    transaction: h.db.transaction.bind(h.db),
+  };
+
+  await assert.rejects(
+    () => createSettlementBatchAndExportBankCsv(spyDb, T_DEC_SECOND_HALF + 200, TEST_BANK_KEY),
+    (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.CAS_CONFLICT),
+  );
+  assert.equal(userOrLedgerReads, 0, "must fail fast before reading users or ledger entries when all 100 slots are full");
+});
+

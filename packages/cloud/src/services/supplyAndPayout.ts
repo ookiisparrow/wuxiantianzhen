@@ -6,7 +6,7 @@ import {
   type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc, type YarnClaimId
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
-import { runBounded } from "../kit/concurrency.ts";
+import { runBounded, runBoundedSettled } from "../kit/concurrency.ts";
 import { readConfigValue, readPositiveIntConfig } from "../kit/config.ts";
 import { decryptBankCard, encryptBankCard, maskBankCard } from "../kit/crypto.ts";
 import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
@@ -146,12 +146,12 @@ function tryBuildBankPayoutRow(
     return null;
   }
 }
-async function allocateSameDayBatchId(baseBatchId: string, tryClaim: (candidate: string) => Promise<boolean>): Promise<string | undefined> {
+async function allocateSameDayBatchId(baseBatchId: string, tryClaim: (candidate: string) => Promise<boolean>, conflictLabel: string): Promise<string> {
   for (let seq = 1; seq <= 100; seq++) {
     const candidate = seq === 1 ? baseBatchId : `${baseBatchId}_${seq}`;
     if (await tryClaim(candidate)) return candidate;
   }
-  return undefined;
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, `同日${conflictLabel}批次号冲突过多：${baseBatchId}`);
 }
 const loadClaimAddressAndWeaverMaps = (db: DbAdapter, claims: readonly YarnClaimDoc[]) => Promise.all([
   getManyByIds<AddressDoc>(db, COLLECTIONS.ADDRESSES, claims.map((c) => c.sendAddrId)),
@@ -332,21 +332,68 @@ export async function exportSupplierCsvAndMarkDispatched(
   const claims = weekVariants
     ? await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed", weekKey: { $in: weekVariants } })
     : await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed" }, (c) => normalizeWeekKey(c.weekKey) === normalizedWeekKey);
-  if (claims.length === 0) return { ...buildSupplierYarnCsv(baseBatchId, [], new Map(), new Map()), skippedMissingAddressClaimIds: [] };
-  const [addrMap, weaverMap] = await loadClaimAddressAndWeaverMaps(db, claims);
+  const [addrMap, weaverMap] = claims.length === 0 ? [new Map<string, AddressDoc>(), new Map<string, UserDoc>()] : await loadClaimAddressAndWeaverMaps(db, claims);
   const eligibleClaims: YarnClaimDoc[] = [], skippedMissingAddressClaimIds: string[] = [];
   for (const c of claims) (addrMap.has(c.sendAddrId) ? eligibleClaims.push(c) : skippedMissingAddressClaimIds.push(c._id));
-  if (eligibleClaims.length === 0) return { ...buildSupplierYarnCsv(baseBatchId, [], addrMap, weaverMap), skippedMissingAddressClaimIds };
+  if (eligibleClaims.length === 0) {
+    const emptyBatchId = await allocateSameDayBatchId(
+      baseBatchId,
+      async (candidate) => !(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(candidate))),
+      "线材导出",
+    );
+    return { ...buildSupplierYarnCsv(emptyBatchId, [], addrMap, weaverMap), skippedMissingAddressClaimIds };
+  }
   const toManifestDoc = (bid: string, claimIds: string[]): SystemConfigDoc => {
     const payload = { exportBatchId: bid, weekKey: normalizedWeekKey, claimIds, skippedMissingAddressClaimIds, createdAt: now };
     return { _id: yarnExportManifestId(bid), kind: YARN_EXPORT_MANIFEST_KIND, ...payload, value: payload, updatedAt: now };
   };
-  const exportBatchId = await allocateSameDayBatchId(baseBatchId, async (candidate) => (await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(candidate, []))).inserted);
-  if (!exportBatchId) throw new AppError(ERROR_CODES.CAS_CONFLICT, `同日线材导出批次号冲突过多：${baseBatchId}`);
-  const movedFlags = await runBounded(eligibleClaims, BATCH_CONCURRENCY, async (claim) => (await transitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "dispatched", { exportBatchId }, now)).moved);
+  const exportBatchId = await allocateSameDayBatchId(baseBatchId, async (candidate) => (await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(candidate, []))).inserted, "线材导出");
+  const movedFlags = new Array<boolean>(eligibleClaims.length).fill(false);
+  let aborted = false, hasDispatchErr = false, outcomeUnknown = false;
+  let rejectedIds: YarnClaimId[] = [];
+  try {
+    const settled = await runBoundedSettled(eligibleClaims, BATCH_CONCURRENCY, async (claim, idx) => {
+      if (aborted) return;
+      try {
+        const tr = await transitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "dispatched", { exportBatchId }, now);
+        if (tr.moved) movedFlags[idx] = true;
+      } catch (err: unknown) {
+        aborted = true;
+        throw err;
+      }
+    });
+    if (settled.rejected.length > 0) {
+      rejectedIds = settled.rejected.map((r) => r.item._id);
+      throw settled.rejected[0]!.reason;
+    }
+  } catch (err: unknown) {
+    hasDispatchErr = true;
+    if (rejectedIds.length === 0) outcomeUnknown = true;
+    throw err;
+  } finally {
+    const finalIdSet = new Set<string>(eligibleClaims.filter((_, idx) => movedFlags[idx]).map((c) => c._id));
+    if (hasDispatchErr && !outcomeUnknown) {
+      try {
+        const curMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, rejectedIds);
+        for (const doc of curMap.values()) if (doc.exportBatchId === exportBatchId) finalIdSet.add(doc._id);
+      } catch (err: unknown) {
+        outcomeUnknown = true;
+        console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "exportSupplierCsv.reconcileClaimsFailed", exportBatchId, error: err instanceof Error ? err.message : String(err) }));
+      }
+    }
+    if (!outcomeUnknown) {
+      const movedIds = eligibleClaims.map((c) => c._id).filter((id) => finalIdSet.has(id));
+      const persist = () => (movedIds.length > 0
+        ? db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(exportBatchId, movedIds))
+        : db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId)));
+      if (hasDispatchErr) {
+        await persist().catch((err: unknown) => {
+          console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "exportSupplierCsv.finalizeManifestFailed", exportBatchId, movedCount: movedIds.length, error: err instanceof Error ? err.message : String(err) }));
+        });
+      } else await persist();
+    }
+  }
   const movedClaims = eligibleClaims.filter((_, idx) => movedFlags[idx]);
-  if (movedClaims.length > 0) await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, toManifestDoc(exportBatchId, movedClaims.map((c) => c._id)));
-  else await db.remove(COLLECTIONS.CONFIG, yarnExportManifestId(exportBatchId));
   return { ...buildSupplierYarnCsv(exportBatchId, movedClaims, addrMap, weaverMap), skippedMissingAddressClaimIds };
 }
 const loadYarnClaimsByBatchId = async (db: DbAdapter, bid: string): Promise<YarnClaimDoc[]> =>
@@ -520,12 +567,12 @@ export async function createSettlementBatchAndExportBankCsv(
     scopeEntity ? db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "returned" }) : Promise.resolve([] as OrderPackageDoc[]),
   ]);
   if (openBatches.length > 0) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(openBatches[0]!._id));
-  const batchId = asSettlementBatchId((await allocateSameDayBatchId(`batch_${ymd}`, async (candidate) => {
+  const batchId = asSettlementBatchId(await allocateSameDayBatchId(`batch_${ymd}`, async (candidate) => {
     const existing = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(candidate));
     if (!existing) return true;
     if (isOpenSettlementStatus(existing.status)) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(existing._id));
     return false;
-  })) ?? `batch_${ymd}`);
+  }, "结款"));
   const { userMap, ledgerMap, dedupLedgers } = await loadPayoutUsersAndLedgers(db, accounts.map((a) => a.userId), allReadyPkgs.map((p) => p._id));
   const returnStats = collectPayoutLedgerStats(dedupLedgers, scopeEntity, { includeEntities: true });
   const { entityLedgerNetByWeaver, hasPayableLedgerByWeaver, entityNetsByWeaver } = returnStats;
