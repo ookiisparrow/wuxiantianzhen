@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import { ADDITIONAL_TEST_CARDS, KNOWN_SEED_FIXTURE_CARDS, TARGET_TEST_CARD_NO } from "./types.ts";
 
 const TEXT_SCAN_EXTS = new Set([".json", ".csv", ".log", ".txt", ".md"]);
+const HEX_DIGEST_RE = /(?<![0-9a-fA-F])[0-9a-f]{40,64}(?![0-9a-fA-F])/g;
 const KNOWN_RAW_CARDS = new Set<string>([
   TARGET_TEST_CARD_NO,
   ...ADDITIONAL_TEST_CARDS,
@@ -43,16 +44,37 @@ export function canonicalJson(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
 }
 
-export function redactText(raw: string, preserveOrderIds: string | readonly string[]): string {
-  const allowed = new Set(Array.isArray(preserveOrderIds) ? preserveOrderIds : [preserveOrderIds]);
-  let out = raw;
-  out = out.replace(/(?<!\d)(\d{6})\d{6,9}(\d{4})(?!\d)/g, (full, p6: string, p4: string) => {
+function redactSegment(seg: string, allowed: ReadonlySet<string>): string {
+  let out = seg.replace(/(?<!\d)(\d{6})\d{6,9}(\d{4})(?!\d)/g, (full, p6: string, p4: string) => {
     if (allowed.has(full)) return full;
     if (full.length >= 16 && full.length <= 19) return `${p6}******${p4}`;
     return full;
   });
   out = out.replace(/(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g, "$1****$2");
   return out;
+}
+
+function isSafeHexDigest(tok: string): boolean {
+  if (!/[a-f]/.test(tok)) return false;
+  for (const card of KNOWN_RAW_CARDS) {
+    if (tok.includes(card)) return false;
+  }
+  return true;
+}
+
+export function redactText(raw: string, preserveOrderIds: string | readonly string[]): string {
+  const allowed = new Set(Array.isArray(preserveOrderIds) ? preserveOrderIds : [preserveOrderIds]);
+  let result = "";
+  let cursor = 0;
+  for (const match of raw.matchAll(HEX_DIGEST_RE)) {
+    const idx = match.index ?? 0;
+    const tok = match[0];
+    result += redactSegment(raw.slice(cursor, idx), allowed);
+    result += isSafeHexDigest(tok) ? tok : redactSegment(tok, allowed);
+    cursor = idx + tok.length;
+  }
+  result += redactSegment(raw.slice(cursor), allowed);
+  return result;
 }
 
 export function writeRedactedJson(filePath: string, data: unknown, preserveOrderIds: string | readonly string[]): void {
@@ -73,7 +95,7 @@ export function scanTextForPiiLeaks(
     }
   }
 
-  const contentWithoutHexDigests = content.replace(/(?<![0-9a-fA-F])[0-9a-f]{40,64}(?![0-9a-fA-F])/g, "<hex>");
+  const contentWithoutHexDigests = content.replace(HEX_DIGEST_RE, "<hex>");
 
   for (const m of contentWithoutHexDigests.matchAll(/(?<!\d)(\d{16,19})(?!\d)/g)) {
     const token = m[1];

@@ -25,6 +25,7 @@ import {
   auditDirectoryRedaction,
   canonicalJson,
   makeSolidPng,
+  redactText,
   scanTextForPiiLeaks,
 } from "../../acceptance/redaction.ts";
 import { computeWatchedTreeState } from "../../acceptance/treeHash.ts";
@@ -590,9 +591,25 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
   }
 });
 
-test("canonicalJson normalizes undefined fields and auditDirectoryRedaction scans nested subdirectories", () => {
+test("canonicalJson normalizes undefined fields, redactText preserves hex digests, and auditDirectoryRedaction scans nested subdirectories", () => {
   assert.equal(canonicalJson({ b: 1, a: undefined, arr: [undefined, "ok"] }), '{"arr":[null,"ok"],"b":1}');
   assert.equal(canonicalJson(undefined), "null");
+
+  const cardLikeSha256 = "91f0ff3b51bad610850665831916871f8faf4cd1453b99c65ce50515fb988edf";
+  const phoneLikeSha256 = "a1b2c3d4e5f613812345678f8faf4cd1453b99c65ce50515fb988edfaabbccdd";
+  const sample = JSON.stringify({
+    hashes: [cardLikeSha256, phoneLikeSha256],
+    orderId: "6926123287248621582",
+    card: "6214831234567761",
+    phone: "13812345678",
+  });
+  const redacted = redactText(sample, ["6926123287248621582"]);
+  assert.ok(redacted.includes(cardLikeSha256));
+  assert.ok(redacted.includes(phoneLikeSha256));
+  assert.ok(redacted.includes("6926123287248621582"));
+  assert.ok(redacted.includes("621483******7761"));
+  assert.ok(redacted.includes("138****5678"));
+  assert.equal(scanTextForPiiLeaks(redacted, "sample.json", ["6926123287248621582"]).length, 0);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-redact-"));
   try {
