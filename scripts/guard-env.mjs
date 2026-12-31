@@ -256,6 +256,16 @@ if (releaseMode) {
   if (buyerCfg?.setting?.urlCheck === false) {
     releaseIssues.push("packages/mp-buyer/project.config.json: setting.urlCheck must not be false in release");
   }
+  for (const [cfgRel, cfg] of [
+    ["packages/mp-weaver/project.config.json", weaverCfg],
+    ["packages/mp-buyer/project.config.json", buyerCfg],
+  ]) {
+    const ignoreRules = Array.isArray(cfg?.packOptions?.ignore) ? cfg.packOptions.ignore : [];
+    const ignoresTests = ignoreRules.some((r) => r?.type === "folder" && r?.value === "__tests__");
+    if (!ignoresTests) {
+      releaseIssues.push(`${cfgRel}: packOptions.ignore must exclude folder "__tests__" to avoid WeChat upload failures`);
+    }
+  }
 
   for (const appRel of ["packages/mp-weaver/app.ts", "packages/mp-buyer/app.ts"]) {
     const src = fs.readFileSync(path.join(ROOT, appRel), "utf8");
