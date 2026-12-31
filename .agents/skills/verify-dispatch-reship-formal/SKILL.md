@@ -1,6 +1,7 @@
 ---
 name: verify-dispatch-reship-formal
 description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改工作站发件 WAL 持久化与崩恢复对账（dispatchWalReconciler / stateStore / dispatchWriter）、自动换快递（executeAutoReshipTasks / recordAutoReship / recordAutoReshipCancelOnly）、退单自动撤件（processPendingAutoCancels / cancelScheduledPickup / confirmDouyinPickupCancelled）、退单导入冻结（douyinCsv.ts 售后分支）、抖店物流 CSV 回导（logisticsSync.ts）或相关队列路由（dispatchQueue.ts / adminDispatch.ts）时，必须读取并运行本技能。"
+disable-model-invocation: true
 ---
 
 # 抖店发件 WAL × 售后退单撤件 × 换快递 — 形式化验证技能

@@ -1,6 +1,7 @@
 ---
 name: verify-blind-qc-sla-formal
 description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警不自动通过 × 审照单 CAS 锁 × 取消包裹防并发回退」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改 submitReviewerDecision / sweepPhotoReviewSla / adminArbitratePhotoReview / loadPendingReviewForReviewer（packages/cloud/src/services/fulfillment/photoReviewOps.ts）、submitFinishedWork / sealAndSubmitShipment（packages/cloud/src/services/fulfillment.ts）、留货入库质检（keptStock.ts）或订单生命周期守卫（packages/cloud/src/kit/orderLifecycle.ts）时，必须读取并运行本技能。"
+disable-model-invocation: true
 ---
 
 # 成品盲审质检 × SLA 告警 × 审照单 CAS × 取消并发防护 — 形式化验证技能
