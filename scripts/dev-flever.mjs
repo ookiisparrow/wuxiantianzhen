@@ -255,7 +255,7 @@ export function validateLocalEdgePackWithSafeRegex(basePath = getBaseEdgePackPat
   return { ok: true, pack: res.pack, regexCount: regexEntries.length, regexEntries };
 }
 
-function buildCanaryEgoScript(opts) {
+export function buildCanaryEgoScript(opts) {
   const { spaceName, origin, pack, templateProductId, leafCategoryId, expectedTestShopId = "", prodShopIds = [] } = opts;
   const clonePath = String(pack.writers.productClone.cloneUrlTemplate || "")
     .replace("{templateProductId}", templateProductId || pack.goldenTemplate.templateProductId)
@@ -277,14 +277,14 @@ function buildCanaryEgoScript(opts) {
       addressModal: pack.writers.addressModal,
     },
   };
-  return `
+  return `(async () => {
 const CFG = ${JSON.stringify(cfg)};
 const existingSpaces = await listTaskSpaces();
 const found = existingSpaces.find((s) => s.name === CFG.spaceName);
 const task = !found ? await taskSpace(CFG.spaceName)
   : found.ownership === "user" ? await claimTaskSpace(found.id)
   : found.ownership === "agentDelegatedToUser" ? await takeOverTaskSpace(found.id)
-  : await taskSpace(CFG.spaceName);
+  : await taskSpace(found.id);
 const pages = await task.pages();
 const page = pages[0] ?? (await task.adopt((await task.tabs())[0].page));
 
@@ -305,7 +305,19 @@ const snapAria = async () => {
   try { return String(await page.snapshot()).slice(0, 8000); } catch { return ""; }
 };
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pollCheck = async (fn, isReady, timeoutMs = 12000) => {
+  const deadline = Date.now() + timeoutMs;
+  let last = await fn();
+  while (!isReady(last) && Date.now() < deadline) {
+    await sleep(500);
+    last = await fn();
+  }
+  return last;
+};
+
 await page.goto(CFG.goodsListUrl, { timeout: 35000 });
+await sleep(1200);
 const risk0 = await checkRisk();
 if (risk0.authRedirected || risk0.captchaDetected) {
   console.log(JSON.stringify({
@@ -316,7 +328,11 @@ if (risk0.authRedirected || risk0.captchaDetected) {
   return;
 }
 
-const observedShopId = String(await ${READ_PAGE_SHOP_ID_EVAL}).trim();
+const observedShopId = await pollCheck(
+  async () => String(await ${READ_PAGE_SHOP_ID_EVAL}).trim(),
+  (id) => Boolean(id),
+  8000,
+);
 if (
   !observedShopId
   || (CFG.expectedTestShopId && observedShopId !== CFG.expectedTestShopId)
@@ -332,14 +348,16 @@ if (
 const driftedModules = [];
 const pushDrift = (module, reason, failedChecks) => driftedModules.push({ module, reason, failedChecks });
 
-const goodsCheck = await page.evaluate((sel) => ({
-  hasSearch: Boolean(document.querySelector(sel.searchInput)),
-}), CFG.writers.stockDrawer);
+const goodsCheck = await pollCheck(
+  () => page.evaluate((sel) => ({ hasSearch: Boolean(document.querySelector(sel.searchInput)) }), CFG.writers.stockDrawer),
+  (r) => r.hasSearch,
+);
 if (!goodsCheck.hasSearch) {
   pushDrift("stockDrawer", "商品列表搜索框定位器失效", [CFG.writers.stockDrawer.searchInput]);
 }
 
 await page.goto(CFG.onlinePostUrl, { timeout: 35000 });
+await sleep(1200);
 const risk1 = await checkRisk();
 if (risk1.authRedirected || risk1.captchaDetected) {
   console.log(JSON.stringify({
@@ -350,16 +368,20 @@ if (risk1.authRedirected || risk1.captchaDetected) {
   }));
   return;
 }
-const opCheck = await page.evaluate((sel) => ({
-  hasOrderInput: Boolean(document.querySelector(sel.orderIdInput) || document.querySelector(sel.orderSearchTextarea)),
-  hasAftersale: Boolean(document.querySelector(sel.aftersaleStatusInput)),
-}), CFG.writers.onlinePost);
+const opCheck = await pollCheck(
+  () => page.evaluate((sel) => ({
+    hasOrderInput: Boolean(document.querySelector(sel.orderIdInput) || document.querySelector(sel.orderSearchTextarea)),
+    hasAftersale: Boolean(document.querySelector(sel.aftersaleStatusInput)),
+  }), CFG.writers.onlinePost),
+  (r) => r.hasOrderInput && r.hasAftersale,
+);
 const opMiss = [];
 if (!opCheck.hasOrderInput) opMiss.push(CFG.writers.onlinePost.orderIdInput);
 if (!opCheck.hasAftersale) opMiss.push(CFG.writers.onlinePost.aftersaleStatusInput);
 if (opMiss.length > 0) pushDrift("onlinePost", "在线寄件页核心定位器失效", opMiss);
 
 await page.goto(CFG.cloneUrl, { timeout: 35000 });
+await sleep(1500);
 const risk2 = await checkRisk();
 if (risk2.authRedirected || risk2.captchaDetected) {
   console.log(JSON.stringify({
@@ -370,20 +392,25 @@ if (risk2.authRedirected || risk2.captchaDetected) {
   }));
   return;
 }
-const cloneCheck = await page.evaluate(({ sel, pr }) => {
-  const hasTitle = Boolean(document.querySelector(sel.titleInput));
-  const mixedRe = new RegExp(pr.mixedExcludeRegex);
-  const preRe = new RegExp(pr.presaleLabelRegex);
-  const labels = [...document.querySelectorAll("label, [role='radio'], [class*='radio-wrapper']")]
-    .map((el) => String(el.textContent || "").replace(/\\s+/g, "").trim())
-    .filter((t) => t && !mixedRe.test(t));
-  const hasPresaleRadio = labels.some((t) => preRe.test(t));
-  return { hasTitle, hasPresaleRadio };
-}, { sel: CFG.writers.productClone, pr: CFG.presaleRules });
+const cloneCheck = await pollCheck(
+  () => page.evaluate(({ sel, pr }) => {
+    const hasTitle = Boolean(document.querySelector(sel.titleInput));
+    const mixedRe = new RegExp(pr.mixedExcludeRegex);
+    const preRe = new RegExp(pr.presaleLabelRegex);
+    const labels = [...document.querySelectorAll("label, [role='radio'], [class*='radio-wrapper']")]
+      .map((el) => String(el.textContent || "").replace(/\\s+/g, "").trim())
+      .filter((t) => t && !mixedRe.test(t));
+    const hasPresaleRadio = labels.some((t) => preRe.test(t));
+    return { hasTitle, hasPresaleRadio };
+  }, { sel: CFG.writers.productClone, pr: CFG.presaleRules }),
+  (r) => r.hasTitle && r.hasPresaleRadio,
+  15000,
+);
 if (!cloneCheck.hasTitle) pushDrift("productClone", "建品标题输入框定位器失效", [CFG.writers.productClone.titleInput]);
 if (!cloneCheck.hasPresaleRadio) pushDrift("presaleRules", "预售单选框文案/结构漂移", [CFG.presaleRules.presaleLabelRegex]);
 
 await page.goto(CFG.addressListUrl, { timeout: 35000 });
+await sleep(1200);
 const risk3 = await checkRisk();
 if (risk3.authRedirected || risk3.captchaDetected) {
   console.log(JSON.stringify({
@@ -394,10 +421,13 @@ if (risk3.authRedirected || risk3.captchaDetected) {
   }));
   return;
 }
-const addrCheck = await page.evaluate((btnText) => {
-  const hasNewBtn = [...document.querySelectorAll("button, a, span")].some((el) => String(el.textContent || "").trim().includes(btnText));
-  return { hasNewBtn };
-}, CFG.writers.addressModal.newAddressButtonText);
+const addrCheck = await pollCheck(
+  () => page.evaluate((btnText) => {
+    const hasNewBtn = [...document.querySelectorAll("button, a, span")].some((el) => String(el.textContent || "").trim().includes(btnText));
+    return { hasNewBtn };
+  }, CFG.writers.addressModal.newAddressButtonText),
+  (r) => r.hasNewBtn,
+);
 if (!addrCheck.hasNewBtn) pushDrift("addressModal", "地址库新建地址入口定位器失效", [CFG.writers.addressModal.newAddressButtonText]);
 
 const ariaSnapshot = driftedModules.length > 0 ? await snapAria() : "";
@@ -407,13 +437,14 @@ console.log(JSON.stringify({
   driftedModules,
   ariaSnapshot,
 }));
+})();
 `;
 }
 
 export async function runDefaultEgoCanaryProbe(opts) {
   const egoBin = process.env.EGO_BROWSER_BIN?.trim() || path.join(os.homedir(), ".local", "bin", "ego-browser");
   const script = buildCanaryEgoScript(opts);
-  const rawOut = execFileSync(egoBin, ["eval", "-"], {
+  const rawOut = execFileSync(egoBin, ["nodejs"], {
     input: script,
     encoding: "utf8",
     timeout: 120_000,
