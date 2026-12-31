@@ -219,6 +219,13 @@ test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion,
   for (const t of wApp.tabBar?.list ?? []) assert.ok(t.iconPath && fs.existsSync(p("packages/mp-weaver", t.iconPath)) && t.selectedIconPath && fs.existsSync(p("packages/mp-weaver", t.selectedIconPath)));
   for (const g of ["front-ok.png", "front-bad.png", "side-ok.png", "side-bad.png"]) assert.ok(fs.existsSync(p("packages/mp-weaver/assets/guides", g)));
   assertPages("packages/mp-weaver", wApp.pages); assertPages("packages/mp-buyer", bApp.pages);
+  for (const cfgRel of ["packages/mp-weaver/project.config.json", "packages/mp-buyer/project.config.json"]) {
+    const cfg = JSON.parse(read(cfgRel)) as { packOptions?: { ignore?: Array<{ type?: string; value?: string }> } };
+    const ignore = cfg.packOptions?.ignore ?? [];
+    for (const [type, value] of [["folder", "__tests__"], ["folder", "typings"], ["file", "tsconfig.json"], ["file", "tsconfig.test.json"], ["file", "package.json"]] as const) {
+      assert.ok(ignore.some((r) => r.type === type && r.value === value), `${cfgRel} packOptions.ignore must exclude ${type}:${value}`);
+    }
+  }
   assert.ok(FORBIDDEN_WEAVER_COPY.length >= 50, `Expected >=50 unified FORBIDDEN_WEAVER_COPY entries, found ${FORBIDDEN_WEAVER_COPY.length}`);
   assert.equal(findWeaverCopyLeaks("<button>点这里听一遍</button>").some(({ term }) => term === "听一遍"), true, "findWeaverCopyLeaks must catch voice-button copy 「听一遍」");
   const MP_SOURCE_EXTS = new Set([".ts", ".js", ".wxml", ".wxss", ".json"]);
