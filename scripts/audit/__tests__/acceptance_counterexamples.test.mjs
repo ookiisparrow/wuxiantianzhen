@@ -348,12 +348,12 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P1-02-rework", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P1-03-cancel-restock", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP102 = makeMinimalValidReceipt(REPO_ROOT, "P1-02-rework");
-    assert.throws(() => validateReceiptIntegrity(forgedP102, "forged-p1-02"), /has no dedicated domain validator/);
+    const forgedP103 = makeMinimalValidReceipt(REPO_ROOT, "P1-03-cancel-restock");
+    assert.throws(() => validateReceiptIntegrity(forgedP103, "forged-p1-03"), /has no dedicated domain validator/);
   } finally {
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }

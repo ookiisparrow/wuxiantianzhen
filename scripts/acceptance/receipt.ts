@@ -11,6 +11,7 @@ import {
   sha256Hex,
 } from "./redaction.ts";
 import { validateP1ReassignArtifacts } from "./p1ReassignValidators.ts";
+import { validateP1ReworkArtifacts } from "./p1ReworkValidators.ts";
 import { SCENARIO_REGISTRY, getScenarioSpec, isScenarioId } from "./registry.ts";
 import { computeCommittedWatchedTreeState, computeWatchedTreeState, diffWatchedPackages } from "./treeHash.ts";
 import {
@@ -138,22 +139,23 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: P0 financialSummary.reconcileOk must be true`);
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
-    } else if (receipt.scenarioId === "P1-01-reassign") {
-      assert(receipt.steps.length >= 10, `${fileLabel}: P1-01-reassign passed receipt requires >= 10 steps`);
-      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P1-01-reassign step must be passed`);
-      assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: P1-01-reassign requires >= 3 allowedOrderIds`);
-      assert(receipt.financialSummary !== null, `${fileLabel}: P1-01-reassign passed receipt missing financialSummary`);
-      assert.equal(receipt.financialSummary.orderPaidFen, 17400, `${fileLabel}: P1-01 orderPaidFen must be 17400`);
-      assert.equal(receipt.financialSummary.yarnAccrualFen, 1200, `${fileLabel}: P1-01 yarnAccrualFen must be 1200`);
-      assert.equal(receipt.financialSummary.freightNetFen, 1050, `${fileLabel}: P1-01 freightNetFen must be 1050`);
-      assert.equal(receipt.financialSummary.craftFeeFen, 8400, `${fileLabel}: P1-01 craftFeeFen must be 8400`);
-      assert.equal(receipt.financialSummary.settledPaidFen, 8400, `${fileLabel}: P1-01 settledPaidFen must be 8400`);
+    } else if (receipt.scenarioId === "P1-01-reassign" || receipt.scenarioId === "P1-02-rework") {
+      const tag = receipt.scenarioId === "P1-01-reassign" ? "P1-01" : "P1-02";
+      assert(receipt.steps.length >= 10, `${fileLabel}: ${receipt.scenarioId} passed receipt requires >= 10 steps`);
+      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every ${receipt.scenarioId} step must be passed`);
+      assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: ${receipt.scenarioId} requires >= 3 allowedOrderIds`);
+      assert(receipt.financialSummary !== null, `${fileLabel}: ${receipt.scenarioId} passed receipt missing financialSummary`);
+      assert.equal(receipt.financialSummary.orderPaidFen, 17400, `${fileLabel}: ${tag} orderPaidFen must be 17400`);
+      assert.equal(receipt.financialSummary.yarnAccrualFen, 1200, `${fileLabel}: ${tag} yarnAccrualFen must be 1200`);
+      assert.equal(receipt.financialSummary.freightNetFen, 1050, `${fileLabel}: ${tag} freightNetFen must be 1050`);
+      assert.equal(receipt.financialSummary.craftFeeFen, 8400, `${fileLabel}: ${tag} craftFeeFen must be 8400`);
+      assert.equal(receipt.financialSummary.settledPaidFen, 8400, `${fileLabel}: ${tag} settledPaidFen must be 8400`);
       assert.equal(
         receipt.financialSummary.ledgerTotalDebitFen,
         receipt.financialSummary.ledgerTotalCreditFen,
-        `${fileLabel}: P1-01 financialSummary ledger debit != credit`,
+        `${fileLabel}: ${tag} financialSummary ledger debit != credit`,
       );
-      assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: P1-01 financialSummary.reconcileOk must be true`);
+      assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: ${tag} financialSummary.reconcileOk must be true`);
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     }
@@ -243,6 +245,20 @@ export async function verifyRunArtifacts(params: {
       checksPassed: [...checksPassed, ...p1Res.checksPassed],
       bankNegativeControlsRejected: p1Res.bankNegativeControlsRejected,
       consoleProbesVerified: p1Res.consoleProbesVerified,
+    };
+  }
+  if (outcome === "passed" && scenarioId === "P1-02-rework") {
+    const p102Res = validateP1ReworkArtifacts({ runDir, summary });
+    return {
+      summary,
+      outcome,
+      evidenceDigests,
+      scannedFiles: redaction.scannedFiles,
+      allowedOrderIds,
+      financialSummary: p102Res.financialSummary,
+      checksPassed: [...checksPassed, ...p102Res.checksPassed],
+      bankNegativeControlsRejected: p102Res.bankNegativeControlsRejected,
+      consoleProbesVerified: p102Res.consoleProbesVerified,
     };
   }
 
