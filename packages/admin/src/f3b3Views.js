@@ -568,8 +568,8 @@ function computeUnifiedStatus() {
   }
   if (!STATE.wsOnline) return { cls: "is-offline", label: "助手离线", title: "本机电脑助手未连接，点开查看状态或一键重启" };
   if (hs === "yellow" || dlq > 0 || sc?.status === "yellow") {
-    const lbl = iqCnt > 0 && dlq === iqCnt ? `隔离(${iqCnt})` : dlq > 0 ? `预警(${dlq})` : "有预警";
-    const ttl = iqCnt > 0 ? `运行存在 ${iqCnt} 条单单隔离死信（已保护健康订单），点开查看详情` : "运行存在提醒项，点开查看详情";
+    const lbl = iqCnt > 0 && dlq === iqCnt ? `隔离(${iqCnt})` : iqCnt > 0 && dlq > iqCnt ? `预警(${dlq}·隔离${iqCnt})` : dlq > 0 ? `预警(${dlq})` : "有预警";
+    const ttl = iqCnt > 0 ? `运行存在 ${iqCnt} 条单单隔离死信（共 ${Math.max(dlq, iqCnt)} 条预警，已保护健康订单），点开查看详情` : "运行存在提醒项，点开查看详情";
     return { cls: "is-offline", label: lbl, title: ttl };
   }
   return { cls: "", label: "运行正常", title: "云端账本、抖店会话与本机助手均运行正常，点开查看体检总览" };

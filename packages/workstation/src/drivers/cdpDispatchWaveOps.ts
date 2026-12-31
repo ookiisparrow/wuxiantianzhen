@@ -627,18 +627,20 @@ export async function executeDispatchWaveOp(
           externalOrderId, trackingNo: v.trackingNo, ...(v.carrierCode ? { carrierCode: v.carrierCode } : {}),
         }));
         const cpKey = existingCp?.checkpointKey ?? effCpKey;
+        const cpWeaverNo = (g?.weaverNo || existingCp?.weaverNo || d.weaverNo || "").trim();
+        if (!cpWeaverNo) continue;
         if (allRecovered) {
           upsertDispatchCheckpoint(walPath, {
             checkpointKey: cpKey,
             ...walScopeFields,
-            weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, ...cpParentField, status: "submitted",
+            weaverId: d.weaverId, weaverNo: cpWeaverNo, targetOrderIds: effectiveOids, ...cpParentField, status: "submitted",
             trackingNos: d.trackingNos ?? [], ...(mergedWaybills.length > 0 ? { waybills: mergedWaybills } : {}), updatedAt: Date.now(),
           });
         } else if (anyRecovered) {
           upsertDispatchCheckpoint(walPath, {
             checkpointKey: cpKey,
             ...walScopeFields,
-            weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, ...cpParentField, status: "pending_waybill_upload",
+            weaverId: d.weaverId, weaverNo: cpWeaverNo, targetOrderIds: effectiveOids, ...cpParentField, status: "pending_waybill_upload",
             trackingNos: d.trackingNos ?? [], ...(mergedWaybills.length > 0 ? { waybills: mergedWaybills } : {}), updatedAt: Date.now(),
           });
         }
