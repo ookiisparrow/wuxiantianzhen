@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AppError, BAG_STICKER_STATUS_SPEC, COLLECTIONS, DISPATCH_OFFER_STATUS_SPEC, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC,
   ORDER_STATUS_SPEC, PAYMENT_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SETTLEMENT_BATCH_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
-  TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type AcceptEntityId, type BagStickerDoc,
+  TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, asTicketId, canTransition, type AcceptEntityId, type BagStickerDoc,
   type CollectionIdBrandMap, type DispatchOfferDoc, type DispatchOfferId, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
   type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
@@ -354,6 +354,23 @@ export async function insertPhotoReviewTx(tx: TxDbAdapter, doc: PhotoReviewDoc, 
   if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "PHOTO_REVIEWS 创建必须在事务内执行");
   if (!(await tx.insert(COLLECTIONS.PHOTO_REVIEWS, doc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
 }
+const QC_REVIEW_ALERT_TICKET_PREFIXES = ["tkt_qc_dup_", "tkt_qc_sla_", "tkt_watch_qc_needs_admin_"] as const;
+
+async function resolveQcReviewAlertTicketsTx(
+  tx: TxDbAdapter,
+  reviewId: string,
+  to: "approved" | "rejected",
+  nowUtcMs: number,
+): Promise<void> {
+  const reply = to === "approved" ? "关联审照单已审核通过，系统自动办结告警工单" : "关联审照单已退回或关闭，系统自动办结告警工单";
+  for (const prefix of QC_REVIEW_ALERT_TICKET_PREFIXES) {
+    const tkt = await tx.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`${prefix}${reviewId}`));
+    if (!tkt || (tkt.status !== "open" && tkt.status !== "processing")) continue;
+    const res = await transitionDoc(tx, COLLECTIONS.TICKETS, tkt, "resolved", { reply, handlerId: "system_qc_decision" }, nowUtcMs);
+    if (!res.moved) throw new AppError(ERROR_CODES.CAS_CONFLICT, `审照告警工单 ${tkt._id} 自动办结并发冲突`);
+  }
+}
+
 export async function transitionPhotoReviewTx(
   tx: TxDbAdapter, rev: Pick<PhotoReviewDoc, "_id" | "status" | "version">, to: PhotoReviewDoc["status"],
   patch: StatusPatchInput<typeof COLLECTIONS.PHOTO_REVIEWS> | undefined, nowUtcMs: number, conflictMsg?: string,
@@ -363,6 +380,9 @@ export async function transitionPhotoReviewTx(
     transitionStatus(tx, COLLECTIONS.PHOTO_REVIEWS as never, rev._id as never, PHOTO_REVIEW_STATUS_SPEC as never, rev.status as never, to as never, rev.version, (patch === undefined ? undefined : typeof patch === "function" ? patch : () => patch) as never, nowUtcMs),
   );
   if (!tr.moved && conflictMsg) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
+  if (tr.moved && (to === "approved" || to === "rejected")) {
+    await resolveQcReviewAlertTicketsTx(tx, rev._id, to, nowUtcMs);
+  }
   return tr as TransitionResult<PhotoReviewDoc>;
 }
 export async function transitionPackageCancellationTx(
