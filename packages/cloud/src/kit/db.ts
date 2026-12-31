@@ -296,7 +296,11 @@ export async function getManyByIds<T extends BaseDoc = never, C extends Collecti
     for (const doc of await Promise.all(uniqueIds.map((id) => (db as unknown as { get(c: CollectionName, i: string): Promise<Doc | null> }).get(collection, id)))) if (doc) result.set(doc._id, doc);
     return result;
   }
-  const batches = await runBounded(chunkArray(uniqueIds, chunkSize), CHUNK_CONCURRENCY, (chunk) => (db as unknown as { findWhere(c: CollectionName, f: DbFilter): Promise<Doc[]> }).findWhere(collection, { _id: { $in: chunk } }));
+  const batches = await runBounded(
+    chunkArray(uniqueIds, chunkSize),
+    CHUNK_CONCURRENCY,
+    (chunk) => (db as unknown as { findWhere(c: CollectionName, f: DbFilter, r?: undefined, o?: DbFindWhereOptions): Promise<Doc[]> }).findWhere(collection, { _id: { $in: chunk } }, undefined, { limit: chunk.length }),
+  );
   for (const docs of batches) for (const doc of docs) result.set(doc._id, doc);
   return result;
 }
