@@ -7,6 +7,7 @@ import { parseArgs } from "node:util";
 import { ALL_COLLECTION_NAMES, CLOUD_INDEX_SPEC } from "@wxtz/shared";
 
 export { CLOUD_INDEX_SPEC };
+export const CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION = 19;
 
 export function validateIndexSpec(specMap = CLOUD_INDEX_SPEC) {
   const expected = new Set(Array.from(ALL_COLLECTION_NAMES, String));
@@ -17,6 +18,9 @@ export function validateIndexSpec(specMap = CLOUD_INDEX_SPEC) {
 
   let totalIndexes = 0;
   for (const [col, indexes] of Object.entries(specMap)) {
+    if (indexes.length > CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION) {
+      throw new Error(`Collection ${col} declares ${indexes.length} custom indexes (max ${CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION}; CloudBase limit is 20 including _id_)`);
+    }
     const seen = new Set();
     const seenTuples = new Map();
     for (const spec of indexes) {

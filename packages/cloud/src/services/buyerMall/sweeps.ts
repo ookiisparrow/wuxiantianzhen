@@ -11,13 +11,13 @@ import type { PaymentPort } from "../../ports/index.ts";
 const BATCH_CONCURRENCY = 16;
 const UNPAID_ORDER_CLOSE_GRACE_MS = 10 * MINUTE_MS;
 
-interface AscKeysetCursor {
+export interface AscKeysetCursor {
   value: number;
   seenAtValue: Set<string>;
 }
-const isAfterAscKeysetCursor = (cursor: AscKeysetCursor | undefined, value: number, id: string): boolean =>
+export const isAfterAscKeysetCursor = (cursor: AscKeysetCursor | undefined, value: number, id: string): boolean =>
   !cursor || value > cursor.value || (value === cursor.value && !cursor.seenAtValue.has(id));
-function advanceAscKeysetCursor<T extends { _id: string }>(
+export function advanceAscKeysetCursor<T extends { _id: string }>(
   prev: AscKeysetCursor | undefined,
   page: readonly T[],
   readValue: (doc: T) => number,
@@ -36,6 +36,8 @@ function advanceAscKeysetCursor<T extends { _id: string }>(
   }
   return maxVal === undefined ? prev : advanced || !prev ? { value: maxVal, seenAtValue } : { value: prev.value, seenAtValue };
 }
+export const safeSweepLimit = (raw: number | undefined, fallback: number): number =>
+  typeof raw === "number" && Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : fallback;
 
 export interface SweepExpiredUnpaidOrdersOptions {
   ttlMs?: number;
@@ -50,7 +52,7 @@ export async function sweepExpiredUnpaidOrdersCore(
   opts: SweepExpiredUnpaidOrdersOptions = {},
 ): Promise<{ closedOrders: number; releasedStockUnits: number; healedPaidOrders: number; healFailedOrders?: number; queryFailedOrders?: number; healErrors?: string[] }> {
   const cutoff = nowUtcMs - (opts.ttlMs ?? (STOCK_RESERVE_TTL_MS + UNPAID_ORDER_CLOSE_GRACE_MS));
-  const targetLimit = Math.max(1, Math.trunc(opts.limit ?? 100));
+  const targetLimit = safeSweepLimit(opts.limit, 100);
   const maxScan = Math.min(Math.max(targetLimit * 5, 200), 1000);
   let closedOrders = 0, releasedStockUnits = 0, healedPaidOrders = 0, healFailedOrders = 0, queryFailedOrders = 0;
   const faultTracker = new BatchSystemicFaultTracker();

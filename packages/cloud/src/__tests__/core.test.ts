@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asBagStickerId, asFen, asLedgerEntryId, asPackageId, asPatternModuleId, asUserId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type BagStickerDoc, type OrderPackageDoc, type RefundDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, asBagStickerBatchId, asOrderId, asSkuCode } from "@wxtz/shared";
 import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionDoc, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
-import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
+import { CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION, CLOUD_INDEX_SPEC, validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
 import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mkOrder, mkPkg, mkRefund, mkStock, mkWeaver, mkYarn, seedDoc } from "./_helpers.ts";
 
@@ -172,7 +172,7 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
     let s = byAssignee.get(wid); if (!s) { s = new Set(); byAssignee.set(wid, s); } s.add(id);
   }
   getCol(store, COLLECTIONS.USERS).set(targetId, mkWeaver(targetId, { weaverOpenid: "oid_w_target", weaverNo: "WV-JZH-999", creditScore: 120 }) as unknown as Record<string, unknown>);
-  const mkMockDb = (backing: Map<string, Map<string, Record<string, unknown>>>, hooks?: { onWhere?: (name: string, q: Record<string, unknown>) => Iterable<string> | void; onScan?: (name: string) => void; onWrite?: (d: Record<string, unknown>) => void; getAddErr?: () => Error | null; throwNotFound?: boolean; onCmdIn?: (n: number) => void }): WxCloudDatabase => {
+  const mkMockDb = (backing: Map<string, Map<string, Record<string, unknown>>>, hooks?: { onWhere?: (name: string, q: Record<string, unknown>) => Iterable<string> | void; onScan?: (name: string) => void; onWrite?: (d: Record<string, unknown>) => void; getAddErr?: () => unknown; throwNotFound?: boolean; onCmdIn?: (n: number) => void }): WxCloudDatabase => {
     const dbObj: WxCloudDatabase = {
       collection: (name: string): WxCloudCollection => {
         const c = getCol(backing, name);
@@ -222,7 +222,7 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   await h.admin("admin.overview");
   assert.equal(emptyWhereCount, 0);
   const written: Record<string, unknown>[] = []; const whereCalls: Record<string, unknown>[] = []; const cmdInSizes: number[] = [];
-  let addErr: Error | null = null;
+  let addErr: unknown = null;
   const wxAdapter = new WxCloudDbAdapter(mkMockDb(new Map(), { onWhere: (_n, q) => { whereCalls.push(q); }, onWrite: (d) => written.push(d), getAddErr: () => addErr, throwNotFound: true, onCmdIn: (n) => cmdInSizes.push(n) }), false, "wx");
   for (const unsafeId of ["../etc", "a#tx", "a?x=1", "a/b"]) {
     const isVal = (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR;
@@ -239,10 +239,28 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   assert.deepEqual([Object.prototype.hasOwnProperty.call(w0, "__proto__"), Object.prototype.hasOwnProperty.call(w0, "constructor"), Object.prototype.hasOwnProperty.call(w0.nested as object, "__proto__"), Object.prototype.hasOwnProperty.call(w0.nested as object, "prototype"), (w0.nested as Record<string, unknown>).ok, ({} as Record<string, unknown>).polluted], [false, false, false, false, 123, undefined]);
   addErr = new Error("errCode: -502005 database collection does not exist");
   await assert.rejects(() => wxAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_miss", value: {}, updatedAt: T0 }), /collection does not exist/i);
+  addErr = { errCode: -502005, errMsg: "document does not exist" };
+  await assert.rejects(() => wxAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_miss_plain", value: {}, updatedAt: T0 }), (e: unknown) => typeof e === "object" && e !== null && (e as { errCode?: number }).errCode === -502005);
   addErr = new Error("errCode: -502001 duplicate key error");
   assert.deepEqual(await wxAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_dup", value: {}, updatedAt: T0 }), { inserted: false });
+  addErr = { errCode: -502001, errMsg: "collection.add:fail -502001 document already exists" };
+  assert.deepEqual(await wxAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_dup_plain", value: {}, updatedAt: T0 }), { inserted: false });
   addErr = null;
   assert.equal(await wxAdapter.remove(COLLECTIONS.USERS, asUserId("usr_nonexistent")), false);
+  const plainNotFoundAdapter = new WxCloudDbAdapter({
+    collection: () => ({
+      doc: () => ({
+        get: async () => { throw { errCode: -502005, errMsg: "document does not exist" }; },
+        set: async () => undefined,
+        remove: async () => { throw { errCode: -502005, errMsg: "document does not exist" }; },
+      }),
+      add: async () => undefined,
+      where: () => ({ limit: () => ({ get: async () => ({ data: [] }) }) }),
+    }),
+    runTransaction: async <T>(fn: (tx: WxCloudDatabase) => Promise<T>) => fn({} as never),
+  } as unknown as WxCloudDatabase, false, "wx");
+  assert.equal(await plainNotFoundAdapter.get(COLLECTIONS.USERS, asUserId("usr_plain_missing")), null);
+  assert.equal(await plainNotFoundAdapter.remove(COLLECTIONS.USERS, asUserId("usr_plain_missing")), false);
   for (let i = 0; i < 230; i++) await wxAdapter.insert(COLLECTIONS.CONFIG, { _id: `cfg_${i}`, value: { i }, updatedAt: i });
   whereCalls.length = 0; cmdInSizes.length = 0;
   const top5 = await wxAdapter.findWhere<{ _id: string; updatedAt: number }>(COLLECTIONS.CONFIG, { _id: { $in: Array.from({ length: 230 }, (_, i) => `cfg_${i}`) } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 5 });
@@ -254,6 +272,10 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   cmdInSizes.length = 0;
   assert.equal((await wxAdapter.findWhere(COLLECTIONS.CONFIG, { _id: { $in: [...Array.from({ length: 260 }, (_, i) => `cfg_${i}`), ...Array.from({ length: 190 }, (_, i) => `cfg_${i % 50}`)] } })).length, 230);
   assert.deepEqual(cmdInSizes, [200, 60]);
+  whereCalls.length = 0;
+  const full100 = await getManyByIds<{ _id: string; updatedAt: number }>(wxAdapter, COLLECTIONS.CONFIG, Array.from({ length: 100 }, (_, i) => `cfg_${i}`));
+  assert.equal(full100.size, 100);
+  assert.equal(whereCalls.length, 1, "getManyByIds(100) on wx flavor must issue 1 bounded query without trailing empty page");
   const tcbMem = new InMemoryDb();
   const tcbAdapter = new WxCloudDbAdapter(makeTcbDatabaseFromMemory(tcbMem, { simulateCodeBug: true, throwNotFound: true }), false, "tcb");
   assert.equal((await tcbAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_1", value: { a: 1 }, updatedBy: "test", updatedAt: 1 })).inserted, true);
@@ -276,6 +298,16 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
 test("InMemoryDb OCC guard, batch helpers, single-pass reconcileAllWeaverAccounts, index spec, and cloud bundle cold-start", async () => {
   const idx = validateIndexSpec();
   assert.ok(idx.ok && idx.collectionCount === 30 && idx.totalIndexes >= 75);
+  assert.throws(
+    () => validateIndexSpec({
+      ...CLOUD_INDEX_SPEC,
+      [COLLECTIONS.CONFIG]: Array.from({ length: CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION + 1 }, (_, i) => ({
+        name: `idx_cap_${i}`,
+        keys: [{ field: `f_${i}`, direction: 1 as const }],
+      })),
+    }),
+    /CloudBase limit is 20 including _id_/,
+  );
   const bundle = buildCloudArtifact();
   assert.ok(bundle.ok && bundle.collections === 30 && bundle.totalBytes < 1.5 * 1024 * 1024 && bundle.coldStartMs < 150);
   const h = createHarness({ db: new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } }) });
