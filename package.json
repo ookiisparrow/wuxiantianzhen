@@ -71,6 +71,9 @@
     "verify:changed": "node scripts/verify-changed.mjs",
     "verify:mp": "node scripts/verify-mp-devtools.mjs",
     "verify:e2e": "node scripts/link-workspaces.mjs && node scripts/verify-four-end-e2e.ts",
+    "acceptance:status": "node scripts/acceptance/cli.ts status",
+    "acceptance:record": "node scripts/link-workspaces.mjs && node scripts/acceptance/cli.ts record-run",
+    "acceptance:counterexamples": "node scripts/link-workspaces.mjs && node scripts/acceptance/counterexamples.ts",
     "stitch:intake-insights": "node scripts/stitch-intake-insights.mjs",
     "review:quota": "node scripts/ai-review-quota.mjs",
     "review:ai": "node scripts/ai-review.mjs"
