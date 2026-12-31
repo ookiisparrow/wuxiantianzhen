@@ -13,6 +13,7 @@
 | [docs/05-待办与风险.md](./docs/05-待办与风险.md) | 专题待决项（`F-3`/`F-4`）、线下法务物料清单与活风险 |
 | [docs/06-人力成本节点台账.md](./docs/06-人力成本节点台账.md) | 仍需人工介入的外部/物理节点与自动化升级抓手 |
 | [docs/07-技术架构与全量Schema终稿.md](./docs/07-技术架构与全量Schema终稿.md) | 6 包架构、跨系统约束与主体升级切流原则（Schema 与状态机以源码为准） |
+| [docs/16-业务验收驱动开发长期执行计划.md](./docs/16-业务验收驱动开发长期执行计划.md) | 单笔 12 步严格验收规则、阶段闸门与机器回执机制（实时进度跑 `npm run acceptance:status`） |
 | [design/DESIGN.md](./design/DESIGN.md) | 各端当前生效 UI 原型基线索引 |
 | `archive/2026-11-22-pre-project/` | 立项前原始存档，只读不改（早期原型位于分支 `legacy-prototype-2026-10`） |
 
@@ -44,6 +45,7 @@ npm run doctor               # 体检 Node、依赖、配置、端口与工具�
 npm run dev                  # 启动本地联调服务 http://127.0.0.1:3880（总控台 /、控制台 /dev、预览 /preview）
 npm run dev:reset            # 清空数据并重灌种子
 npm run verify               # 环境隔离 + 全量类型检查 + 索引校验 + HTML预览校验 + 全量测试
+npm run acceptance:status    # 查看各业务验收场景实时状态（verified/stale/blocked/unverified）与下一步命令
 ```
 
 - 微信开发者工具打开 `packages/mp-weaver` 或 `packages/mp-buyer`，开发版自动连本机服务；`/dev` 支持时间快进；`npm run tunnel` 暴露快递100 沙箱公网回调。
