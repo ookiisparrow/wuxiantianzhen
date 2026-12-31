@@ -45,6 +45,8 @@ interface CanaryPackResult {
 
 const loadDevFlever = async () =>
   (await import(new URL("../../../../scripts/dev-flever.mjs", import.meta.url).href)) as {
+    buildCanaryEgoScript: (opts: Record<string, unknown>) => string;
+    runDefaultEgoCanaryProbe: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
     validateLocalEdgePackWithSafeRegex: (p?: string) => { ok: boolean; regexCount?: number; errors?: string[] };
     runCanaryPackCheck: (opts: Record<string, unknown>) => Promise<CanaryPackResult>;
   };
@@ -954,4 +956,48 @@ test("[BP12-B1 #163] drift-breaker active/modules invariant, async XLSX fallback
     ["workstation", "admin", "sentinel"],
   );
   assert.equal(statusWarnings.length, 0);
+});
+
+test("dev-flever canary probe emits valid async IIFE script with SPA polling and invokes ego-browser nodejs", async () => {
+  const { buildCanaryEgoScript, runDefaultEgoCanaryProbe } = await loadDevFlever();
+  const pack = loadValidatedEdgePack({ basePath: getBaseEdgePackPath(), isSafeRegex: (p) => safeRegex(p) });
+  const script = buildCanaryEgoScript({
+    spaceName: "wxtz-doudian-flever-sandbox",
+    origin: "https://fxg.jinritemai.com",
+    pack,
+    templateProductId: "3859555531282841841",
+    leafCategoryId: "233",
+    expectedTestShopId: "125434203",
+    prodShopIds: [],
+  });
+  // Must parse cleanly in non-module vm.Script (no bare top-level await or return)
+  assert.doesNotThrow(() => new vm.Script(script), "canary script must parse cleanly inside ego-browser nodejs VM");
+  assert.match(script, /taskSpace\(found\.id\)/);
+  assert.match(script, /pollCheck/);
+
+  await withTempDir("wxtz-ego-stub-", async (tmpDir) => {
+    const stubPath = path.join(tmpDir, "ego-stub.mjs");
+    fs.writeFileSync(
+      stubPath,
+      `#!/usr/bin/env node\nimport fs from "node:fs";\nconst args = process.argv.slice(2);\nconst stdin = fs.readFileSync(0, "utf8");\nconsole.log(JSON.stringify({ status: "ok", observedShopId: "125434203", args, stdinLen: stdin.length }));\n`,
+      { mode: 0o755 },
+    );
+    const prevBin = process.env.EGO_BROWSER_BIN;
+    process.env.EGO_BROWSER_BIN = stubPath;
+    try {
+      const out = await runDefaultEgoCanaryProbe({
+        spaceName: "wxtz-doudian-flever-sandbox",
+        origin: "https://fxg.jinritemai.com",
+        pack,
+        expectedTestShopId: "125434203",
+        prodShopIds: [],
+      });
+      assert.deepEqual(out.args, ["nodejs"], "must invoke ego-browser with ['nodejs'], never ['eval', '-']");
+      assert.equal(out.status, "ok");
+      assert.ok(Number(out.stdinLen) > 200);
+    } finally {
+      if (prevBin === undefined) delete process.env.EGO_BROWSER_BIN;
+      else process.env.EGO_BROWSER_BIN = prevBin;
+    }
+  });
 });
