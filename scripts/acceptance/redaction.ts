@@ -23,10 +23,15 @@ export function formatCstDateTimeMs(utcMs: number): string {
 }
 
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (value === undefined) return "null";
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
   const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
 }
 
@@ -96,15 +101,25 @@ export function auditDirectoryRedaction(
   const leaks: PiiLeakHit[] = [];
   let scannedFiles = 0;
 
-  const entries = fs.readdirSync(runDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const ext = path.extname(entry.name).toLowerCase();
-    if (!TEXT_SCAN_EXTS.has(ext)) continue;
-    scannedFiles++;
-    const content = fs.readFileSync(path.join(runDir, entry.name), "utf8");
-    leaks.push(...scanTextForPiiLeaks(content, entry.name, allowedOrderIds));
-  }
+  const walk = (currentDir: string): void => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!TEXT_SCAN_EXTS.has(ext)) continue;
+      scannedFiles++;
+      const relLabel = path.relative(runDir, fullPath).replace(/\\/g, "/");
+      const content = fs.readFileSync(fullPath, "utf8");
+      leaks.push(...scanTextForPiiLeaks(content, relLabel, allowedOrderIds));
+    }
+  };
+  walk(runDir);
 
   return { scannedFiles, leaks };
 }

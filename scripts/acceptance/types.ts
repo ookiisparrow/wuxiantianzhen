@@ -164,6 +164,7 @@ export interface ScenarioSpec {
   title: string;
   dependsOn: readonly ScenarioId[];
   runCommand: string;
+  hasDedicatedValidator: boolean;
   policyNotes: readonly string[];
   scopeBoundaries: readonly string[];
   manualOnly?: boolean;

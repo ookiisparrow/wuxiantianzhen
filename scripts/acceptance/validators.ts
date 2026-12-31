@@ -247,13 +247,26 @@ export function assertExternalSignBackPropagated(params: {
   externalSignMs: number;
   reconcileNowMs: number;
   pkgId: string;
+  allowedPackageStatuses?: readonly string[];
 }): void {
-  const { pkgDoc, shipDoc, orderDoc, auditLog, externalSignMs, reconcileNowMs, pkgId } = params;
+  const {
+    pkgDoc,
+    shipDoc,
+    orderDoc,
+    auditLog,
+    externalSignMs,
+    reconcileNowMs,
+    pkgId,
+    allowedPackageStatuses = ["signed"],
+  } = params;
   const DAY_MS = 86_400_000;
   assert(isRecord(pkgDoc), "Target package missing after external sign-back");
   assert(isRecord(shipDoc), "Target shipment missing after external sign-back");
   assert(isRecord(orderDoc), "Target order missing after external sign-back");
-  assert.equal(pkgDoc.status, "signed", `Expected package status=signed, got ${String(pkgDoc.status)}`);
+  assert(
+    allowedPackageStatuses.includes(String(pkgDoc.status)),
+    `Expected package status in [${allowedPackageStatuses.join(", ")}], got ${String(pkgDoc.status)}`,
+  );
   assert.equal(shipDoc.status, "signed", `Expected shipment status=signed, got ${String(shipDoc.status)}`);
   assert.equal(orderDoc.status, "fulfilled", `Expected order status=fulfilled, got ${String(orderDoc.status)}`);
   assert.equal(

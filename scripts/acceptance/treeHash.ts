@@ -32,6 +32,94 @@ export function readGitHead(repoRoot: string): { gitHead: string; shortCommit: s
   return { gitHead, shortCommit };
 }
 
+export function resolveGitCommit(repoRoot: string, commitRef: string): { gitHead: string; shortCommit: string } {
+  const trimmed = commitRef.trim();
+  if (!/^[0-9a-f]{7,40}$/i.test(trimmed)) {
+    throw new Error(`ARTIFACT_INVALID_RUN_VERSION: invalid commit ref "${commitRef}"`);
+  }
+  try {
+    const gitHead = runGit(repoRoot, ["rev-parse", "--verify", `${trimmed}^{commit}`]).trim().toLowerCase();
+    return { gitHead, shortCommit: gitHead.slice(0, 7) };
+  } catch (err) {
+    throw new Error(
+      `ARTIFACT_UNKNOWN_COMMIT: cannot resolve run commit "${trimmed}" in git history (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+}
+
+function hashCommittedPackage(repoRoot: string, gitHead: string, pkg: WatchedPackage): string {
+  const raw = runGit(repoRoot, ["-c", "core.quotepath=false", "ls-tree", "-r", "-z", gitHead, "--", pkg]);
+  const blobByPath = new Map<string, string>();
+  for (const record of raw.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const [mode, objType, objSha] = record.slice(0, tabIdx).trim().split(/\s+/);
+    const norm = record.slice(tabIdx + 1).replace(/\\/g, "/");
+    if (objType !== "blob" || mode === "120000" || !objSha) continue;
+    if (!isWatchedRuntimeFile(norm)) continue;
+    blobByPath.set(norm, objSha);
+  }
+
+  const sortedPaths = [...blobByPath.keys()].sort();
+  if (sortedPaths.length === 0) return sha256Hex("");
+
+  const oids = sortedPaths.map((rel) => {
+    const oid = blobByPath.get(rel);
+    if (!oid) throw new Error(`Missing blob OID for ${rel}`);
+    return oid;
+  });
+  const batchBuf = execFileSync("git", ["cat-file", "--batch"], {
+    cwd: repoRoot,
+    input: Buffer.from(`${oids.join("\n")}\n`, "utf8"),
+    maxBuffer: 128 * 1024 * 1024,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const lines: string[] = [];
+  let offset = 0;
+  for (const rel of sortedPaths) {
+    const nl = batchBuf.indexOf(0x0a, offset);
+    if (nl < 0) throw new Error(`Unexpected git cat-file --batch EOF before ${rel}`);
+    const header = batchBuf.subarray(offset, nl).toString("utf8").trim();
+    const parts = header.split(/\s+/);
+    const byteLen = Number(parts[2]);
+    if (parts[1] !== "blob" || !Number.isSafeInteger(byteLen) || byteLen < 0) {
+      throw new Error(`Unexpected git cat-file --batch header for ${rel}: "${header}"`);
+    }
+    const bodyStart = nl + 1;
+    const bodyEnd = bodyStart + byteLen;
+    if (bodyEnd > batchBuf.length) {
+      throw new Error(`Truncated git cat-file --batch body for ${rel}`);
+    }
+    const digest = sha256Hex(batchBuf.subarray(bodyStart, bodyEnd));
+    lines.push(`${rel}\0${digest}\n`);
+    offset = bodyEnd + 1;
+  }
+  if (offset !== batchBuf.length) {
+    throw new Error(`Trailing bytes in git cat-file --batch output (${batchBuf.length - offset} bytes)`);
+  }
+  return sha256Hex(lines.join(""));
+}
+
+export function computeCommittedWatchedTreeState(
+  repoRoot: string,
+  commitRef: string,
+): {
+  gitHead: string;
+  shortCommit: string;
+  watchedTreeHash: string;
+  packageTreeHashes: Record<WatchedPackage, string>;
+} {
+  const { gitHead, shortCommit } = resolveGitCommit(repoRoot, commitRef);
+  const packageTreeHashes = {} as Record<WatchedPackage, string>;
+  for (const pkg of WATCHED_PACKAGES) {
+    packageTreeHashes[pkg] = hashCommittedPackage(repoRoot, gitHead, pkg);
+  }
+  const watchedTreeHash = sha256Hex(canonicalJson(packageTreeHashes));
+  return { gitHead, shortCommit, watchedTreeHash, packageTreeHashes };
+}
+
 function listRuntimeFilesForPackage(repoRoot: string, pkg: WatchedPackage): string[] {
   const raw = runGit(repoRoot, [
     "-c",
