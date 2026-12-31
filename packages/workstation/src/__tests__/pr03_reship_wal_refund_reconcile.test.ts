@@ -343,6 +343,8 @@ test("PR-03 #14: cdpAutoReshipOps rollback calls recordAutoReshipCancelOnly afte
     const walPath = path.join(tmpDir, "wal.json");
     const cancelCalls: Array<{ trackingNo?: string }> = [];
     const cancelOnlyPayloads: Array<Record<string, unknown>> = [];
+    let submittingPrevTracking: string | undefined;
+    let pendingUploadPrevTracking: string | undefined;
     const cloud = makeMockCloud({
       "admin.getCopilotStateSnapshot": () => ({
         autoReshipTasks: [{
@@ -357,6 +359,7 @@ test("PR-03 #14: cdpAutoReshipOps rollback calls recordAutoReshipCancelOnly afte
       }),
       "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
       "admin.recordAutoReship": () => {
+        pendingUploadPrevTracking = loadDispatchCheckpoints(walPath)[0]?.previousTrackingNo;
         throw new Error("[INVALID_STATE_TRANSITION] 该包裹存在进行中的售后或退单，禁止自动换发新快递");
       },
       "admin.recordAutoReshipCancelOnly": (p) => {
@@ -387,11 +390,13 @@ test("PR-03 #14: cdpAutoReshipOps rollback calls recordAutoReshipCancelOnly afte
               cancelCalls.push({ trackingNo: p.trackingNo });
               return { ok: true, outcome: "cancelled", detail: `已取消 ${p.trackingNo}` };
             },
-            async executeOnlinePostGroup({ input }) {
+            async executeOnlinePostGroup({ input, beforeSubmitClick }) {
               const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
               if (input.dryRunReset) {
                 return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
               }
+              await beforeSubmitClick?.();
+              submittingPrevTracking = loadDispatchCheckpoints(walPath)[0]?.previousTrackingNo;
               return {
                 ok: true,
                 firstSnapshot: goodSnap,
@@ -415,6 +420,8 @@ test("PR-03 #14: cdpAutoReshipOps rollback calls recordAutoReshipCancelOnly afte
         assert.equal(cancelOnlyPayloads.length, 1, "must invoke admin.recordAutoReshipCancelOnly after rolling back T2");
         assert.equal(cancelOnlyPayloads[0]!.packageId, "pkg_14_rb");
         assert.equal(cancelOnlyPayloads[0]!.expectedTrackingNo, "T1_OLD_14");
+        assert.equal(submittingPrevTracking, "T1_OLD_14", "submitting WAL checkpoint must persist previousTrackingNo");
+        assert.equal(pendingUploadPrevTracking, "T1_OLD_14", "pending_waybill_upload WAL checkpoint must persist previousTrackingNo");
       },
     );
   });
