@@ -70,20 +70,27 @@ export interface CounterexampleFixtureBundle {
   isReturnedSeedInBase: boolean;
 }
 
+class ProbeSetupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProbeSetupError";
+  }
+}
+
 function mutateMiddleDigit(card: string): string {
   return `${card.slice(0, 6)}${card[6] === "9" ? "8" : "9"}${card.slice(7)}`;
 }
 
 function replaceRequired(source: string, search: string, replacement: string): string {
   if (!source.includes(search)) {
-    throw new Error(`Probe setup error: expected substring "${search}" not found`);
+    throw new ProbeSetupError(`PROBE_SETUP_ERROR: expected substring "${search}" not found`);
   }
   return source.replace(search, replacement);
 }
 
 function replaceAllRequired(source: string, search: string, replacement: string): string {
   if (!source.includes(search)) {
-    throw new Error(`Probe setup error: expected substring "${search}" not found`);
+    throw new ProbeSetupError(`PROBE_SETUP_ERROR: expected substring "${search}" not found`);
   }
   return source.replaceAll(search, replacement);
 }
@@ -93,6 +100,7 @@ function runProbe(fn: () => void): "accepted" | "rejected" {
     fn();
     return "accepted";
   } catch (err) {
+    if (err instanceof ProbeSetupError) throw err;
     if (err instanceof assert.AssertionError || (err as { code?: string })?.code === "ERR_ASSERTION") {
       return "rejected";
     }
@@ -588,7 +596,7 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("wrongPayoutCreditAccount", "rejected", () => {
     execFinalCheck((s) => {
       const pay = (s.collections.ledgerEntries ?? []).find((e) => e._id === `payout:${batchId}:${uid}`);
-      if (!pay) throw new Error("Probe setup error: missing payout ledger entry");
+      if (!pay) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing payout ledger entry");
       const lines = pay.lines as Array<Record<string, unknown>>;
       lines[1]!.accountCode = "ASSET_DOUYIN_AR";
     });
@@ -599,7 +607,7 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("controlUnbalancedLedger", "rejected", () => {
     execFinalCheck((s) => {
       const pay = (s.collections.ledgerEntries ?? []).find((e) => e._id === `payout:${batchId}:${uid}`);
-      if (!pay) throw new Error("Probe setup error: missing payout ledger entry");
+      if (!pay) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing payout ledger entry");
       const lines = pay.lines as Array<Record<string, unknown>>;
       lines[1]!.creditFen = Number(lines[1]!.creditFen) + 1;
     });
@@ -607,7 +615,7 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("balancedFreightDelta1Fen", "rejected", () => {
     const mutatedLedger = structuredClone(snapFinal.collections.ledgerEntries ?? []);
     const shipFee = mutatedLedger.find((e) => e._id === `ship_fee:${pkgId}`);
-    if (!shipFee) throw new Error("Probe setup error: missing ship_fee ledger entry");
+    if (!shipFee) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing ship_fee ledger entry");
     const lines = shipFee.lines as Array<Record<string, unknown>>;
     lines[0]!.debitFen = Number(lines[0]!.debitFen) + 1;
     lines[1]!.creditFen = Number(lines[1]!.creditFen) + 1;
@@ -691,9 +699,9 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("bankPartialReturnSettledWrongly", "rejected", () => {
     execFinalCheck((s) => {
       const b = (s.collections.settlementBatches ?? []).find((x) => x._id === batchId);
-      if (!b) throw new Error("Probe setup error: missing settlement batch");
+      if (!b) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing settlement batch");
       const retIt = (b.items as Array<Record<string, unknown>>).find((i) => i.weaverId === seedWeaverId);
-      if (!retIt) throw new Error("Probe setup error: missing returned weaver batch item");
+      if (!retIt) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing returned weaver batch item");
       retIt.status = "paid";
     }, validFinalReconcile, { returnedWeaverId: seedWeaverId, expectedReturnedPayableFen: 6000 });
   });

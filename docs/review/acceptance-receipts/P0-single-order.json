@@ -7,8 +7,8 @@
   "failureClass": null,
   "firstBreakpoint": null,
   "lastPassedStep": "12　核销",
-  "recordedAtUtc": "2026-12-31T16:12:20.708Z",
-  "recordedAtCst": "2027-01-01 00:12:20.708",
+  "recordedAtUtc": "2026-12-31T16:19:06.734Z",
+  "recordedAtCst": "2027-01-01 00:19:06.734",
   "gitHead": "0c93e18ca413229a6c857325f447f1b74b073876",
   "shortCommit": "0c93e18",
   "watchedWorktreeClean": true,
@@ -20,7 +20,7 @@
     "packages/admin/src": "e004e511c77731ff7cb99ca9d31adfdbed76a6332b6c2162fbb93fb964aba2c1",
     "packages/mp-weaver": "9bde5f18d588b56b8cfc671ea0ec7c773a33f961ce6b04da6fac53da0ddcaeef"
   },
-  "validatorDigest": "1e2be9aef87703f9c97904560a5870c032056a79d25e6d38b95186646ed6b9f9",
+  "validatorDigest": "13580d887b22750e0fc1ef20e39d370bf3456f3467acc81a080405c4d5e12e48",
   "orderRef": {
     "externalOrderId": "6926123287248621582",
     "orderId": "ord_0mybls6eh2c15537d2d",
@@ -355,5 +355,5 @@
     ]
   },
   "receiptKind": "milestone",
-  "receiptDigest": "12802fb06a9f2dc1d974059cf344219d3664a214614c7157e78bbd8d94e98e71"
+  "receiptDigest": "4b477b1f46221768a9f754bd6d19cb15700826f401a98930dc4e0daefba17a01"
 }

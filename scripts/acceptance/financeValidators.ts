@@ -522,7 +522,7 @@ export function assertFinalSettlementAndLedger(params: {
   const readDebitFen = (entry: Record<string, unknown>): number => {
     const lines = Array.isArray(entry.lines) ? (entry.lines as Array<Record<string, unknown>>) : [];
     const fen = Number(lines[0]?.debitFen);
-    assert(Number.isSafeInteger(fen) && fen >= 0, `Invalid debitFen on ledger entry ${String(entry._id)}`);
+    assert(Number.isSafeInteger(fen) && fen > 0, `Invalid positive debitFen on ledger entry ${String(entry._id)}`);
     return fen;
   };
   const retAccForSummary = returnedWeaverId ? accounts.find((a) => a.userId === returnedWeaverId) : undefined;
