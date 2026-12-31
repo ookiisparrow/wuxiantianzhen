@@ -27,6 +27,7 @@ export const VALIDATOR_HASH_FILES = [
   "scripts/acceptance/redaction.ts",
   "scripts/acceptance/validators.ts",
   "scripts/acceptance/financeValidators.ts",
+  "scripts/acceptance/p1ReassignValidators.ts",
   "scripts/acceptance/receipt.ts",
 ] as const;
 
@@ -37,6 +38,7 @@ export const KNOWN_SEED_FIXTURE_CARDS: Readonly<Record<string, string>> = {
 };
 
 export const TARGET_TEST_CARD_NO = "6214830099887761";
+export const ADDITIONAL_TEST_CARDS = ["6214830099887762", "6214830099887763"] as const;
 export const TARGET_TEST_BANK_NAME = "招商银行嘉兴分行";
 
 export interface PreviewSpySnapshot {
