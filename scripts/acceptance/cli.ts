@@ -186,11 +186,62 @@ async function runReplayCounterexamples(args: string[]): Promise<void> {
   if (!report.ok) process.exitCode = 1;
 }
 
+async function runScenario(args: string[]): Promise<void> {
+  const parsed = parseArgs({
+    args,
+    options: {
+      scenario: { type: "string" },
+      "run-id": { type: "string" },
+      "out-dir": { type: "string" },
+      "skip-counterexamples": { type: "boolean", default: false },
+      "no-record": { type: "boolean", default: false },
+      "commit-receipt": { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  const scenarioRaw = parsed.values.scenario ?? "";
+  if (!isScenarioId(scenarioRaw)) throw new Error(`Invalid or missing --scenario "${scenarioRaw}"`);
+  const runId = parsed.values["run-id"]?.trim() || `${scenarioRaw.toLowerCase()}-${Date.now()}`;
+  const outDirRaw = parsed.values["out-dir"]?.trim();
+  const outDir = outDirRaw
+    ? path.isAbsolute(outDirRaw)
+      ? outDirRaw
+      : path.resolve(REPO_ROOT, outDirRaw)
+    : path.join(REPO_ROOT, ".verify-artifacts", runId);
+
+  if (scenarioRaw === "P0-single-order") {
+    const mod = await import("./singleOrderRunner.ts");
+    await mod.runSingleOrderAcceptance({
+      runId,
+      outDir,
+      skipCounterexamples: Boolean(parsed.values["skip-counterexamples"]),
+      recordReceipt: !parsed.values["no-record"],
+      commitReceipt: Boolean(parsed.values["commit-receipt"]),
+    });
+    return;
+  }
+  if (scenarioRaw === "P1-01-reassign") {
+    const mod = await import("./p1ReassignRunner.ts");
+    await mod.runP1ReassignAcceptance({
+      runId,
+      outDir,
+      recordReceipt: !parsed.values["no-record"],
+      commitReceipt: Boolean(parsed.values["commit-receipt"]),
+    });
+    return;
+  }
+  throw new Error(`No dedicated runner implemented yet for scenario "${scenarioRaw}"`);
+}
+
 async function main(): Promise<void> {
   const [subcommand, ...rest] = process.argv.slice(2);
   switch (subcommand) {
     case "status":
       await runStatus(rest);
+      return;
+    case "run":
+      await runScenario(rest);
       return;
     case "record-run":
       await runRecord(rest);
@@ -202,7 +253,7 @@ async function main(): Promise<void> {
       await runReplayCounterexamples(rest);
       return;
     default:
-      console.error("Usage: cli.ts <status|record-run|verify-receipts|replay-counterexamples> [options]");
+      console.error("Usage: cli.ts <status|run|record-run|verify-receipts|replay-counterexamples> [options]");
       process.exitCode = 1;
   }
 }

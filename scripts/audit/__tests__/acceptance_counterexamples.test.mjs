@@ -9,6 +9,7 @@ import {
   buildSyntheticAcceptanceFixture,
   runAllCounterexampleProbes,
 } from "../../acceptance/counterexamples.ts";
+import { validateP1ReassignArtifacts } from "../../acceptance/p1ReassignValidators.ts";
 import {
   MILESTONE_RECEIPTS_REL_DIR,
   computeReceiptDigest,
@@ -23,9 +24,11 @@ import {
   assertZeroPiiLeaks,
   auditDirectoryRedaction,
   canonicalJson,
+  makeSolidPng,
   scanTextForPiiLeaks,
 } from "../../acceptance/redaction.ts";
 import { computeWatchedTreeState } from "../../acceptance/treeHash.ts";
+import { ADDITIONAL_TEST_CARDS, VALIDATOR_HASH_FILES } from "../../acceptance/types.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -171,11 +174,7 @@ test("watched-tree staleness keeps docs verified and flips stale on core runtime
       "packages/workstation/src/index.ts",
       "packages/admin/src/index.js",
       "packages/mp-weaver/app.ts",
-      "scripts/acceptance/types.ts",
-      "scripts/acceptance/redaction.ts",
-      "scripts/acceptance/validators.ts",
-      "scripts/acceptance/financeValidators.ts",
-      "scripts/acceptance/receipt.ts",
+      ...VALIDATOR_HASH_FILES,
       "docs/16-plan.md",
     ];
     for (const rel of seedFiles) {
@@ -240,11 +239,7 @@ test("recordRunFromDirectory enforces original run version binding and blocks la
       "packages/workstation/src/index.ts",
       "packages/admin/src/index.js",
       "packages/mp-weaver/app.ts",
-      "scripts/acceptance/types.ts",
-      "scripts/acceptance/redaction.ts",
-      "scripts/acceptance/validators.ts",
-      "scripts/acceptance/financeValidators.ts",
-      "scripts/acceptance/receipt.ts",
+      ...VALIDATOR_HASH_FILES,
       "docs/16-plan.md",
     ];
     for (const rel of seedFiles) {
@@ -347,17 +342,249 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       JSON.stringify({
         ok: true,
         externalOrderId: "6926123287248621582",
-        steps: [{ step: "1　改派", verdict: "通过", evidence: "cloud.log" }],
+        steps: [{ step: "1　返工", verdict: "通过", evidence: "cloud.log" }],
       }),
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P1-01-reassign", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P1-02-rework", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP1 = makeMinimalValidReceipt(REPO_ROOT, "P1-01-reassign");
-    assert.throws(() => validateReceiptIntegrity(forgedP1, "forged-p1"), /has no dedicated domain validator/);
+    const forgedP102 = makeMinimalValidReceipt(REPO_ROOT, "P1-02-rework");
+    assert.throws(() => validateReceiptIntegrity(forgedP102, "forged-p1-02"), /has no dedicated domain validator/);
+  } finally {
+    fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+});
+
+test("P1-01-reassign dedicated validator accepts valid 3-order bundle and rejects domain mutations", async () => {
+  const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-p101-"));
+  try {
+    const extCtrl = "6926123287248621581";
+    const extRej = "6926123287248621582";
+    const extTo = "6926123287248621583";
+    const batchId = "batch_20270114";
+    const baseMs = 1798720000000;
+    const signMs = baseMs + 3_600_000;
+    const reconcileMs = signMs + 360_000;
+    const batchCreatedAt = baseMs + 14 * 86_400_000;
+    const reconciledAt = batchCreatedAt + 60_000;
+    const batchPaidAt = reconciledAt + 60_000;
+
+    const specs = [
+      { key: "control", ext: extCtrl, ord: "ord_c", pkg: "pkg_c", w: "usr_c", no: "ZJ26501", name: "织甲", rev: "rev_c", bag: "BAG-C1", trk: "YD001", cardLast4: "7761" },
+      { key: "rejectBranch", ext: extRej, ord: "ord_r", pkg: "pkg_r", w: "usr_ra", no: "ZJ26503", name: "织丙", rev: "rev_r", bag: "BAG-R1", trk: "YD002", cardLast4: "7762" },
+      { key: "timeoutBranch", ext: extTo, ord: "ord_t", pkg: "pkg_t", w: "usr_tb", no: "ZJ26505", name: "织戊", rev: "rev_t", bag: "BAG-T1", trk: "YD003", cardLast4: "7763" },
+    ];
+
+    const makeBaseDb = () => {
+      const ledgerEntries = [
+        {
+          _id: "accrue:pkg_seed",
+          eventType: "craft_accrue",
+          bizId: "pkg_seed",
+          createdAt: baseMs,
+          lines: [
+            { accountCode: "EXP_CRAFT_COST", debitFen: 6000, creditFen: 0 },
+            { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 6000, subAccountId: "usr_w_live_01" },
+          ],
+        },
+        ...specs.flatMap((s) => [
+          {
+            _id: `accrue_yarn:${s.pkg}`,
+            eventType: "yarn_accrue_ship",
+            bizId: s.pkg,
+            createdAt: baseMs + 1000,
+            lines: [
+              { accountCode: "EXP_MATERIAL_COST", debitFen: 400, creditFen: 0 },
+              { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 400, subAccountId: s.w },
+            ],
+          },
+          {
+            _id: `ship_fee:${s.pkg}`,
+            eventType: "ship_fee",
+            bizId: s.pkg,
+            createdAt: baseMs + 1100,
+            lines: [
+              { accountCode: "EXP_SHIPPING_PLATFORM", debitFen: 350, creditFen: 0 },
+              { accountCode: "ASSET_DOUYIN_AR", debitFen: 0, creditFen: 350 },
+            ],
+          },
+          {
+            _id: `accrue:${s.pkg}`,
+            eventType: "craft_accrue",
+            bizId: s.pkg,
+            createdAt: baseMs + 8 * 86_400_000,
+            lines: [
+              { accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 },
+              { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: s.w },
+            ],
+          },
+          {
+            _id: `payout:${batchId}:${s.w}`,
+            eventType: "payout",
+            bizId: batchId,
+            settlementBatchId: batchId,
+            payeeId: s.w,
+            createdAt: batchPaidAt,
+            lines: [
+              { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 2800, creditFen: 0, subAccountId: s.w },
+              { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 2800 },
+            ],
+          },
+        ]),
+      ];
+
+      return {
+        collections: {
+          orders: specs.map((s) => ({ _id: s.ord, externalOrderId: s.ext, totalPaidFen: 5800, status: "fulfilled" })),
+          orderPackages: [
+            { _id: "pkg_seed", status: "settled_ready", assignedWeaverId: "usr_w_live_01" },
+            ...specs.map((s, i) => ({
+              _id: s.pkg,
+              externalOrderIds: [s.ext],
+              status: "settled",
+              assignedWeaverId: s.w,
+              attemptCount: i === 0 ? 1 : 2,
+              reviewMode: "required",
+              signedAt: signMs,
+              settleEligibleAt: signMs + 7 * 86_400_000,
+              settledBatchId: batchId,
+            })),
+          ],
+          dispatchOffers: [
+            { _id: "pkg_c_1", packageId: "pkg_c", attemptNo: 1, weaverId: "usr_c", status: "accepted", offeredAt: baseMs, expireAt: baseMs + 3_600_000, respondedAt: baseMs + 10_000 },
+            { _id: "pkg_r_1", packageId: "pkg_r", attemptNo: 1, weaverId: "usr_r_orig", status: "rejected", offeredAt: baseMs, expireAt: baseMs + 3_600_000, respondedAt: baseMs + 10_000 },
+            { _id: "pkg_r_2", packageId: "pkg_r", attemptNo: 2, weaverId: "usr_ra", status: "accepted", offeredAt: baseMs + 20_000, expireAt: baseMs + 3_620_000, respondedAt: baseMs + 30_000 },
+            { _id: "pkg_t_1", packageId: "pkg_t", attemptNo: 1, weaverId: "usr_t_orig", status: "timeout", offeredAt: baseMs, expireAt: baseMs + 3_600_000, respondedAt: baseMs + 3_660_000 },
+            { _id: "pkg_t_2", packageId: "pkg_t", attemptNo: 2, weaverId: "usr_tb", status: "accepted", offeredAt: baseMs + 3_700_000, expireAt: baseMs + 7_300_000, respondedAt: baseMs + 3_720_000 },
+          ],
+          photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved" })),
+          bagStickers: specs.map((s) => ({ _id: `bs_${s.bag}`, code: s.bag, weaverId: s.w, status: "bound", boundPackageId: s.pkg })),
+          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "signed", labelVerified: true, shippingCostFen: 350 })),
+          users: [
+            { _id: "usr_w_live_01", weaverNo: "WV-JZH-001", realName: "林织巧", bankCardLast4: "8821", creditScore: 120, completedOrderCount: 0 },
+            { _id: "usr_r_orig", weaverNo: "ZJ26502", realName: "织乙", creditScore: 100, completedOrderCount: 0, consecutiveTimeouts: 0 },
+            { _id: "usr_t_orig", weaverNo: "ZJ26504", realName: "织丁", creditScore: 100, completedOrderCount: 0, consecutiveTimeouts: 1 },
+            ...specs.map((s, i) => ({
+              _id: s.w,
+              weaverNo: s.no,
+              realName: s.name,
+              bankCardLast4: s.cardLast4,
+              creditScore: i === 0 ? 100 : 120,
+              completedOrderCount: 1,
+            })),
+          ],
+          weaverAccounts: [
+            { _id: "wa_seed", userId: "usr_w_live_01", payableBalanceFen: 6000, yarnPoolBalanceFen: 0 },
+            { _id: "wa_ro", userId: "usr_r_orig", payableBalanceFen: 0, yarnPoolBalanceFen: 0 },
+            { _id: "wa_to", userId: "usr_t_orig", payableBalanceFen: 0, yarnPoolBalanceFen: 0 },
+            ...specs.map((s) => ({ _id: `wa_${s.w}`, userId: s.w, payableBalanceFen: 0, yarnPoolBalanceFen: 400 })),
+          ],
+          settlementBatches: [{
+            _id: batchId,
+            status: "paid",
+            createdAt: batchCreatedAt,
+            paidAt: batchPaidAt,
+            totalAmountFen: 14400,
+            items: [
+              { weaverId: "usr_w_live_01", weaverNo: "WV-JZH-001", realName: "林织巧", amountFen: 6000, packageIds: ["pkg_seed"], status: "failed" },
+              ...specs.map((s) => ({ weaverId: s.w, weaverNo: s.no, realName: s.name, amountFen: 2800, packageIds: [s.pkg], status: "paid", paidAt: batchPaidAt })),
+            ],
+          }],
+          ledgerEntries,
+          auditLog: [
+            { _id: "aud_1", action: "holdPackage", targetId: "pkg_t", createdAt: baseMs + 3_670_000 },
+            { _id: "aud_2", action: "reassignManualHold", targetId: "pkg_t", createdAt: baseMs + 3_680_000 },
+            { _id: "aud_3", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 3 单", createdAt: reconcileMs },
+          ],
+        },
+      };
+    };
+
+    const writeFixture = (dbMut) => {
+      const db = makeBaseDb();
+      if (dbMut) dbMut(db);
+      fs.writeFileSync(path.join(tmpRun, "db-snapshot-final.json"), JSON.stringify(db), "utf8");
+      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify({
+        collections: {
+          orderPackages: specs.map((s) => ({ _id: s.pkg, status: "shipped" })),
+          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "in_transit" })),
+        },
+      }), "utf8");
+      const csvLines = [
+        "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
+        `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
+        ...specs.map((s) => `${s.name},621483******${s.cardLast4},28.00,${s.no}-202701上·无限天真委托加工费·${batchId}·共1包`),
+      ].join("\n");
+      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), `${csvLines}\n`, "utf8");
+      fs.writeFileSync(path.join(tmpRun, "bank-receipt-controls.json"), JSON.stringify({
+        negativeControls: {
+          missingReceiptRow: "rejected: ok",
+          amountMismatch: "rejected: ok",
+          wrongTargetCardSameLast4: "rejected: ok",
+          wrongReturnedCardSameLast4: "rejected: ok",
+          sameDayOtherBatchInMemo: "rejected: ok",
+        },
+      }), "utf8");
+      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({ reconciledAtUtcMs: reconciledAt }), "utf8");
+      fs.writeFileSync(path.join(tmpRun, "mp-console.log"), "[P101_PROBE_1]\n[P101_PROBE_2]\n", "utf8");
+      fs.writeFileSync(path.join(tmpRun, "08a-step05-reviewer-card.jpg"), Buffer.concat([makeSolidPng(20, 20, [10, 20, 30]), Buffer.alloc(600, 1)]));
+      fs.writeFileSync(path.join(tmpRun, "08b-step05-preview-front.jpg"), Buffer.concat([makeSolidPng(22, 22, [40, 50, 60]), Buffer.alloc(600, 2)]));
+      fs.writeFileSync(path.join(tmpRun, "08c-step05-preview-side.jpg"), Buffer.concat([makeSolidPng(24, 24, [70, 80, 90]), Buffer.alloc(600, 3)]));
+    };
+
+    const baseSummary = {
+      ok: true,
+      externalOrderId: extCtrl,
+      allowedOrderIds: [extCtrl, extRej, extTo],
+      chain: { settlementBatchId: batchId, returnedPayeeWeaverId: "usr_w_live_01", returnedPayeeRetainedFen: 6000 },
+      branches: {
+        control: { externalOrderId: extCtrl, orderId: "ord_c", packageId: "pkg_c", fulfillWeaverId: "usr_c", reviewId: "rev_c", bagCode: "BAG-C1", trackingNo: "YD001" },
+        rejectBranch: { externalOrderId: extRej, orderId: "ord_r", packageId: "pkg_r", originalWeaverId: "usr_r_orig", fulfillWeaverId: "usr_ra", reviewId: "rev_r", bagCode: "BAG-R1", trackingNo: "YD002" },
+        timeoutBranch: { externalOrderId: extTo, orderId: "ord_t", packageId: "pkg_t", originalWeaverId: "usr_t_orig", fulfillWeaverId: "usr_tb", reviewId: "rev_t", bagCode: "BAG-T1", trackingNo: "YD003" },
+      },
+      staleOfferChecks: {
+        rejectWeaverLateAcceptCode: "FORBIDDEN",
+        timeoutWeaverExpiredAcceptCode: "CAS_CONFLICT",
+        timeoutWeaverPostReassignAcceptCode: "FORBIDDEN",
+      },
+      idempotencyChecks: { rejectRedispatchSecondTickDispatched: 0 },
+      timeoutBoundaryChecks: { at59mTimedOutOffers: 0 },
+      clockChecks: { clockSamplingDeltaMs: 120, externalSignMs: signMs, reconcileNowMs: reconcileMs },
+      previewAudit: { spy: { isMocked: false, callCount: 2, successCount: 2, failCount: 0, calls: [{ current: "http://127.0.0.1/f.png", urls: ["http://127.0.0.1/f.png", "http://127.0.0.1/s.png"] }, { current: "http://127.0.0.1/s.png", urls: ["http://127.0.0.1/f.png", "http://127.0.0.1/s.png"] }] } },
+      modalAudit: { isMocked: false, callCount: 1, confirmCount: 1, cancelCount: 0, titles: ["退出审核"] },
+      dailyReconcile: { ok: true, failedCount: 0, mismatchCount: 0, settledReadyCount: 0, reconciledWeavers: 4, mismatches: [] },
+      consoleProbesVerified: ["[P101_PROBE_1]", "[P101_PROBE_2]"],
+    };
+
+    writeFixture();
+    const okRes = validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary });
+    assert.equal(okRes.financialSummary.orderPaidFen, 17400);
+    assert.equal(okRes.financialSummary.craftFeeFen, 8400);
+    assert.equal(okRes.financialSummary.ledgerTotalDebitFen, okRes.financialSummary.ledgerTotalCreditFen);
+
+    writeFixture((db) => {
+      const pkgT = db.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (pkgT) pkgT.reviewMode = "skip";
+    });
+    assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }), /reviewMode=required/);
+
+    writeFixture((db) => {
+      const offR2 = db.collections.dispatchOffers.find((o) => o._id === "pkg_r_2");
+      if (offR2) offR2.weaverId = "usr_r_orig";
+    });
+    assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }));
+
+    writeFixture((db) => {
+      const accOrig = db.collections.weaverAccounts.find((a) => a.userId === "usr_r_orig");
+      if (accOrig) accOrig.yarnPoolBalanceFen = 400;
+    });
+    assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }), /yarnPoolBalanceFen must be 0/);
+
+    const extraCardLeak = scanTextForPiiLeaks(`{"card":"${ADDITIONAL_TEST_CARDS[0]}"}`, "extra.json", [extCtrl]);
+    assert.ok(extraCardLeak.some((l) => l.kind === "known_card"));
   } finally {
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }

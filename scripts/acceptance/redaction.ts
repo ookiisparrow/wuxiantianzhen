@@ -3,10 +3,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { KNOWN_SEED_FIXTURE_CARDS, TARGET_TEST_CARD_NO } from "./types.ts";
+import { ADDITIONAL_TEST_CARDS, KNOWN_SEED_FIXTURE_CARDS, TARGET_TEST_CARD_NO } from "./types.ts";
 
 const TEXT_SCAN_EXTS = new Set([".json", ".csv", ".log", ".txt", ".md"]);
-const KNOWN_RAW_CARDS = new Set<string>([TARGET_TEST_CARD_NO, ...Object.values(KNOWN_SEED_FIXTURE_CARDS)]);
+const KNOWN_RAW_CARDS = new Set<string>([
+  TARGET_TEST_CARD_NO,
+  ...ADDITIONAL_TEST_CARDS,
+  ...Object.values(KNOWN_SEED_FIXTURE_CARDS),
+]);
+
+export function isKnownRawCard(token: string): boolean {
+  return KNOWN_RAW_CARDS.has(token);
+}
 
 export interface PiiLeakHit {
   file: string;
