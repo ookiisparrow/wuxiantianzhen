@@ -1,6 +1,7 @@
 import type { CLOUD_INDEX_SPEC as SharedCloudIndexSpec, CloudIndexDef } from "@wxtz/shared";
 
 export declare const CLOUD_INDEX_SPEC: typeof SharedCloudIndexSpec;
+export declare const CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION: number;
 
 export function validateIndexSpec(
   specMap?: Readonly<Record<string, readonly CloudIndexDef[]>>,

@@ -28,7 +28,10 @@ import {
   IN_MAKING_STATUSES, assertRefundTriggerAllowed, cancelScheduledMpPickupForRefund,
   executeWxRefundWithRevert, projectDoubleBlindWeaverIdentity, refundCancelDlqId, resolvePendingRefundByAdmin, settleRefundCancelDlqSafely,
 } from "./buyerMall/helpers.ts";
-import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
+import {
+  advanceAscKeysetCursor, isAfterAscKeysetCursor, safeSweepLimit, sweepExpiredUnpaidOrdersCore,
+  type AscKeysetCursor, type SweepExpiredUnpaidOrdersOptions,
+} from "./buyerMall/sweeps.ts";
 
 export {
   completeReturnStationResale, confirmDouyinPickupCancelled, recordCourierClaimRecovery,
@@ -559,21 +562,24 @@ async function retryPendingRefundPickupCancels(
   const maxScan = Math.min(Math.max(opts.limit * 5, 200), 1000);
   const seenShipIds = new Set<string>();
   const targets: OrderPackageDoc[] = [];
-  let cursorUpdatedAt: number | undefined, totalScanned = 0;
+  let cursor: AscKeysetCursor | undefined, totalScanned = 0;
   while (totalScanned < maxScan && targets.length < opts.limit) {
     if (opts.deadline !== undefined && Date.now() >= opts.deadline) break;
+    const curCursor = cursor;
     const page = await db.findWhere<ShipmentDoc>(
       COLLECTIONS.SHIPMENTS,
-      { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", ...(cursorUpdatedAt !== undefined ? { updatedAt: { $gte: cursorUpdatedAt } } : {}) },
-      (s) => Boolean(s.kuaidi100TaskId),
+      { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", ...(curCursor ? { updatedAt: { $gte: curCursor.value } } : {}) },
+      (s) => isAfterAscKeysetCursor(curCursor, s.updatedAt, s._id) && !seenShipIds.has(s._id) && Boolean(s.kuaidi100TaskId),
       { orderBy: { field: "updatedAt", direction: "asc" }, limit: opts.limit },
     );
-    const freshBatch = page.filter((s) => !seenShipIds.has(s._id));
-    if (freshBatch.length === 0) break;
-    for (const s of freshBatch) seenShipIds.add(s._id);
-    totalScanned += freshBatch.length;
-    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, freshBatch.map((s) => s.packageId));
-    for (const ship of freshBatch) {
+    if (page.length === 0) break;
+    const remaining = maxScan - totalScanned;
+    const batch = page.length > remaining ? page.slice(0, remaining) : page;
+    cursor = advanceAscKeysetCursor(curCursor, batch, (s) => s.updatedAt);
+    for (const s of batch) seenShipIds.add(s._id);
+    totalScanned += batch.length;
+    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, batch.map((s) => s.packageId));
+    for (const ship of batch) {
       const pkg = pkgMap.get(ship.packageId);
       if (pkg && pkg.channel === "mp_wechat" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold") && pkg.aftersaleState === "pending_review") {
         targets.push(pkg);
@@ -581,8 +587,6 @@ async function retryPendingRefundPickupCancels(
       }
     }
     if (page.length < opts.limit) break;
-    const lastUpdatedAt = page[page.length - 1]!.updatedAt;
-    cursorUpdatedAt = lastUpdatedAt === cursorUpdatedAt || page[0]!.updatedAt === lastUpdatedAt ? lastUpdatedAt + 1 : lastUpdatedAt;
   }
   if (targets.length > 0) {
     const pkgById = new Map(targets.map((p) => [p._id, p]));
@@ -609,7 +613,7 @@ export async function reconcileStuckRefundingDocs(
   nowUtcMs: number = Date.now(),
   opts: { minAgeMs?: number; limit?: number; logisticsPort?: LogisticsPort; excludeIds?: ReadonlySet<string>; maxDurationMs?: number } = {},
 ): Promise<{ checked: number; completed: number; failed: number; stillProcessing: number; errors: Array<{ refundId: string; error: string }>; processedIds: string[] }> {
-  const limit = Math.max(1, Math.trunc(opts.limit ?? 50));
+  const limit = safeSweepLimit(opts.limit, 50);
   const cutoff = nowUtcMs - (opts.minAgeMs ?? 5 * MINUTE_MS);
   const totalBudgetMs = opts.maxDurationMs ? Math.max(500, opts.maxDurationMs) : undefined;
   const deadline = totalBudgetMs ? Date.now() + totalBudgetMs : undefined;
