@@ -218,3 +218,131 @@ test("buildSharedBrowserArtifacts rejects injected imports inside MP_RUNTIME_PRI
     cleanup();
   }
 });
+
+test("Issue #274: MP runtime primitives harden UpdateManager reentrancy/rebind/sync-throw, initCloudRuntime whitespace/sync-throw/overlap, and postLocalJson fallbacks", async () => {
+  const buyerMod = await import("../../../packages/mp-buyer/utils/sharedPrimitives.ts");
+  const weaverMod = await import("../../../packages/mp-weaver/utils/sharedPrimitives.ts");
+  const prevWx = globalThis.wx;
+  try {
+    for (const [label, mod] of [["mp-buyer", buyerMod], ["mp-weaver", weaverMod]]) {
+      // 1) Undeclared global wx must not throw ReferenceError.
+      delete globalThis.wx;
+      const noWxCtrl = mod.createUpdateManagerController();
+      assert.doesNotThrow(() => noWxCtrl.register(), `${label}: register without wx`);
+      assert.doesNotThrow(() => mod.initCloudRuntime({}), `${label}: initCloudRuntime without wx`);
+      await assert.rejects(() => mod.resolveCloudClient({}), (e) => e?.code === "CLOUD_UNAVAILABLE", `${label}: resolveCloudClient without wx`);
+
+      // 2) Sync onUpdateReady inside prompt(um) must invoke showModal/applyUpdate strictly once.
+      let modalCalls = 0;
+      let applied = 0;
+      const syncUm = {
+        onCheckForUpdate() {},
+        onUpdateReady(cb) { cb(); },
+        onUpdateFailed() {},
+        applyUpdate() { applied += 1; },
+      };
+      globalThis.wx = { showModal() { modalCalls += 1; }, showToast() {} };
+      const ctrlModal = mod.createUpdateManagerController();
+      ctrlModal.prompt(syncUm);
+      assert.equal(modalCalls, 1, `${label}: sync onUpdateReady during prompt must open showModal once`);
+
+      globalThis.wx = { showToast() {} };
+      const ctrlApply = mod.createUpdateManagerController();
+      ctrlApply.prompt(syncUm);
+      assert.equal(applied, 1, `${label}: sync onUpdateReady without showModal must call applyUpdate once`);
+
+      // 3) Sync throw from wx.showModal must not stick modalShowing=true forever.
+      let throwCalls = 0;
+      globalThis.wx = {
+        showModal() { throwCalls += 1; if (throwCalls === 1) throw new Error("modal boom"); },
+        showToast() {},
+      };
+      const ctrlThrow = mod.createUpdateManagerController();
+      assert.throws(() => ctrlThrow.prompt(syncUm), /modal boom/);
+      assert.doesNotThrow(() => ctrlThrow.prompt(syncUm));
+      assert.equal(throwCalls, 2, `${label}: second prompt after sync showModal throw must retry`);
+
+      // 4) Passing a new existingUm (umB) after umA must rebind cleanly and not leak umA ready state.
+      let boundB = 0;
+      let appliedB = 0;
+      const umA = { onCheckForUpdate() {}, onUpdateReady(cb) { cb(); }, onUpdateFailed() {}, applyUpdate() {} };
+      const umB = { onCheckForUpdate() {}, onUpdateReady() { boundB += 1; }, onUpdateFailed() {}, applyUpdate() { appliedB += 1; } };
+      globalThis.wx = { showToast() {} };
+      const ctrlRebind = mod.createUpdateManagerController();
+      ctrlRebind.prompt(umA);
+      ctrlRebind.prompt(umB);
+      assert.equal(boundB, 1, `${label}: passing umB must bind umB`);
+      assert.equal(appliedB, 0, `${label}: umB must not inherit umA ready flag`);
+
+      // 5) Whitespace-only cloudResourceAppid/cloudEnvId must not repeatedly invoke wx.cloud.init, and missing wx.cloud.init must not throw.
+      let initCalls = 0;
+      const fallbackClient = { callFunction: async () => ({}) };
+      globalThis.wx = { cloud: { ...fallbackClient, Cloud: class {}, init() { initCalls += 1; } } };
+      const wsHost = { cloudResourceAppid: "   ", cloudEnvId: "env-123" };
+      await mod.resolveCloudClient(wsHost);
+      await mod.resolveCloudClient(wsHost);
+      assert.equal(initCalls, 0, `${label}: whitespace cloudResourceAppid must not re-invoke initCloudRuntime`);
+      globalThis.wx = { cloud: { ...fallbackClient } };
+      assert.doesNotThrow(() => mod.initCloudRuntime({ cloudEnvId: "env-123" }), `${label}: missing wx.cloud.init must not throw`);
+
+      // 6) Sync throw from shared.init() must not poison gd._cloudInstance.
+      let ctorCalls = 0;
+      globalThis.wx = {
+        cloud: {
+          ...fallbackClient,
+          Cloud: class {
+            constructor() { ctorCalls += 1; }
+            init() { if (ctorCalls === 1) throw new Error("sync init boom"); return Promise.resolve(); }
+            callFunction() { return Promise.resolve({}); }
+          },
+        },
+      };
+      const syncHost = { cloudResourceAppid: "wx_res", cloudEnvId: "env_res" };
+      await assert.rejects(() => mod.resolveCloudClient(syncHost), /sync init boom/);
+      assert.equal(syncHost._cloudInstance, null, `${label}: sync throw from shared.init() must clear _cloudInstance`);
+      const recovered = await mod.resolveCloudClient(syncHost);
+      assert.ok(recovered && typeof recovered.callFunction === "function", `${label}: retry after sync init throw must succeed`);
+
+      // 7) Overlapping initCloudRuntime rejection must not wipe newer healthy _cloudInstance.
+      let rejectOld;
+      let initIdx = 0;
+      globalThis.wx = {
+        cloud: {
+          ...fallbackClient,
+          Cloud: class {
+            constructor() { this.tag = ++initIdx; }
+            init() { return this.tag === 1 ? new Promise((_, rej) => { rejectOld = rej; }) : Promise.resolve(); }
+            callFunction() { return Promise.resolve({}); }
+          },
+        },
+      };
+      const overlapHost = { cloudResourceAppid: "wx_res", cloudEnvId: "env_res" };
+      mod.initCloudRuntime(overlapHost);
+      const oldP = overlapHost._cloudInitPromise;
+      mod.initCloudRuntime(overlapHost);
+      const newInst = overlapHost._cloudInstance;
+      const newP = overlapHost._cloudInitPromise;
+      rejectOld(new Error("old init failed"));
+      await assert.rejects(() => oldP, /old init failed/);
+      assert.equal(overlapHost._cloudInstance, newInst, `${label}: stale rejected init must not clear newer _cloudInstance`);
+      assert.equal(overlapHost._cloudInitPromise, newP, `${label}: stale rejected init must not clear newer _cloudInitPromise`);
+
+      // 8) postLocalJson HTTP>=400 empty message/code fallback & case-insensitive domain list hint.
+      globalThis.wx = { request: (opts) => opts.success?.({ statusCode: 400, data: { message: "", code: "" } }) };
+      await assert.rejects(
+        () => mod.postLocalJson("http://127.0.0.1:3880/wxtz-api", {}),
+        (e) => e instanceof Error && e.message === "请求失败 (400)" && e.code === "HTTP_ERROR",
+        `${label}: empty 400 message/code must fall back`,
+      );
+      globalThis.wx = { request: (opts) => opts.fail?.({ errMsg: "request:fail URL not in domain list" }) };
+      await assert.rejects(
+        () => mod.postLocalJson("http://127.0.0.1:3880/wxtz-api", {}),
+        (e) => e instanceof Error && /打开调试/.test(e.message) && e.code === "NETWORK_ERROR",
+        `${label}: uppercase URL in domain-list error must match`,
+      );
+    }
+  } finally {
+    if (prevWx === undefined) delete globalThis.wx;
+    else globalThis.wx = prevWx;
+  }
+});

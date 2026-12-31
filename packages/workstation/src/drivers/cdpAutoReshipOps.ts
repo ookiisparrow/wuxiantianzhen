@@ -386,6 +386,7 @@ export async function executeAutoReshipTasksOp(
             targetOrderIds: [...targetOrderIds],
             ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
             packageId: task.packageId,
+            ...(oldTrackingNo ? { previousTrackingNo: oldTrackingNo } : {}),
             ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
             updatedAt: nowFn(),
           });
@@ -457,7 +458,9 @@ export async function executeAutoReshipTasksOp(
         upsertDispatchCheckpoint(deps.walPath, {
           checkpointKey: reshipCpKey, ...walScopeFields, weaverId: task.weaverId, weaverNo, targetOrderIds: [...targetOrderIds],
           ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
-          packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+          packageId: task.packageId,
+          ...(oldTrackingNo ? { previousTrackingNo: oldTrackingNo } : {}),
+          ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
           status: "pending_waybill_upload", trackingNos: [confirmedTrack],
           waybills: targetOrderIds.map((oid) => ({ externalOrderId: oid, trackingNo: confirmedTrack, ...(confirmedCarrier ? { carrierCode: confirmedCarrier } : {}) })),
           updatedAt: nowFn(),
