@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNotificationId, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNotificationId, asPackageId, asTrackingNo, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
 import {
   ALERT_OUTBOX_SCENE,
   alertOutboxDocId,
@@ -24,8 +24,10 @@ import {
   type SystemHealthReport,
 } from "../kit/resilience.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
+import { shipmentId } from "../kit/ids.ts";
 import { revokeMatchingActiveDeviceSessions } from "../services/adminSessionService.ts";
-import { reconcileStuckRefundingDocs } from "../services/buyerMall.ts";
+import { reconcileStuckRefundingDocs, sweepExpiredUnpaidOrders } from "../services/buyerMall.ts";
+import { sweepOverdueSelfShipAutoConfirm } from "../services/fulfillment/sweeps.ts";
 import { createHarness, mkOrder, mkPkg, mkRefund, seedDoc } from "./_helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -904,4 +906,58 @@ test("PR-01d adversarial regressions: direct cleanup drops stamped legacy CONFIG
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Issue #316: retryPendingRefundPickupCancels preserves equal-timestamp mp_wechat targets across pages and sweeps guard limit=NaN", async () => {
+  const h = createHarness();
+  const sameTs = h.now - 10 * MINUTE_MS;
+  for (const [idx, channel, aftersaleState] of [
+    ["1", "douyin_online", undefined],
+    ["2", "douyin_online", undefined],
+    ["3", "mp_wechat", "pending_review"],
+  ] as const) {
+    const oid = `ord_eq_${idx}`;
+    const pid = `pkg_eq_${idx}`;
+    await h.db.insert(COLLECTIONS.ORDERS, mkOrder(oid, { channel, status: "paid", createdAt: sameTs }));
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+      orderIds: [oid], channel, status: "ready_to_ship", ...(aftersaleState ? { aftersaleState } : {}), updatedAt: sameTs,
+    }));
+    await h.db.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId(pid), packageId: asPackageId(pid), fulfillMode: "kuaidi100_pickup",
+      status: "pickup_scheduled", kuaidi100TaskId: `task_eq_${idx}`, trackingNo: asTrackingNo(`TRK_EQ_${idx}`),
+      pickupRetryCount: 0, version: 1, updatedAt: sameTs,
+    });
+    if (channel === "mp_wechat") {
+      await h.db.insert(COLLECTIONS.REFUNDS, mkRefund(`ref_eq_${idx}`, oid, pid, {
+        channel: "mp_wechat", trigger: "buyer_in_making", status: "pending_review", createdAt: sameTs,
+      }));
+    }
+  }
+  const cancelledTasks: string[] = [];
+  await reconcileStuckRefundingDocs(h.db, h.ports.payment, h.now, {
+    limit: 2,
+    logisticsPort: {
+      ...h.ports.logistics,
+      async cancelPickup(taskId) { cancelledTasks.push(taskId); },
+    },
+  });
+  assert.deepEqual(cancelledTasks, ["task_eq_3"], "equal-timestamp mp_wechat refund pickup behind limit=2 other shipments must not be skipped");
+
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_nan_unpaid", { channel: "mp_wechat", status: "unpaid", createdAt: h.now - DAY_MS }));
+  const unpaidRes = await sweepExpiredUnpaidOrders(h.db, h.now, { limit: Number.NaN });
+  assert.equal(unpaidRes.closedOrders, 1, "sweepExpiredUnpaidOrders(limit=NaN) must fall back to default limit");
+
+  await h.db.seedBatch(async () => {
+    await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_nan_self", { channel: "mp_wechat", status: "paid", createdAt: h.now - 12 * DAY_MS }));
+    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_nan_self", {
+      orderIds: ["ord_nan_self"], channel: "mp_wechat", status: "shipped", shippedAt: h.now - 12 * DAY_MS, updatedAt: h.now - 12 * DAY_MS,
+    }));
+    await h.db.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_nan_self"), packageId: asPackageId("pkg_nan_self"), fulfillMode: "weaver_self_ship",
+      status: "in_transit", trackingNo: asTrackingNo("TRK_NAN_SELF"), pickupRetryCount: 0,
+      pickedUpAt: h.now - 12 * DAY_MS, version: 1, updatedAt: h.now - 12 * DAY_MS,
+    });
+  });
+  const selfRes = await sweepOverdueSelfShipAutoConfirm(h.db, h.now, { limit: Number.NaN });
+  assert.equal(selfRes.confirmedCount, 1, "sweepOverdueSelfShipAutoConfirm(limit=NaN) must fall back to default limit");
 });

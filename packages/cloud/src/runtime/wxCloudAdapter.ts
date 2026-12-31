@@ -68,7 +68,16 @@ function sanitizeForCloudWrite(value: unknown): unknown {
   return out;
 }
 const stripId = (doc: BaseDoc): Record<string, unknown> => { const s = sanitizeForCloudWrite(doc) as Record<string, unknown>; delete s._id; return s; };
-const errorText = (err: unknown): string => `${typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code ?? "") : ""} ${err instanceof Error ? err.message : String(err)}`;
+function errorText(err: unknown): string {
+  if (err && typeof err === "object") {
+    const rec = err as { code?: unknown; errCode?: unknown; message?: unknown; errMsg?: unknown };
+    const parts = [rec.code, rec.errCode, err instanceof Error ? err.message : rec.message, rec.errMsg]
+      .filter((v): v is string | number => (typeof v === "string" && v.length > 0) || typeof v === "number")
+      .map(String);
+    if (parts.length > 0) return parts.join(" ");
+  }
+  return String(err);
+}
 const isDocNotFoundError = (err: unknown): boolean => /not exist|does not exist|cannot find|not found|-502005|DOCUMENT_NOT_EXIST|DOCUMENT_NOT_FOUND/i.test(errorText(err));
 const isDuplicateKeyError = (err: unknown): boolean => !isDocNotFoundError(err) && /\b11000\b|\b23505\b|E11000|duplicate key|duplicate|already exists?|DOCUMENT_ALREADY_EXISTS|DATABASE_DOCUMENT_EXIST|-502001|unique constraint/i.test(errorText(err));
 function encodeTcbDoc(doc: Record<string, unknown>): Record<string, unknown> {

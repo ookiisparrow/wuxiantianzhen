@@ -12,6 +12,8 @@ import { type AscKeysetCursor, advanceAscKeysetCursor, confirmPackageSigned, isA
 const SELF_SHIP_AUTO_CONFIRM_MS = 10 * DAY_MS;
 const OVERDUE_MP_PICKUP_MS = 6 * HOUR_MS;
 const SWEEP_BATCH_LIMIT = 50;
+const safeLimit = (raw: number | undefined, fallback: number): number =>
+  typeof raw === "number" && Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : fallback;
 
 async function scanShipmentsByUpdatedAt<T>(
   db: DbAdapter,
@@ -61,7 +63,7 @@ export async function sweepOverdueSelfShipAutoConfirm(
   opts: { autoConfirmAfterMs?: number; limit?: number } = {},
 ): Promise<{ checkedCount: number; confirmedCount: number; skippedCount: number }> {
   const cutoff = nowUtcMs - (opts.autoConfirmAfterMs ?? SELF_SHIP_AUTO_CONFIRM_MS);
-  const targetLimit = Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT));
+  const targetLimit = safeLimit(opts.limit, SWEEP_BATCH_LIMIT);
   const { matched: eligible, checkedCount, skippedCount: initialSkipped } = await scanShipmentsByUpdatedAt(
     db,
     { fulfillMode: "weaver_self_ship", status: "in_transit" },
@@ -96,7 +98,7 @@ export async function sweepOverdueMpPickups(
     return { checkedCount: 0, reshippedCount: 0, escalatedCount: 0, skippedCount: 0 };
   }
   const cutoff = nowUtcMs - (opts.overdueMs ?? OVERDUE_MP_PICKUP_MS);
-  const targetLimit = Math.max(1, Math.trunc(opts.limit ?? SWEEP_BATCH_LIMIT));
+  const targetLimit = safeLimit(opts.limit, SWEEP_BATCH_LIMIT);
   const { matched: eligible, checkedCount, skippedCount: initialSkipped } = await scanShipmentsByUpdatedAt(
     db,
     { fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled" },
