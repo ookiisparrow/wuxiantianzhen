@@ -448,33 +448,44 @@ export async function runSteps01To09(ctx: RunnerContext): Promise<void> {
   ctx.setStep("7　在线寄件");
   const sealCstDate = new Date(ctx.sealedCloudUpdatedAtMs + 8 * 3600_000);
   const sealCstMins = sealCstDate.getUTCHours() * 60 + sealCstDate.getUTCMinutes();
-  const afterSameDayCutoff = sealCstMins > 15 * 60 + 25;
+  const outsideSameDayWindow = sealCstMins < 8 * 60 + 30 || sealCstMins > 15 * 60 + 25;
+  const outsideModeLabel = sealCstMins < 8 * 60 + 30 ? "single_weaver_before_0830_open" : "single_weaver_after_1525_cutoff";
+  const singleWeaverSel = `button[data-ship-weaver="${w1.userId}"]`;
   const step7Ui = await ctx.runAdminEgo<{ dispatchToast: string; modeUsed: string }>(`
     const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
     const page = task.page("p1");
     let modeUsed = "dispatch_all";
-    if (${JSON.stringify(afterSameDayCutoff)}) {
-      modeUsed = "single_weaver_after_1525_cutoff";
-      await openManualMenu(page);
-      const detailsAlreadyOpen = await page.evaluate(() => Boolean(document.querySelector("#manualMenuPopover details")?.hasAttribute("open")));
-      if (!detailsAlreadyOpen) {
-        await page.click("#manualMenuPopover details > summary");
-        await page.waitForSelector("#manualMenuPopover details[open] button[data-toggle-weavers]", { timeout: 5000 });
+    const weaverSel = ${JSON.stringify(singleWeaverSel)};
+    if (${JSON.stringify(outsideSameDayWindow)}) {
+      modeUsed = ${JSON.stringify(outsideModeLabel)};
+      const hasWeaverBtn = await page.evaluate((sel) => Boolean(document.querySelector(sel)), weaverSel);
+      if (!hasWeaverBtn) {
+        await openManualMenu(page);
+        const detailsAlreadyOpen = await page.evaluate(() => Boolean(document.querySelector("#manualMenuPopover details")?.hasAttribute("open")));
+        if (!detailsAlreadyOpen) {
+          await page.click("#manualMenuPopover details > summary");
+          await page.waitForSelector("#manualMenuPopover details[open] button[data-toggle-weavers]", { timeout: 5000 });
+        }
+        await page.click('#manualMenuPopover details[open] button[data-toggle-weavers]');
+        await page.waitForSelector(weaverSel, { timeout: 10000 });
       }
-      await page.click('#manualMenuPopover details[open] button[data-toggle-weavers]');
-      await page.waitForSelector(${JSON.stringify(`button[data-ship-weaver="${w1.userId}"]`)}, { timeout: 10000 });
-      await page.click(${JSON.stringify(`button[data-ship-weaver="${w1.userId}"]`)});
+      await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
+      await page.click(weaverSel);
     } else {
       await openManualMenu(page);
+      await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
       await page.click('#manualMenuPopover button[data-wave="dispatch_all"]');
     }
     await page.waitForTimeout(400);
     const hasConfirm = await page.evaluate(() => Boolean(document.querySelector("#confirmModal[open] #btnCfmOk")));
     if (hasConfirm) await page.click("#confirmModal[open] #btnCfmOk");
-    await page.waitForFunction(() => {
+    await page.waitForFunction(({ sel, isOutside }) => {
+      const toastShown = Boolean(document.querySelector("#toast.show"));
       const t = document.querySelector("#toastText")?.textContent || "";
-      return t.includes("发件波次完成") && t.includes("回读运单");
-    }, undefined, { timeout: 60000 });
+      if (!toastShown || !t.includes("发件波次完成") || !t.includes("回读运单")) return false;
+      if (isOutside) return t.includes("成功 1 人") && !document.querySelector(sel);
+      return true;
+    }, { sel: weaverSel, isOutside: ${JSON.stringify(outsideSameDayWindow)} }, { timeout: 60000 });
     const dispatchToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
     await page.waitForTimeout(400);
     await page.screenshot({ path: ${JSON.stringify(path.join(outDir, "12-step07-admin-dispatched.png"))} });
@@ -515,8 +526,8 @@ export async function runSteps01To09(ctx: RunnerContext): Promise<void> {
   ctx.markPassed({
     externalOrderId: extOrderId,
     step: "7　在线寄件",
-    entryAction: afterSameDayCutoff
-      ? "过 15:25 CST 截单后从运营台真实点击「手动执行->更多工具->按织女单发->单发」并确认"
+    entryAction: outsideSameDayWindow
+      ? "08:30–15:25 CST 常规窗口外从运营台真实点击「手动执行->更多工具->按织女单发->单发」并确认"
       : "运营台手动执行->现在发件(dispatch_all)并确认",
     expected: "抖店 1 次成功预约且 deliveryTime >= acceptedAt，运单 pickup_scheduled，包裹 ready_to_ship，双余额 0",
     actual: `dispatchToast="${step7Ui.dispatchToast}" (mode=${step7Ui.modeUsed})；运单 ${ctx.bookedTrackingNo}`,

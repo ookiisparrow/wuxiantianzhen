@@ -350,29 +350,40 @@ export async function runP1ReassignFulfillAndSettle(ctx: P1FulfillContext): Prom
   assert.equal(step6ReadyUi.readyBtnText, "现在发件（3）", `Expected 现在发件（3）, got "${step6ReadyUi.readyBtnText}"`);
 
   const sealCstDate = new Date(lastSealedAtMs + 8 * 3600_000);
-  const afterSameDayCutoff = sealCstDate.getUTCHours() * 60 + sealCstDate.getUTCMinutes() > 15 * 60 + 25;
-  if (afterSameDayCutoff) {
+  const sealCstMins = sealCstDate.getUTCHours() * 60 + sealCstDate.getUTCMinutes();
+  const outsideSameDayWindow = sealCstMins < 8 * 60 + 30 || sealCstMins > 15 * 60 + 25;
+  if (outsideSameDayWindow) {
     for (const br of branches) {
+      const weaverBtnSel = `button[data-ship-weaver="${br.fulfillWeaver.userId}"]`;
       await ctx.runAdminEgo<{ ok: boolean }>(`
         const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
         const page = task.page("p1");
+        const weaverSel = ${JSON.stringify(weaverBtnSel)};
         const preCnt = await page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/dispatch")).length);
-        await openManualMenu(page);
-        const detailsOpen = await page.evaluate(() => Boolean(document.querySelector("#manualMenuPopover details")?.hasAttribute("open")));
-        if (!detailsOpen) {
-          await page.click("#manualMenuPopover details > summary");
-          await page.waitForSelector("#manualMenuPopover details[open] button[data-toggle-weavers]", { timeout: 5000 });
+        const hasWeaverBtn = await page.evaluate((sel) => Boolean(document.querySelector(sel)), weaverSel);
+        if (!hasWeaverBtn) {
+          await openManualMenu(page);
+          const detailsOpen = await page.evaluate(() => Boolean(document.querySelector("#manualMenuPopover details")?.hasAttribute("open")));
+          if (!detailsOpen) {
+            await page.click("#manualMenuPopover details > summary");
+            await page.waitForSelector("#manualMenuPopover details[open] button[data-toggle-weavers]", { timeout: 5000 });
+          }
+          await page.click('#manualMenuPopover details[open] button[data-toggle-weavers]');
+          await page.waitForSelector(weaverSel, { timeout: 10000 });
         }
-        await page.click('#manualMenuPopover details[open] button[data-toggle-weavers]');
-        await page.waitForSelector(${JSON.stringify(`button[data-ship-weaver="${br.fulfillWeaver.userId}"]`)}, { timeout: 10000 });
-        await page.click(${JSON.stringify(`button[data-ship-weaver="${br.fulfillWeaver.userId}"]`)});
+        await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
+        await page.click(weaverSel);
         await page.waitForTimeout(400);
         const hasConfirm = await page.evaluate(() => Boolean(document.querySelector("#confirmModal[open] #btnCfmOk")));
         if (hasConfirm) await page.click("#confirmModal[open] #btnCfmOk");
-        await page.waitForFunction((pre) => {
+        await page.waitForFunction(({ pre, sel }) => {
           const entries = performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/dispatch"));
-          return entries.length > pre && Boolean(document.querySelector("#toast.show")) && (document.querySelector("#toastText")?.textContent || "").includes("发件波次完成");
-        }, preCnt, { timeout: 60000 });
+          const toastText = document.querySelector("#toastText")?.textContent || "";
+          return entries.length > pre
+            && !document.querySelector(sel)
+            && Boolean(document.querySelector("#toast.show"))
+            && toastText.includes("成功 1 人");
+        }, { pre: preCnt, sel: weaverSel }, { timeout: 60000 });
         await page.screenshot({ path: ${JSON.stringify(path.join(outDir, "12-step07-admin-dispatched.png"))} });
         fs.writeFileSync(OUT_FILE, JSON.stringify({ ok: true }), "utf8");
       `, 90_000);
@@ -383,13 +394,14 @@ export async function runP1ReassignFulfillAndSettle(ctx: P1FulfillContext): Prom
       const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
       const page = task.page("p1");
       await openManualMenu(page);
+      await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
       await page.click('#manualMenuPopover button[data-wave="dispatch_all"]');
       await page.waitForTimeout(400);
       const hasConfirm = await page.evaluate(() => Boolean(document.querySelector("#confirmModal[open] #btnCfmOk")));
       if (hasConfirm) await page.click("#confirmModal[open] #btnCfmOk");
       await page.waitForFunction(() => {
         const t = document.querySelector("#toastText")?.textContent || "";
-        return t.includes("发件波次完成") && t.includes("回读运单");
+        return Boolean(document.querySelector("#toast.show")) && t.includes("发件波次完成") && t.includes("回读运单");
       }, undefined, { timeout: 90000 });
       const dispatchToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
       await page.waitForTimeout(400);
@@ -399,9 +411,6 @@ export async function runP1ReassignFulfillAndSettle(ctx: P1FulfillContext): Prom
     screenshots.push("12-step07-admin-dispatched.png");
   }
 
-  const twinParcels7 = await fetchJson<{ code: number; data?: { list?: Array<{ trackNo: string; deliveryTime: number }> } }>(
-    `${twinOrigin}/shopuser/power/getPackageList?page=1&pageSize=100`,
-  );
   for (const br of branches) {
     const card = await waitForCondition(async () => {
       const c = await ctx.cloudInvoke<{ trackingNo?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: br.externalOrderId });
@@ -409,6 +418,11 @@ export async function runP1ReassignFulfillAndSettle(ctx: P1FulfillContext): Prom
     }, { timeoutMs: 15_000, pollMs: 300, label: `${br.key} waybill synced` });
     br.trackingNo = card.trackingNo ?? "";
     assert(br.trackingNo);
+  }
+  const twinParcels7 = await fetchJson<{ code: number; data?: { list?: Array<{ trackNo: string; deliveryTime: number }> } }>(
+    `${twinOrigin}/shopuser/power/getPackageList?page=1&pageSize=100`,
+  );
+  for (const br of branches) {
     const tp = twinParcels7.json.data?.list?.find((p) => p.trackNo === br.trackingNo);
     assert(tp, `${br.key}: missing parcel ${br.trackingNo} in Twin`);
     br.deliverySec = Number(tp.deliveryTime);
