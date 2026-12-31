@@ -464,6 +464,7 @@ export async function runP1ReassignAcceptance(opts: P1ReassignRunOptions): Promi
         const page = task.page("p1");
         const preCount = await page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/sync-orders")).length);
         await openManualMenu(page);
+        await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
         await page.click('#manualMenuPopover button[data-wave="sync_all"]');
         await page.waitForFunction((pre) => {
           const entries = performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/sync-orders"));
@@ -479,8 +480,10 @@ export async function runP1ReassignAcceptance(opts: P1ReassignRunOptions): Promi
 
     const lookupOrder = (extId: string, label: string) =>
       waitForCondition(async () => {
-        const c = await cloudInvoke<{ found: boolean; orderId?: string; packageId?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: extId });
-        return c.found && c.orderId && c.packageId ? { orderId: c.orderId, packageId: c.packageId } : null;
+        const c = await cloudInvoke<{ found: boolean; packageId?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: extId });
+        if (!c.found || !c.packageId) return null;
+        const ord = (readDbSnapshot(cloud!.dbFile).collections.orders ?? []).find((o) => o.externalOrderId === extId);
+        return typeof ord?._id === "string" ? { orderId: ord._id, packageId: c.packageId } : null;
       }, { timeoutMs: 15_000, pollMs: 300, label });
 
     writeRedactedJson(path.join(outDir, "00-doctor.json"), {

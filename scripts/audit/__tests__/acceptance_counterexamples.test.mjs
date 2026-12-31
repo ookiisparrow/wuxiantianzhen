@@ -463,7 +463,7 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
           ],
           photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved" })),
           bagStickers: specs.map((s) => ({ _id: `bs_${s.bag}`, code: s.bag, weaverId: s.w, status: "bound", boundPackageId: s.pkg })),
-          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "signed", labelVerified: true, shippingCostFen: 350 })),
+          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "signed", labelVerifiedAt: baseMs + 900, shippingCostFen: 350 })),
           users: [
             { _id: "usr_w_live_01", weaverNo: "WV-JZH-001", realName: "林织巧", bankCardLast4: "8821", creditScore: 120, completedOrderCount: 0 },
             { _id: "usr_r_orig", weaverNo: "ZJ26502", realName: "织乙", creditScore: 100, completedOrderCount: 0, consecutiveTimeouts: 0 },
@@ -583,6 +583,11 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
       if (accOrig) accOrig.yarnPoolBalanceFen = 400;
     });
     assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }), /yarnPoolBalanceFen must be 0/);
+
+    writeFixture((db) => {
+      delete db.collections.shipments[0].labelVerifiedAt;
+    });
+    assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }), /labelVerifiedAt must be positive timestamp/);
 
     const extraCardLeak = scanTextForPiiLeaks(`{"card":"${ADDITIONAL_TEST_CARDS[0]}"}`, "extra.json", [extCtrl]);
     assert.ok(extraCardLeak.some((l) => l.kind === "known_card"));

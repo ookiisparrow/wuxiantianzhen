@@ -96,7 +96,10 @@ function assertSingleFulfillmentAndLedger(params: {
   assert.equal(ships.length, 1, `${label}: expected 1 shipment, got ${ships.length}`);
   const shipDoc = ships[0];
   assert(shipDoc && shipDoc.trackingNo === branch.trackingNo, `${label}: trackingNo mismatch`);
-  assert.equal(shipDoc.labelVerified, true, `${label}: shipment.labelVerified must be true`);
+  assert(
+    typeof shipDoc.labelVerifiedAt === "number" && Number.isFinite(shipDoc.labelVerifiedAt) && shipDoc.labelVerifiedAt > 0,
+    `${label}: shipment.labelVerifiedAt must be positive timestamp`,
+  );
 
   assertExternalSignBackPropagated({
     pkgDoc,
