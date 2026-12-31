@@ -1,8 +1,8 @@
 import { fenToYuanText, readErrorCode, type WeaverPackageRaw } from "./cloud";
 import { DAY_MS, toCstDate } from "./sharedPrimitives";
 
-export const APP_VERSION = "1.1.0";
-export const APP_BUILD_DATE = "2026-12-27";
+export const APP_VERSION = "1.1.1";
+export const APP_BUILD_DATE = "2026-12-31";
 export const WEAVER_APP_VERSION_TEXT = `无限天真 · v${APP_VERSION}`;
 export const REVIEWER_ENTRY_TAP_WINDOW_MS = 1800;
 export const REVIEWER_ENTRY_REQUIRED_TAPS = 5;
