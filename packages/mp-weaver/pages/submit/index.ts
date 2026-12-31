@@ -63,6 +63,7 @@ createWeaverPage({
   data: {
     submitting: false, isLocalDev: false, packageId: "", channel: "mp_wechat" as "mp_wechat" | "douyin_online",
     status: "making", reviewMode: "required", step: "front" as SubmitStep, photoState: "waiting" as "waiting" | "approved" | "rejected",
+    photoManualCheck: false,
     subscribed: false, usePaperFallback: false, showManualBag: false, bagRefillRequested: false, manualTrackingOpen: false,
     showManualDouyinTrack: false, codeCopied: false, weaverShortCode: "", packageTitle: "手工挂件", bagShortDisplay: "待贴号",
     boundTrackingNo: "", trackingLast4: "", shipmentStatus: "", pickupCode: "", expectedPickupText: "", douyinSealEtaText: "", courierName: "", courierPhone: "",
@@ -158,6 +159,7 @@ createWeaverPage({
               labelVerified: Boolean(fmt?.labelVerified),
               status: fmt?.status || this.data.status,
               reviewMode: fmt?.reviewMode || this.data.reviewMode,
+              photoManualCheck: Boolean(fmt?.photoManualCheck),
             }
           : {}),
       };
@@ -403,7 +405,7 @@ createWeaverPage({
       this.setStep(nextStep, {
         status: nextStatus, ...(boundBagQrCode ? { bagStickerCode: boundBagQrCode, bagShortDisplay: shortBagTail(boundBagQrCode) } : {}),
         ...(resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
-        ...(expectedPickupText ? { expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const } : {}),
+        ...(expectedPickupText ? { expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const, photoManualCheck: Boolean(workRes?.duplicateFlagged) } : {}),
       });
     }, { startPatch: { shipWay }, fallbackErr: kind === "work" ? "提交失败，已保留照片请重试。" : "提交失败，请重试。" });
   },
@@ -447,4 +449,5 @@ createWeaverPage({
   },
 
   onOpenCourierHelp() { wx?.navigateTo?.({ url: `/pages/tickets/index?relatedId=${encodeURIComponent(this.data.packageId)}&kind=${encodeURIComponent("快递没上门")}` }); },
+  onOpenPhotoHelp() { wx?.navigateTo?.({ url: `/pages/tickets/index?relatedId=${encodeURIComponent(this.data.packageId)}&kind=${encodeURIComponent("其他问题")}` }); },
 }, { suppressPickerOnShow: true });

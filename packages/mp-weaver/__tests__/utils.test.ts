@@ -207,6 +207,22 @@ test("mp-weaver format: formatPackageForV10 computes multi-item sums, deduped sw
   assert.equal(mpPickup.statusText, "已约上门取件");
   assert.equal(mpUnsched.statusText, "待预约上门取件");
   assert.equal(pendingStock.statusText, "待交图入成品库");
+
+  const normalReview = formatMod.formatPackageForV10({
+    _id: "pkg_7",
+    channel: "douyin_online",
+    status: "photo_review",
+  });
+  const manualCheckReview = formatMod.formatPackageForV10({
+    _id: "pkg_8",
+    channel: "douyin_online",
+    status: "photo_review",
+    photoManualCheck: true,
+  });
+  assert.equal(normalReview.photoManualCheck, false);
+  assert.equal(normalReview.statusText, "照片查看中");
+  assert.equal(manualCheckReview.photoManualCheck, true);
+  assert.equal(manualCheckReview.statusText, "人工核对中");
 });
 
 test("mp-weaver format: syncWeaverTabBadges caps counts at 99+ and removes badges when zero", () => {

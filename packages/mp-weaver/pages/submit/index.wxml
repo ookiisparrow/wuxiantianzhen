@@ -69,14 +69,15 @@
     <block wx:else>
       <view class="center-col gap-20 flex-1 center-block">
         <view class="circle-ico brand-bg"><image class="ico-48" src="/assets/icons/clock-brand.png" mode="aspectFit" /></view>
-        <text class="v10-h1">照片已收到</text>
-        <text class="v10-lead">{{subscribed ? '一般 2 小时内看完并发微信通知你。' : '开启消息提醒后，看完照片第一时间微信通知你。'}}</text>
+        <text class="v10-h1">{{photoManualCheck ? '已转人工核对' : '照片已收到'}}</text>
+        <text class="v10-lead">{{photoManualCheck ? '这组照片正在人工核对中，核对结果会发微信通知你，请稍候。' : (subscribed ? '一般 2 小时内看完并发微信通知你。' : '开启消息提醒后，看完照片第一时间微信通知你。')}}</text>
         <text class="badge-pill ok" wx:if="{{subscribed}}">已开启消息提醒</text>
       </view>
       <view class="col-stack gap-16 shrink-0">
         <button wx:if="{{!subscribed}}" class="v10-cta wx-cta" bindtap="onSubscribeRemind"><image class="ico-36" src="/assets/icons/wx-bubble.png" mode="aspectFit" /><text>开启消息提醒</text></button>
         <button class="{{subscribed ? 'v10-cta' : 'v10-ghost'}}" bindtap="onRefreshPhotoStatus" disabled="{{submitting}}">{{submitting ? '正在查询...' : '刷新查看结果'}}</button>
         <button wx:if="{{subscribed}}" class="v10-ghost" bindtap="onFinishToWork">回到「干活」页</button>
+        <a11y-action wx:if="{{photoManualCheck}}" class-name="v10-link-btn full" label="等待较久？联系客服" bind:action="onOpenPhotoHelp"><text>等待较久？联系客服 ›</text></a11y-action>
       </view>
     </block>
   </block>

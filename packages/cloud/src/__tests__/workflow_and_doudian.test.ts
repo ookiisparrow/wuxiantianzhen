@@ -171,7 +171,7 @@ test("Ready-stock reuse -> awaiting_seal, <=12h voluntary release, 24h+6h stall 
   const subQ = await submitFinishedWork(db2, { packageId: qp1, weaverId: wMp._id, photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f2" }, imageHashes: ["hq1", "hq2"], nowUtcMs: t0 + 9000 });
   await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 9500 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   await sweepPhotoReviewSla(db2, t0 + 3 * HOUR_MS);
-  await adminArbitratePhotoReview(db2, { reviewId: subQ.reviewId!, adminUserId: "usr_admin", approve: false, nowUtcMs: t0 + 3 * HOUR_MS + 1000 });
+  await adminArbitratePhotoReview(db2, { reviewId: subQ.reviewId!, adminUserId: "usr_admin", approve: false, rejectReason: "超时仲裁退回重拍", nowUtcMs: t0 + 3 * HOUR_MS + 1000 });
   assert.equal((await db2.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(qp1)))?.queueSeq, 1);
   assert.equal((await db2.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(qp2)))?.queueSeq, 2);
 });

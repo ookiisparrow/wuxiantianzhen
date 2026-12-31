@@ -110,6 +110,7 @@ export interface WeaverSafeShipmentView extends WeaverShipmentPreviewView {
 
 export interface WeaverDashboardPackageView extends WeaverSafePackageBaseView {
   shipmentPreview?: WeaverShipmentPreviewView; offerExpireAt?: number;
+  photoManualCheck?: boolean;
   latestRejectPartTags?: string[]; latestRejectReason?: string;
 }
 

@@ -17,6 +17,7 @@ export interface WeaverSaveAddressInput {
 }
 export interface WeaverDashboardRawPackage {
   pkg: OrderPackageDoc; shipment?: ShipmentDoc; offerExpireAt?: number;
+  photoManualCheck?: boolean;
   latestRejectPartTags?: string[]; latestRejectReason?: string;
 }
 export interface WeaverDashboardRawData {
@@ -109,11 +110,12 @@ export async function loadWeaverDashboardData(
     packages = [...(await db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE } })), ...keptStockPkgs];
   }
   packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
-  const readyShipIds = packages.filter((p) => p.status === "ready_to_ship").map((p) => shipmentId(p._id)), offerIds = packages.filter((p) => p.status === "offered" && p.attemptCount > 0).map((p) => dispatchOfferId(p._id, p.attemptCount)), makingPkgIds = packages.filter((p) => p.status === "making").map((p) => p._id);
-  const [shipMap, offerMap, rejectedReviews, portfolioRev, trialRev, sampleWarehouse] = await Promise.all([
+  const readyShipIds = packages.filter((p) => p.status === "ready_to_ship").map((p) => shipmentId(p._id)), offerIds = packages.filter((p) => p.status === "offered" && p.attemptCount > 0).map((p) => dispatchOfferId(p._id, p.attemptCount)), makingPkgIds = packages.filter((p) => p.status === "making").map((p) => p._id), photoReviewPkgIds = packages.filter((p) => p.status === "photo_review").map((p) => p._id);
+  const [shipMap, offerMap, rejectedReviews, needsAdminReviews, portfolioRev, trialRev, sampleWarehouse] = await Promise.all([
     getManyByIds(db, COLLECTIONS.SHIPMENTS, readyShipIds),
     getManyByIds(db, COLLECTIONS.DISPATCH_OFFERS, offerIds),
     findWhereChunked(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", makingPkgIds, { scene: "shipment_qc", status: "rejected" }),
+    findWhereChunked(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", photoReviewPkgIds, { scene: "shipment_qc", status: "needs_admin" }),
     funnel && (funnel.portfolioReviewId || (funnel.stage === "apply_entry" && funnel.portfolioAttempts > 0)) ? db.get(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`)) : undefined,
     funnel?.trialReviewId ? db.get(COLLECTIONS.PHOTO_REVIEWS, funnel.trialReviewId) : undefined,
     funnel ? getDefaultSampleWarehouseAddress(db).catch((err: unknown) => {
@@ -123,6 +125,7 @@ export async function loadWeaverDashboardData(
   ]);
   const latestRejectByPkgId = new Map<string, Rev>();
   for (const rev of rejectedReviews) { const prev = latestRejectByPkgId.get(rev.targetId); if (!prev || (rev.decidedAt ?? rev.createdAt) > (prev.decidedAt ?? prev.createdAt)) latestRejectByPkgId.set(rev.targetId, rev); }
+  const manualCheckPkgIds = new Set<string>(needsAdminReviews.map((r) => r.targetId));
   const packagesForClient: WeaverDashboardRawPackage[] = packages.map((p) => {
     const shipment = p.status === "ready_to_ship" ? shipMap.get(shipmentId(p._id)) : undefined;
     const off = p.status === "offered" && p.attemptCount > 0 ? offerMap.get(dispatchOfferId(p._id, p.attemptCount)) : undefined;
@@ -131,6 +134,7 @@ export async function loadWeaverDashboardData(
       pkg: p,
       ...(shipment ? { shipment } : {}),
       ...(off ? { offerExpireAt: off.expireAt } : {}),
+      ...(p.status === "photo_review" && manualCheckPkgIds.has(p._id) ? { photoManualCheck: true } : {}),
       ...(rej?.rejectPartTags?.length ? { latestRejectPartTags: rej.rejectPartTags } : {}),
       ...(rej?.rejectReason ? { latestRejectReason: rej.rejectReason } : {}),
     };

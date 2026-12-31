@@ -335,6 +335,7 @@ export async function adminArbitratePhotoReview(
   const nextStatus: PhotoReviewDoc["status"] = params.approve ? "approved" : "rejected";
   const cleanRejectTags = !params.approve && Array.isArray(params.rejectPartTags) ? [...new Set(params.rejectPartTags.map((t) => String(t ?? "").trim()).filter(Boolean))] : undefined;
   const cleanRejectReason = !params.approve ? params.rejectReason?.trim() || (cleanRejectTags?.length ? cleanRejectTags.join("、") : undefined) : undefined;
+  if (!params.approve && !cleanRejectReason) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退回重拍须填写具体原因或勾选问题部位");
   const compactWeaverId = await db.transaction(async (tx) => {
     await transitionPhotoReviewTx(tx, rev, nextStatus, {
       finalDecisionBy: params.adminUserId, decidedAt: now, ...(cleanRejectTags?.length ? { rejectPartTags: cleanRejectTags } : {}), ...(cleanRejectReason ? { rejectReason: cleanRejectReason } : {}),
