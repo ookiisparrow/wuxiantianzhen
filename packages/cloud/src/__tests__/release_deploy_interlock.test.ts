@@ -345,6 +345,66 @@ process.stdout.write("{}");
   }
 });
 
+test("ensure-indexes --apply skips already-existing indexes from DescribeTable and drops superseded strict-prefix indexes without hitting 20-index overrun", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-idx-20cap-"));
+  try {
+    const logPath = path.join(tmp, "tcb-calls.jsonl");
+    const fakeTcb = path.join(tmp, "fake-tcb");
+    fs.writeFileSync(
+      fakeTcb,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const action = args[2];
+const bodyIdx = args.indexOf("--body");
+const payload = bodyIdx >= 0 ? JSON.parse(args[bodyIdx + 1]) : {};
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ action, payload }) + "\\n");
+if (action === "DescribeTable" && payload.TableName === "orderPackages") {
+  process.stdout.write("CloudBase CLI 3.9.5\\n✔ 调用成功\\n" + JSON.stringify({
+    IndexNum: 20,
+    Indexes: [
+      { Name: "_id_", Keys: [{ Name: "_id", Direction: "1" }] },
+      { Name: "_openid_1", Keys: [{ Name: "_openid", Direction: "1" }] },
+      { Name: "idx_status_dispatchableAt", Keys: [{ Name: "status", Direction: "1" }, { Name: "dispatchableAt", Direction: "1" }] },
+      { Name: "idx_status_dispatchableAt__id", Keys: [{ Name: "status", Direction: "1" }, { Name: "dispatchableAt", Direction: "1" }, { Name: "_id", Direction: "1" }] },
+      { Name: "idx_aftersaleState_updatedAt", Keys: [{ Name: "aftersaleState", Direction: "1" }, { Name: "updatedAt", Direction: "-1" }] },
+      { Name: "idx_channel_mergeKey_status", Keys: [{ Name: "channel", Direction: "1" }, { Name: "mergeKey", Direction: "1" }, { Name: "status", Direction: "1" }] },
+    ],
+  }));
+  process.exit(0);
+}
+process.stdout.write("{}");
+`,
+      { mode: 0o755 },
+    );
+    const res = spawnSync(process.execPath, [ENSURE_INDEXES_SCRIPT, "--apply", "--no-sparse-unique", "--env-id", "test-env-123"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      env: { ...process.env, WXTZ_TCB_BIN: fakeTcb },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout) as { ok: boolean; droppedIndexes: number; droppedSupersededIndexes: string[]; existingIndexes: number };
+    assert.equal(out.ok, true);
+    assert.ok(out.droppedSupersededIndexes.includes("orderPackages.idx_status_dispatchableAt"), "must pre-drop already-superseded prefix");
+    assert.ok(out.droppedSupersededIndexes.includes("orderPackages.idx_aftersaleState_updatedAt"), "must post-drop newly-superseded prefix");
+    assert.ok(out.existingIndexes >= 2, "must skip already-existing indexes from DescribeTable");
+
+    const calls = fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l) as {
+      action: string;
+      payload: { TableName?: string; CreateIndexes?: Array<{ IndexName?: string }>; DropIndexes?: Array<{ IndexName?: string }> };
+    });
+    const opCalls = calls.filter((c) => c.action === "UpdateTable" && c.payload.TableName === "orderPackages");
+    const preDropIdx = opCalls.findIndex((c) => c.payload.DropIndexes?.[0]?.IndexName === "idx_status_dispatchableAt");
+    const createAftersaleIdIdx = opCalls.findIndex((c) => c.payload.CreateIndexes?.[0]?.IndexName === "idx_aftersaleState_updatedAt__id");
+    const postDropIdx = opCalls.findIndex((c) => c.payload.DropIndexes?.[0]?.IndexName === "idx_aftersaleState_updatedAt");
+    assert.ok(preDropIdx >= 0 && createAftersaleIdIdx > preDropIdx && postDropIdx > createAftersaleIdIdx, "must drop already-superseded before create and drop newly-superseded after create");
+    assert.equal(opCalls.some((c) => c.payload.CreateIndexes?.[0]?.IndexName === "idx_channel_mergeKey_status"), false, "must not re-create already-live index");
+    assert.equal(opCalls.some((c) => c.payload.DropIndexes?.[0]?.IndexName === "_openid_1"), false, "must never drop system _openid_1");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("release-deploy interlock blocks each failing gate before any tcb execution", async () => {
   const { releaseMod } = await loadModules();
   const daytime = Date.parse("2026-12-28T14:00:00+08:00");

@@ -24,5 +24,7 @@ export function applyIndexesToCloudBase(opts: {
   existingTables: number;
   createdIndexes: number;
   existingIndexes: number;
+  droppedIndexes: number;
+  droppedSupersededIndexes: string[];
   degradedSparseUniqueIndexes: string[];
 };

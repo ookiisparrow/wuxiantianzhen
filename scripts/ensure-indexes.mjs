@@ -7,7 +7,30 @@ import { parseArgs } from "node:util";
 import { ALL_COLLECTION_NAMES, CLOUD_INDEX_SPEC } from "@wxtz/shared";
 
 export { CLOUD_INDEX_SPEC };
-export const CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION = 19;
+export const CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION = 18;
+const SYSTEM_INDEX_NAMES = new Set(["_id_", "_openid_1"]);
+const keysTuple = (keys) => keys.map((k) => `${k.field}:${String(k.direction)}`).join(",");
+const isStrictPrefixKeys = (prefixKeys, superKeys) =>
+  prefixKeys.length > 0 && prefixKeys.length < superKeys.length
+  && prefixKeys.every((k, i) => k.field === superKeys[i].field && String(k.direction) === String(superKeys[i].direction));
+
+function parseDescribeTableIndexes(rawOut) {
+  const text = String(rawOut ?? "");
+  const brace = text.indexOf("{");
+  if (brace < 0) return [];
+  try {
+    const parsed = JSON.parse(text.slice(brace));
+    if (!Array.isArray(parsed?.Indexes)) return [];
+    return parsed.Indexes
+      .filter((idx) => idx && typeof idx.Name === "string" && Array.isArray(idx.Keys))
+      .map((idx) => ({
+        name: idx.Name,
+        keys: idx.Keys.map((k) => ({ field: String(k.Name ?? ""), direction: String(k.Direction ?? "1") })),
+      }));
+  } catch {
+    return [];
+  }
+}
 
 export function validateIndexSpec(specMap = CLOUD_INDEX_SPEC) {
   const expected = new Set(Array.from(ALL_COLLECTION_NAMES, String));
@@ -19,7 +42,7 @@ export function validateIndexSpec(specMap = CLOUD_INDEX_SPEC) {
   let totalIndexes = 0;
   for (const [col, indexes] of Object.entries(specMap)) {
     if (indexes.length > CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION) {
-      throw new Error(`Collection ${col} declares ${indexes.length} custom indexes (max ${CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION}; CloudBase limit is 20 including _id_)`);
+      throw new Error(`Collection ${col} declares ${indexes.length} custom indexes (max ${CLOUDBASE_MAX_CUSTOM_INDEXES_PER_COLLECTION}; CloudBase limit is 20 including _id_ and _openid_1)`);
     }
     const seen = new Set();
     const seenTuples = new Map();
@@ -53,8 +76,9 @@ export function applyIndexesToCloudBase(opts) {
   if (!envId) throw new Error("Missing --env-id <envId>");
   const tcbBin = opts.tcbBin || process.env.WXTZ_TCB_BIN || "tcb";
   const summary = validateIndexSpec();
-  let createdTables = 0, existingTables = 0, createdIndexes = 0, existingIndexes = 0;
+  let createdTables = 0, existingTables = 0, createdIndexes = 0, existingIndexes = 0, droppedIndexes = 0;
   const degradedSparseUniqueIndexes = [];
+  const droppedSupersededIndexes = [];
 
   const callTcb = (action, body) => {
     try {
@@ -73,7 +97,38 @@ export function applyIndexesToCloudBase(opts) {
     else if (isTableExistsErr(cr.out)) existingTables++;
     else throw new Error(`CreateTable(${tableName}) failed: ${cr.out}`);
 
+    const dr = callTcb("DescribeTable", { EnvId: envId, TableName: tableName });
+    const liveIndexes = dr.ok ? parseDescribeTableIndexes(dr.out) : [];
+    const declaredNames = new Set(indexes.map((s) => s.name));
+    const declaredTuples = new Set(indexes.map((s) => keysTuple(s.keys)));
+
+    const dropSupersededPrefixes = () => {
+      for (let i = liveIndexes.length - 1; i >= 0; i--) {
+        const cand = liveIndexes[i];
+        if (SYSTEM_INDEX_NAMES.has(cand.name) || declaredNames.has(cand.name) || declaredTuples.has(keysTuple(cand.keys))) continue;
+        const hasLiveSuperset = liveIndexes.some((other) => other.name !== cand.name && isStrictPrefixKeys(cand.keys, other.keys));
+        if (!hasLiveSuperset) continue;
+        const dropRes = callTcb("UpdateTable", {
+          EnvId: envId, TableName: tableName,
+          DropIndexes: [{ IndexName: cand.name }],
+        });
+        if (!dropRes.ok && !NOT_EXIST_RE.test(dropRes.out)) {
+          throw new Error(`UpdateTable(${tableName}.drop:${cand.name}) failed: ${dropRes.out}`);
+        }
+        droppedIndexes++;
+        droppedSupersededIndexes.push(`${tableName}.${cand.name}`);
+        liveIndexes.splice(i, 1);
+      }
+    };
+
+    dropSupersededPrefixes();
+
     for (const spec of indexes) {
+      const specTuple = keysTuple(spec.keys);
+      if (liveIndexes.some((li) => li.name === spec.name || keysTuple(li.keys) === specTuple)) {
+        existingIndexes++;
+        continue;
+      }
       const isSparseUnique = Boolean(spec.unique && spec.sparse);
       // CloudBase UpdateTable (MgoKeySchema) has no Sparse option; sending MgoIsUnique:true
       // on nullable sparse fields causes IndexOptionsConflict or E11000 duplicate-null collisions.
@@ -85,10 +140,17 @@ export function applyIndexesToCloudBase(opts) {
         EnvId: envId, TableName: tableName,
         CreateIndexes: [{ IndexName: spec.name, MgoKeySchema: { MgoIsUnique: isUnique, MgoIndexKeys: spec.keys.map((k) => ({ Name: k.field, Direction: String(k.direction) })) } }],
       });
-      if (ir.ok) createdIndexes++;
-      else if (isIndexExistsErr(ir.out)) existingIndexes++;
-      else throw new Error(`UpdateTable(${tableName}.${spec.name}) failed: ${ir.out}`);
+      if (ir.ok) {
+        createdIndexes++;
+        liveIndexes.push({ name: spec.name, keys: spec.keys.map((k) => ({ field: k.field, direction: String(k.direction) })) });
+      } else if (isIndexExistsErr(ir.out)) {
+        existingIndexes++;
+      } else {
+        throw new Error(`UpdateTable(${tableName}.${spec.name}) failed: ${ir.out}`);
+      }
     }
+
+    dropSupersededPrefixes();
   }
   if (degradedSparseUniqueIndexes.length) {
     const reason = includeSparseUnique
@@ -96,7 +158,7 @@ export function applyIndexesToCloudBase(opts) {
       : "--no-sparse-unique";
     console.warn(`[ensure-indexes] WARN: sparse+unique degraded to non-unique (${reason}): ${degradedSparseUniqueIndexes.join(", ")}.`);
   }
-  return { ok: true, envId, collectionCount: summary.collectionCount, totalIndexes: summary.totalIndexes, createdTables, existingTables, createdIndexes, existingIndexes, degradedSparseUniqueIndexes };
+  return { ok: true, envId, collectionCount: summary.collectionCount, totalIndexes: summary.totalIndexes, createdTables, existingTables, createdIndexes, existingIndexes, droppedIndexes, droppedSupersededIndexes, degradedSparseUniqueIndexes };
 }
 
 // buildIndexPlan reports declared CLOUD_INDEX_SPEC intent (assuming Sparse:true support);

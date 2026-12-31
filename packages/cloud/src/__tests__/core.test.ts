@@ -306,7 +306,7 @@ test("InMemoryDb OCC guard, batch helpers, single-pass reconcileAllWeaverAccount
         keys: [{ field: `f_${i}`, direction: 1 as const }],
       })),
     }),
-    /CloudBase limit is 20 including _id_/,
+    /CloudBase limit is 20 including _id_ and _openid_1/,
   );
   const bundle = buildCloudArtifact();
   assert.ok(bundle.ok && bundle.collections === 30 && bundle.totalBytes < 1.5 * 1024 * 1024 && bundle.coldStartMs < 150);
