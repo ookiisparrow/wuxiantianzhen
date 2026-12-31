@@ -62,11 +62,12 @@ const projectPkgItem = (it: PackageItemSnapshot): WeaverSafePackageItemView => {
   const customSpec = pickOrNull(it.customSpec, "text yarnCode customCraftBonusFen");
   return { ...pick(it, "skuCode skuName qty standardMin craftFeeFen saleType"), yarnBomSnapshot: pickList(it.yarnBomSnapshot, "yarnCode consumedG"), ...(customSpec ? { customSpec } : {}) };
 };
-const projectDashPkg = ({ pkg, shipment, offerExpireAt, latestRejectPartTags, latestRejectReason }: weaverPortal.WeaverDashboardRawPackage): WeaverDashboardPackageView => ({
+const projectDashPkg = ({ pkg, shipment, offerExpireAt, photoManualCheck, latestRejectPartTags, latestRejectReason }: weaverPortal.WeaverDashboardRawPackage): WeaverDashboardPackageView => ({
   ...pick(pkg, PKG_BASE_SPEC),
   itemsSnapshot: mapObjects(pkg.itemsSnapshot, projectPkgItem),
   ...(shipment ? { shipmentPreview: pick(shipment, SHIP_PREVIEW_SPEC) } : {}),
   ...(offerExpireAt !== undefined ? { offerExpireAt } : {}),
+  ...(photoManualCheck ? { photoManualCheck: true } : {}),
   ...(latestRejectPartTags?.length ? { latestRejectPartTags: pickStrArr(latestRejectPartTags) } : {}),
   ...(latestRejectReason !== undefined ? { latestRejectReason } : {}),
 });
