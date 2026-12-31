@@ -258,7 +258,7 @@ export function validateP1ReworkArtifacts(params: {
   assert.equal(ctrlRev._id, control.initialReviewId, "control: reviewId mismatch");
   assert.equal(ctrlRev.status, "approved", `control: expected approved, got ${String(ctrlRev.status)}`);
   assert.notEqual(ctrlRev.duplicateFlag, true, "control: expected duplicateFlag !== true");
-  assert.equal(ctrlRev.finalDecisionBy, "rev_rev_01", `control: expected finalDecisionBy=rev_rev_01, got ${String(ctrlRev.finalDecisionBy)}`);
+  assert.equal(ctrlRev.finalDecisionBy, "revacc_rev_01", `control: expected finalDecisionBy=revacc_rev_01, got ${String(ctrlRev.finalDecisionBy)}`);
   const ctrlDecs = allDecisions.filter((d) => d.reviewId === ctrlRev._id);
   assert.equal(ctrlDecs.length, 1, `control: expected 1 reviewDecision, got ${ctrlDecs.length}`);
   checksPassed.push("p1_02_normal_control_single_blind_qc");
@@ -270,7 +270,7 @@ export function validateP1ReworkArtifacts(params: {
   assert(rewRev1 && rewRev2, "rejectReworkBranch: missing initialReviewId or reworkReviewId in photoReviews");
   assert.equal(rewRev1.status, "rejected", `rejectReworkBranch: rev1 expected rejected, got ${String(rewRev1.status)}`);
   assert.equal(rewRev1.verdict, "reject", `rejectReworkBranch: rev1 expected verdict=reject, got ${String(rewRev1.verdict)}`);
-  assert.equal(rewRev1.finalDecisionBy, "rev_rev_01", `rejectReworkBranch: rev1 expected blind reviewer rev_rev_01`);
+  assert.equal(rewRev1.finalDecisionBy, "revacc_rev_01", `rejectReworkBranch: rev1 expected blind reviewer revacc_rev_01`);
   const rew1Tags = toStringList(rewRev1.rejectPartTags);
   assert(rew1Tags.length >= 1, "rejectReworkBranch: rev1 must record >= 1 rejectPartTags");
   assert(typeof rewRev1.rejectReason === "string" && rewRev1.rejectReason.trim().length > 0, "rejectReworkBranch: rev1 missing non-empty rejectReason");
@@ -320,7 +320,7 @@ export function validateP1ReworkArtifacts(params: {
   assert.equal(dup1Decs.length, 0, `duplicatePhotoBranch: rev1 (needs_admin) must have 0 blind reviewDecisions, got ${dup1Decs.length}`);
   const dup1Decider = String(dupRev1.finalDecisionBy ?? "");
   assert(
-    dup1Decider.length > 0 && !dup1Decider.startsWith("rev_"),
+    dup1Decider.length > 0 && !dup1Decider.startsWith("rev_") && !dup1Decider.startsWith("revacc_"),
     `duplicatePhotoBranch: rev1 must be arbitrated by admin operator, got "${dup1Decider}"`,
   );
   assert(typeof dupRev1.rejectReason === "string" && dupRev1.rejectReason.trim().length > 0, "duplicatePhotoBranch: rev1 missing non-empty rejectReason");
@@ -339,7 +339,7 @@ export function validateP1ReworkArtifacts(params: {
   assertDisjointStrings(toStringList(dupRev1.photoFileIds), toStringList(dupRev2.photoFileIds), "duplicatePhotoBranch.photoFileIds");
   const dup2Decs = allDecisions.filter((d) => d.reviewId === dupRev2._id);
   assert.equal(dup2Decs.length, 1, `duplicatePhotoBranch: rev2 expected 1 blind reviewDecision, got ${dup2Decs.length}`);
-  assert.equal(dupRev2.finalDecisionBy, "rev_rev_01", "duplicatePhotoBranch: rev2 must be approved by blind reviewer rev_rev_01");
+  assert.equal(dupRev2.finalDecisionBy, "revacc_rev_01", "duplicatePhotoBranch: rev2 must be approved by blind reviewer revacc_rev_01");
 
   const dupChecks = isRecord(summary.duplicateChecks) ? summary.duplicateChecks : {};
   assert.equal(dupChecks.blindQueueExcludedNeedsAdmin, true, "duplicatePhotoBranch: blindQueueExcludedNeedsAdmin must be true");

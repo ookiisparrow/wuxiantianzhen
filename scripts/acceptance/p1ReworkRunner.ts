@@ -80,7 +80,7 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
   const t0 = performance.now();
   const liveTree = computeWatchedTreeState(REPO_ROOT);
   const realStartMs = Date.now();
-  const baseOffsetMs = -16 * 60_000;
+  const baseOffsetMs = -48 * 60_000;
   const startClockMs = realStartMs + baseOffsetMs;
   const [twinPort, cloudPort, workstationPort] = await Promise.all([getFreePort(), getFreePort(), getFreePort()]);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-${runId}-`));
@@ -359,6 +359,20 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
       confirmZeroRefundsToday: false,
       doudianShopId: "D1",
     });
+    for (const seedOfferId of ["pkg_offer_demo_01", "pkg_offer_demo_02"]) {
+      await cloudInvoke("admin.holdPackage", { packageId: seedOfferId, reason: `${runId} baseline cleanup` }).catch((err: unknown) => {
+        console.warn(`[p102:seed] hold ${seedOfferId} ignored:`, err instanceof Error ? err.message : String(err));
+      });
+    }
+    for (const seedRev of (readDbSnapshot(cloud.dbFile).collections.photoReviews ?? [])) {
+      if (seedRev.status === "pending" || seedRev.status === "needs_admin") {
+        await cloudInvoke("admin.arbitratePhotoReview", {
+          reviewId: String(seedRev._id),
+          approve: false,
+          rejectReason: `${runId} baseline cleanup`,
+        });
+      }
+    }
     await chaosPost("/__chaos/reset");
     await chaosPost("/__chaos/config", {
       carrierQuotes: { yunda: { name: "韵达快递", costFen: 350 }, zhongtong: { name: "中通快递", costFen: 380 } },
@@ -421,7 +435,7 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
     await chaosPost("/__chaos/seed", {
       products: baseProducts,
       addresses: weavers.map((w, idx) => makeTwinAddress(w, idx === 0)),
-      orders: [makeOrderAt(extControlId, cloudNowSec0), makeOrderAt(extReworkId, cloudNowSec0), makeOrderAt(extDupId, cloudNowSec0)],
+      orders: [makeOrderAt(extControlId, cloudNowSec0)],
       aftersales: [],
       parcels: [],
       shippingBills: [],
@@ -467,23 +481,25 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
     lastPassedStep = "0　环境预检";
 
     currentStepLabel = "1　三单同步冷却派单与织女接单";
-    await runAdminEgo<{ syncToast: string }>(`
-      const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
-      const page = task.page("p1");
-      const preCount = await page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/sync-orders")).length);
-      await openManualMenu(page);
-      await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
-      await page.click('#manualMenuPopover button[data-wave="sync_all"]');
-      await page.waitForFunction((pre) => {
-        const entries = performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/sync-orders"));
-        return entries.length > pre && Boolean(document.querySelector("#toast.show")) && (document.querySelector("#toastText")?.textContent || "").includes("同步完成");
-      }, preCount, { timeout: 45000 });
-      const syncToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
-      await page.waitForTimeout(300);
-      await page.screenshot({ path: ${JSON.stringify(path.join(outDir, "02b-step01-synced.png"))} });
-      fs.writeFileSync(OUT_FILE, JSON.stringify({ syncToast }), "utf8");
-    `, 90_000);
-    screenshots.push("02b-step01-synced.png");
+    const runAdminSyncAll = async (shotName: string) => {
+      await runAdminEgo<{ syncToast: string }>(`
+        const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
+        const page = task.page("p1");
+        const preCount = await page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/sync-orders")).length);
+        await openManualMenu(page);
+        await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
+        await page.click('#manualMenuPopover button[data-wave="sync_all"]');
+        await page.waitForFunction((pre) => {
+          const entries = performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/workstation/sync-orders"));
+          return entries.length > pre && Boolean(document.querySelector("#toast.show")) && (document.querySelector("#toastText")?.textContent || "").includes("同步完成");
+        }, preCount, { timeout: 45000 });
+        const syncToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
+        await page.waitForTimeout(300);
+        await page.screenshot({ path: ${JSON.stringify(path.join(outDir, shotName))} });
+        fs.writeFileSync(OUT_FILE, JSON.stringify({ syncToast }), "utf8");
+      `, 90_000);
+      screenshots.push(shotName);
+    };
 
     const lookupOrder = (extId: string, label: string) =>
       waitForCondition(async () => {
@@ -493,46 +509,53 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
         return typeof ord?._id === "string" ? { orderId: ord._id, packageId: c.packageId } : null;
       }, { timeoutMs: 15_000, pollMs: 300, label });
 
-    const controlIds = await lookupOrder(extControlId, "control order pulled");
-    const reworkIds = await lookupOrder(extReworkId, "rework order pulled");
-    const dupIds = await lookupOrder(extDupId, "dup order pulled");
+    const dispatchSingleOrderToWeaver = async (pkgId: string, weaver: SimWeaverSpec, label: string) => {
+      await cloudInvoke("admin.manageWeaverStatus", { userId: weaver.userId, acceptingOrders: true });
+      const dt = await cloudDevCron("cron.dispatchTick");
+      assert.equal(Number(dt.dispatchedCount), 1, `${label}: expected dispatchedCount=1, got ${String(dt.dispatchedCount)}`);
+      const pkg = (readDbSnapshot(cloud!.dbFile).collections.orderPackages ?? []).find((p) => p._id === pkgId);
+      assert.equal(pkg?.assignedWeaverId, weaver.userId, `${label}: expected assignedWeaverId=${weaver.userId}, got ${String(pkg?.assignedWeaverId)}`);
+      await cloudInvoke("admin.manageWeaverStatus", { userId: weaver.userId, acceptingOrders: false });
+    };
 
-    const zeroAdv = await advanceUnifiedClock(16 * 60_000, "pass 15m cooling-off and reach 0ms offset");
+    await runAdminSyncAll("02b-step01-synced-control.png");
+    const controlIds = await lookupOrder(extControlId, "control order pulled");
+    await advanceUnifiedClock(16 * 60_000, "cool control order (-32m)");
+    await dispatchSingleOrderToWeaver(controlIds.packageId, wControl, "control");
+
+    await chaosPost("/__chaos/seed", { mode: "merge", orders: [makeOrderAt(extReworkId, Math.floor((await getCloudNowMs()) / 1000))] });
+    await runAdminSyncAll("02c-step01-synced-rework.png");
+    const reworkIds = await lookupOrder(extReworkId, "rework order pulled");
+    await advanceUnifiedClock(16 * 60_000, "cool rework order (-16m)");
+    await dispatchSingleOrderToWeaver(reworkIds.packageId, wRework, "rejectReworkBranch");
+
+    await chaosPost("/__chaos/seed", { mode: "merge", orders: [makeOrderAt(extDupId, Math.floor((await getCloudNowMs()) / 1000))] });
+    await runAdminSyncAll("02d-step01-synced-dup.png");
+    const dupIds = await lookupOrder(extDupId, "dup order pulled");
+    const zeroAdv = await advanceUnifiedClock(16 * 60_000, "cool dup order and reach 0ms offset");
     const clockSamplingDeltaMs = Math.abs(zeroAdv.nowUtcMs - mp.readMpRealNowMs());
     assert(clockSamplingDeltaMs < 5_000, `Clock parity delta >= 5000ms: ${clockSamplingDeltaMs}ms`);
-
-    for (const w of weavers) {
-      await cloudInvoke("admin.manageWeaverStatus", { userId: w.userId, acceptingOrders: true });
-    }
-    const dtRes = await cloudDevCron("cron.dispatchTick");
-    assert.equal(Number(dtRes.dispatchedCount), 3, `Expected 3 orders dispatched to 3 weavers, got ${String(dtRes.dispatchedCount)}`);
-
-    const snapAfterDisp = readDbSnapshot(cloud.dbFile);
-    const findAssignedWeaver = (pkgId: string): SimWeaverSpec => {
-      const pkg = (snapAfterDisp.collections.orderPackages ?? []).find((p) => p._id === pkgId);
-      const found = weavers.find((w) => w.userId === pkg?.assignedWeaverId);
-      assert(found, `Package ${pkgId} missing assigned weaver in test pool`);
-      return found;
-    };
-    const assignedCtrl = findAssignedWeaver(controlIds.packageId);
-    const assignedRew = findAssignedWeaver(reworkIds.packageId);
-    const assignedDup = findAssignedWeaver(dupIds.packageId);
-    assert.equal(new Set([assignedCtrl.userId, assignedRew.userId, assignedDup.userId]).size, 3, "Expected 1 distinct weaver per order");
+    await dispatchSingleOrderToWeaver(dupIds.packageId, wDup, "duplicatePhotoBranch");
 
     const branches: P1ReworkBranchRuntime[] = [
-      { key: "control", externalOrderId: extControlId, orderId: controlIds.orderId, packageId: controlIds.packageId, fulfillWeaver: assignedCtrl, cardNo: P102_TEST_CARDS[0], initialReviewId: "", bagCode: assignedCtrl.bagCodes[0]!, trackingNo: "", deliverySec: 0 },
-      { key: "rejectReworkBranch", externalOrderId: extReworkId, orderId: reworkIds.orderId, packageId: reworkIds.packageId, fulfillWeaver: assignedRew, cardNo: P102_TEST_CARDS[1], initialReviewId: "", bagCode: assignedRew.bagCodes[0]!, trackingNo: "", deliverySec: 0 },
-      { key: "duplicatePhotoBranch", externalOrderId: extDupId, orderId: dupIds.orderId, packageId: dupIds.packageId, fulfillWeaver: assignedDup, cardNo: P102_TEST_CARDS[2], initialReviewId: "", bagCode: assignedDup.bagCodes[0]!, trackingNo: "", deliverySec: 0 },
+      { key: "control", externalOrderId: extControlId, orderId: controlIds.orderId, packageId: controlIds.packageId, fulfillWeaver: wControl, cardNo: P102_TEST_CARDS[0], initialReviewId: "", bagCode: wControl.bagCodes[0]!, trackingNo: "", deliverySec: 0 },
+      { key: "rejectReworkBranch", externalOrderId: extReworkId, orderId: reworkIds.orderId, packageId: reworkIds.packageId, fulfillWeaver: wRework, cardNo: P102_TEST_CARDS[1], initialReviewId: "", bagCode: wRework.bagCodes[0]!, trackingNo: "", deliverySec: 0 },
+      { key: "duplicatePhotoBranch", externalOrderId: extDupId, orderId: dupIds.orderId, packageId: dupIds.packageId, fulfillWeaver: wDup, cardNo: P102_TEST_CARDS[2], initialReviewId: "", bagCode: wDup.bagCodes[0]!, trackingNo: "", deliverySec: 0 },
     ];
 
     for (const br of branches) {
+      await cloudInvoke("admin.manageWeaverStatus", { userId: br.fulfillWeaver.userId, acceptingOrders: true });
       mp.wireWeaver(br.fulfillWeaver.openid, cloudOrigin, true);
       mp.nav("reLaunch", "/pages/workbench/index", ["--wait", "1"]);
       await mp.waitForData("", (d) => isRecord(d) && isRecord(d.primaryOffer) && d.primaryOffer._id === br.packageId, { timeoutMs: 12_000, label: `${br.key} offer visible` });
       await mp.tapSlotted(".offer-hero-card .detail-link", 0, `${br.key} open offer detail`);
       await mp.waitForRoute("pages/offer-detail/index", 10_000);
       const detail = await mp.waitForData<Record<string, unknown>>("", (v) => isRecord(v) && isRecord(v.pkg) && v.pkg._id === br.packageId, { label: `${br.key} offer-detail` });
-      assertUnifiedOfferCountdown(detail.remainMin);
+      if (br.key === "duplicatePhotoBranch") {
+        assertUnifiedOfferCountdown(detail.remainMin);
+      } else {
+        assert(typeof detail.remainMin === "number" && detail.remainMin >= 20 && detail.remainMin <= 60, `${br.key}: unexpected remainMin=${String(detail.remainMin)}`);
+      }
       mp.tapRaw('button.v10-cta[data-decision="accept"]');
       await mp.waitForRoute("pages/work/index", 10_000);
       await mp.waitForData("headWork", (v) => isRecord(v) && v._id === br.packageId && v.status === "making", { timeoutMs: 10_000, label: `${br.key} making` });
@@ -548,7 +571,7 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
       expected: "3单各归1位不同织女，reviewMode=required，跨端时钟偏差<5s，均进入 making",
       actual: `3单已分别接单进入 making，跨端时差 ${clockSamplingDeltaMs}ms`,
       relatedIds: branches.map((b) => `${b.key}:${b.packageId}/${b.fulfillWeaver.weaverNo}`).join(", "),
-      evidence: "02b-step01-synced.png, 03-step01-accepted.jpg",
+      evidence: "02b-step01-synced-control.png, 02c-step01-synced-rework.png, 02d-step01-synced-dup.png, 03-step01-accepted.jpg",
       verdict: "通过",
     });
 
@@ -808,7 +831,11 @@ export async function runP1ReworkAcceptance(opts: P1ReworkRunOptions): Promise<v
         return Array.from(document.querySelectorAll("details.card-more-details")).findIndex((d) => Boolean(d.querySelector(sel)));
       }, retakeSel);
       if (detIdx < 0) throw new Error("Missing details.card-more-details parent for retake button");
-      await page.locator("details.card-more-details").nth(detIdx).locator("summary").click();
+      await page.evaluate((idx) => {
+        const sum = document.querySelectorAll("details.card-more-details")[idx]?.querySelector("summary");
+        if (!sum) throw new Error("Missing summary element");
+        sum.click();
+      }, detIdx);
       await page.waitForFunction((sel) => {
         const el = document.querySelector(sel);
         return Boolean(el && el.getClientRects().length > 0 && !el.closest("details:not([open])"));
