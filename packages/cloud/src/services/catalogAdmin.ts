@@ -18,6 +18,7 @@ import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from
 import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES, cancelPackageShipmentAndStickerTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
+import { resolveEffectiveQcTier } from "../kit/speed.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, setWeaverPremadeStockTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, revokePackageActiveOfferTx, type DirectTransitionTarget } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
@@ -604,11 +605,11 @@ export async function reassignManualHoldPackage(
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
   const uniquePkgSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))];
   const restockStyleMap = uniquePkgSkus.length > 0 ? await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniquePkgSkus.map((s) => asSkuCode(s))) : new Map<string, StyleDoc>();
+  const requiredEnrollmentSkus = uniquePkgSkus.filter((sku) => restockStyleMap.get(sku)?.requiresEnrollment);
+  let certifiedStyleCodes: Set<string> | undefined;
   if (params.targetWeaverId) {
     if (!targetWeaver || targetWeaver.funnelStage !== "approved") vErr("目标织女不存在或尚未通过准入转正");
     assertNotSelfOrder(pkg.buyerUserId, targetWeaver._id);
-    const requiredEnrollmentSkus = uniquePkgSkus.filter((sku) => restockStyleMap.get(sku)?.requiresEnrollment);
-    let certifiedStyleCodes: Set<string> | undefined;
     if (requiredEnrollmentSkus.length > 0) {
       const enrollMap = await getManyByIds<StyleEnrollmentDoc>(db, COLLECTIONS.STYLE_ENROLLMENTS, requiredEnrollmentSkus.map((sku) => styleEnrollmentId(sku, targetWeaver._id)));
       certifiedStyleCodes = new Set(requiredEnrollmentSkus.filter((sku) => enrollMap.get(styleEnrollmentId(sku, targetWeaver._id))?.status === "certified"));
@@ -640,12 +641,16 @@ export async function reassignManualHoldPackage(
       await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, restockStyleMap.get(it.skuCode)), now);
     }
     if (!targetWeaver) return { package: resetPkg };
+    const freshWeaver = await tx.get<UserDoc>(COLLECTIONS.USERS, targetWeaver._id);
+    if (!freshWeaver || freshWeaver.funnelStage !== "approved" || !evaluateWeaverPackageEligibility(freshWeaver, freshPkg, { nowUtcMs: now, certifiedStyleCodes, requiredEnrollmentSkus }).eligible) {
+      throw casErr("目标织女状态已变更，请刷新重试");
+    }
     const nextAttempt = freshPkg.attemptCount + 1;
-    const offerDoc: DispatchOfferDoc = { _id: dispatchOfferId(freshPkg._id, nextAttempt), packageId: freshPkg._id, attemptNo: nextAttempt, weaverId: targetWeaver._id, matchTier: "national", status: "pending", offeredAt: now, expireAt: now + HOUR_MS, yarnAvailabilityConfirmed: false, version: 1 };
+    const offerDoc: DispatchOfferDoc = { _id: dispatchOfferId(freshPkg._id, nextAttempt), packageId: freshPkg._id, attemptNo: nextAttempt, weaverId: freshWeaver._id, matchTier: "national", status: "pending", offeredAt: now, expireAt: now + HOUR_MS, yarnAvailabilityConfirmed: false, version: 1 };
     if (!(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw casErr("改派邀约编号冲突，请刷新重试");
-    const resolvedReviewMode: OrderPackageDoc["reviewMode"] = targetWeaver.qcTier ?? (targetWeaver.creditScore >= 120 ? "skip" : "required");
+    const resolvedReviewMode: OrderPackageDoc["reviewMode"] = resolveEffectiveQcTier(freshWeaver);
     return {
-      package: await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, resetPkg, "offered", { assignedWeaverId: targetWeaver._id, attemptCount: nextAttempt, lastManualResetAttempt: nextAttempt - 1, isReadyStockReuse: false, reviewMode: resolvedReviewMode }, now, "订单包改派邀约并发冲突"),
+      package: await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, resetPkg, "offered", { assignedWeaverId: freshWeaver._id, attemptCount: nextAttempt, lastManualResetAttempt: nextAttempt - 1, isReadyStockReuse: false, reviewMode: resolvedReviewMode }, now, "订单包改派邀约并发冲突"),
       offer: offerDoc,
     };
   });
