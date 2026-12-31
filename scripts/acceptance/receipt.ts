@@ -10,7 +10,7 @@ import {
   sha256Hex,
 } from "./redaction.ts";
 import { SCENARIO_REGISTRY, getScenarioSpec, isScenarioId } from "./registry.ts";
-import { computeWatchedTreeState, diffWatchedPackages } from "./treeHash.ts";
+import { computeCommittedWatchedTreeState, computeWatchedTreeState, diffWatchedPackages } from "./treeHash.ts";
 import {
   WATCHED_PACKAGES,
   isRecord,
@@ -115,7 +115,12 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
   assert.equal(receiptDigest, expectedDigest, `${fileLabel}: receiptDigest mismatch (tampered receipt)`);
 
   const receipt = raw as unknown as AcceptanceReceipt;
+  const spec = getScenarioSpec(receipt.scenarioId);
   if (receipt.outcome === "passed") {
+    assert(
+      spec.hasDedicatedValidator,
+      `${fileLabel}: scenario ${receipt.scenarioId} has no dedicated domain validator and cannot hold a passed receipt`,
+    );
     assert.equal(receipt.failureClass, null, `${fileLabel}: passed receipt must have failureClass=null`);
     assert.equal(receipt.firstBreakpoint, null, `${fileLabel}: passed receipt must have firstBreakpoint=null`);
     assert(Object.keys(receipt.evidenceDigests).length > 0, `${fileLabel}: passed receipt requires non-empty evidenceDigests`);
@@ -172,6 +177,10 @@ export async function verifyRunArtifacts(params: {
   const rawEvidenceHashes = isRecord(summary.evidenceHashes) ? summary.evidenceHashes : null;
   if (rawEvidenceHashes) {
     for (const [relFile, expectedHash] of Object.entries(rawEvidenceHashes)) {
+      assert(
+        relFile.length > 0 && !path.isAbsolute(relFile) && !relFile.split(/[\\/]/).includes(".."),
+        `Invalid evidence artifact path: "${relFile}"`,
+      );
       const fullPath = path.join(runDir, relFile);
       assert(fs.existsSync(fullPath), `Missing declared evidence artifact: ${relFile}`);
       const buf = fs.readFileSync(fullPath);
@@ -188,6 +197,12 @@ export async function verifyRunArtifacts(params: {
   }
 
   const outcome: "passed" | "failed" = summary.ok === true ? "passed" : "failed";
+  const spec = getScenarioSpec(scenarioId);
+  if (outcome === "passed" && !spec.hasDedicatedValidator) {
+    assert.fail(
+      `SCENARIO_VALIDATOR_UNIMPLEMENTED: ${scenarioId} has no dedicated domain validator; refusing to verify passing artifacts`,
+    );
+  }
   const checksPassed: string[] = ["redaction_zero_pii", "evidence_sha256_manifest"];
 
   if (outcome === "failed" || scenarioId !== "P0-single-order") {
@@ -267,13 +282,14 @@ export async function verifyRunArtifacts(params: {
   const shipFinal = (snapFinal.collections.shipments ?? []).find((s) => s.packageId === pkgId);
   const orderFinal = (snapFinal.collections.orders ?? []).find((o) => o._id === orderId);
   assertExternalSignBackPropagated({
-    pkgDoc: pkgFinal ? { ...pkgFinal, status: "signed" } : undefined,
+    pkgDoc: pkgFinal,
     shipDoc: shipFinal,
     orderDoc: orderFinal,
     auditLog: snapFinal.collections.auditLog ?? [],
     externalSignMs: Number(clockChecks.externalSignMs),
     reconcileNowMs: Number(clockChecks.reconcileNowMs),
     pkgId,
+    allowedPackageStatuses: ["settled"],
   });
   checksPassed.push("step10_zero_sign_and_external_sign_back");
 
@@ -322,13 +338,27 @@ export async function verifyRunArtifacts(params: {
   });
   checksPassed.push("mp_console_verified_clean");
 
+  assert(isRecord(orderFinal), `Target order ${orderId} missing from final DB snapshot`);
+  const orderPaidFen = Number(orderFinal.totalPaidFen);
+  assert(Number.isSafeInteger(orderPaidFen) && orderPaidFen > 0, `Invalid orderFinal.totalPaidFen: ${String(orderFinal.totalPaidFen)}`);
+  assert.equal(
+    finalAudit.derivedAmounts.shippingFeeFen,
+    Number(shipFinal?.shippingCostFen),
+    "Derived ledger shipping fee must match shipment.shippingCostFen",
+  );
+  assert.equal(
+    finalAudit.derivedAmounts.shippingFeeFen,
+    Number(freightAudit.ledgerShipNetFen),
+    "Derived ledger shipping fee must match freightAudit.ledgerShipNetFen",
+  );
+
   const financialSummary: ReceiptFinancialSummary = {
-    orderPaidFen: Number(orderFinal?.totalPaidFen ?? 5800),
-    yarnAccrualFen: 400,
-    freightNetFen: Number(freightAudit.ledgerShipNetFen ?? 350),
-    craftFeeFen: 2800,
-    settledPaidFen: 2800,
-    returnedRetainedFen,
+    orderPaidFen,
+    yarnAccrualFen: finalAudit.derivedAmounts.yarnAccrualFen,
+    freightNetFen: finalAudit.derivedAmounts.shippingFeeFen,
+    craftFeeFen: finalAudit.derivedAmounts.craftFeeFen,
+    settledPaidFen: finalAudit.derivedAmounts.settledPaidFen,
+    returnedRetainedFen: finalAudit.derivedAmounts.returnedRetainedFen,
     ledgerTotalDebitFen: finalAudit.ledgerAudit.totalDebitFen,
     ledgerTotalCreditFen: finalAudit.ledgerAudit.totalCreditFen,
     reconcileOk: Boolean(finalAudit.dailyReconcile.ok),
@@ -354,6 +384,65 @@ function writeJsonAtomic(targetPath: string, data: unknown): void {
   fs.renameSync(tmpPath, targetPath);
 }
 
+function verifyArtifactVersionBinding(params: {
+  repoRoot: string;
+  summary: Record<string, unknown>;
+  liveTree: WatchedTreeState;
+  commitMilestone: boolean;
+}): { gitHead: string; shortCommit: string } {
+  const { repoRoot, summary, liveTree, commitMilestone } = params;
+  const rawGitHead = typeof summary.gitHead === "string" ? summary.gitHead.trim() : "";
+  assert(
+    /^[0-9a-f]{7,40}$/i.test(rawGitHead),
+    `ARTIFACT_MISSING_RUN_VERSION: summary.json must declare a valid gitHead (got "${rawGitHead}")`,
+  );
+
+  const runCommitTree = computeCommittedWatchedTreeState(repoRoot, rawGitHead);
+
+  if (summary.watchedTreeHash !== undefined) {
+    const runTreeHash = typeof summary.watchedTreeHash === "string" ? summary.watchedTreeHash.trim() : "";
+    assert(
+      /^[0-9a-f]{64}$/.test(runTreeHash),
+      `ARTIFACT_INVALID_RUN_TREE_HASH: invalid summary.watchedTreeHash "${runTreeHash}"`,
+    );
+    if (commitMilestone) {
+      assert(
+        summary.watchedWorktreeClean !== false,
+        "ARTIFACT_DIRTY_RUN_FOR_MILESTONE: cannot promote a run executed on a dirty watched worktree",
+      );
+      assert.equal(
+        runTreeHash,
+        runCommitTree.watchedTreeHash,
+        `ARTIFACT_COMMIT_TREE_MISMATCH: summary.watchedTreeHash (${runTreeHash.slice(0, 8)}) does not match summary.gitHead ${runCommitTree.shortCommit} (${runCommitTree.watchedTreeHash.slice(0, 8)})`,
+      );
+    }
+    assert.equal(
+      runTreeHash,
+      liveTree.watchedTreeHash,
+      `ARTIFACT_VERSION_MISMATCH: run watchedTreeHash (${runTreeHash.slice(0, 8)}) != workspace watchedTreeHash (${liveTree.watchedTreeHash.slice(0, 8)}); re-run acceptance on current code`,
+    );
+  } else {
+    assert.equal(
+      runCommitTree.watchedTreeHash,
+      liveTree.watchedTreeHash,
+      `ARTIFACT_VERSION_MISMATCH: run commit ${runCommitTree.shortCommit} watchedTreeHash (${runCommitTree.watchedTreeHash.slice(0, 8)}) != workspace watchedTreeHash (${liveTree.watchedTreeHash.slice(0, 8)}); re-run acceptance on current code`,
+    );
+  }
+
+  if (summary.packageTreeHashes !== undefined) {
+    assert(isRecord(summary.packageTreeHashes), "ARTIFACT_INVALID_RUN_TREE_HASH: summary.packageTreeHashes must be an object");
+    for (const pkg of WATCHED_PACKAGES) {
+      assert.equal(
+        summary.packageTreeHashes[pkg],
+        liveTree.packageTreeHashes[pkg],
+        `ARTIFACT_VERSION_MISMATCH: run packageTreeHashes[${pkg}] != workspace packageTreeHashes[${pkg}]`,
+      );
+    }
+  }
+
+  return { gitHead: runCommitTree.gitHead, shortCommit: runCommitTree.shortCommit };
+}
+
 export async function recordRunFromDirectory(params: {
   repoRoot: string;
   scenarioId: ScenarioId;
@@ -366,6 +455,12 @@ export async function recordRunFromDirectory(params: {
   const spec = getScenarioSpec(scenarioId);
   const treeState = computeWatchedTreeState(repoRoot);
   const verified = await verifyRunArtifacts({ scenarioId, runDir });
+  const boundRunCommit = verifyArtifactVersionBinding({
+    repoRoot,
+    summary: verified.summary,
+    liveTree: treeState,
+    commitMilestone,
+  });
 
   if (commitMilestone) {
     assert.equal(verified.outcome, "passed", "MILESTONE_REQUIRES_PASS: cannot write committed milestone receipt for a failed run");
@@ -407,8 +502,8 @@ export async function recordRunFromDirectory(params: {
     lastPassedStep: lastPassed,
     recordedAtUtc: new Date(nowMs).toISOString(),
     recordedAtCst: formatCstDateTimeMs(nowMs),
-    gitHead: treeState.gitHead,
-    shortCommit: treeState.shortCommit,
+    gitHead: boundRunCommit.gitHead,
+    shortCommit: boundRunCommit.shortCommit,
     watchedWorktreeClean: treeState.watchedWorktreeClean,
     watchedTreeHash: treeState.watchedTreeHash,
     packageTreeHashes: treeState.packageTreeHashes,
@@ -431,7 +526,7 @@ export async function recordRunFromDirectory(params: {
     },
     validatorProof: {
       mode: "redacted_artifact_replay",
-      checksPassed: verified.checksPassed,
+      checksPassed: [...verified.checksPassed, "artifact_version_bound"],
       bankNegativeControlsRejected: verified.bankNegativeControlsRejected,
       consoleProbesVerified: verified.consoleProbesVerified,
     },
@@ -548,6 +643,7 @@ export function evaluateScenarioStatus(
 
   if (!active) {
     const policyTag = spec.policyNotes.length > 0 ? ` (${spec.policyNotes.join("; ")})` : "";
+    const validatorTag = !spec.manualOnly && !spec.hasDedicatedValidator ? " [validator=pending]" : "";
     return {
       scenarioId,
       phase: spec.phase,
@@ -561,7 +657,7 @@ export function evaluateScenarioStatus(
       lastPassedStep: null,
       changedPackages: [],
       validatorChanged: false,
-      detail: spec.manualOnly ? `manual-watch phase${policyTag}` : `waiting for first run${policyTag}`,
+      detail: spec.manualOnly ? `manual-watch phase${policyTag}` : `waiting for first run${policyTag}${validatorTag}`,
       nextCommand: spec.runCommand,
     };
   }

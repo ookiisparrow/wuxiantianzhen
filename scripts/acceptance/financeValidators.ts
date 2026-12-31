@@ -512,12 +512,27 @@ export function assertFinalSettlementAndLedger(params: {
     return entry;
   };
 
-  assertPair(`accrue_yarn:${pkgId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, "cr");
-  assertPair(`ship_fee:${pkgId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350);
+  const yarnEntry = assertPair(`accrue_yarn:${pkgId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, "cr");
+  const shipEntry = assertPair(`ship_fee:${pkgId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350);
   const craftEntry = assertPair(`accrue:${pkgId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, "cr");
   const payEntry = assertPair(`payout:${batchId}:${targetWeaverId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 2800, "dr");
   assert.equal(payEntry.createdAt, targetItem.paidAt, "payout ledger createdAt must match batch item paidAt");
   assert(Number(payEntry.createdAt) > Number(craftEntry.createdAt), "payout must occur after craft accrual");
+
+  const readDebitFen = (entry: Record<string, unknown>): number => {
+    const lines = Array.isArray(entry.lines) ? (entry.lines as Array<Record<string, unknown>>) : [];
+    const fen = Number(lines[0]?.debitFen);
+    assert(Number.isSafeInteger(fen) && fen > 0, `Invalid positive debitFen on ledger entry ${String(entry._id)}`);
+    return fen;
+  };
+  const retAccForSummary = returnedWeaverId ? accounts.find((a) => a.userId === returnedWeaverId) : undefined;
+  const derivedAmounts = {
+    yarnAccrualFen: readDebitFen(yarnEntry),
+    shippingFeeFen: readDebitFen(shipEntry),
+    craftFeeFen: readDebitFen(craftEntry),
+    settledPaidFen: Number(targetItem.amountFen),
+    returnedRetainedFen: retAccForSummary ? Number(retAccForSummary.payableBalanceFen) : 0,
+  };
 
   const configDocs = snapFinal.collections.config ?? [];
   const dailyRecDoc = configDocs.find((c) => c._id === "dailyReconcile");
@@ -539,5 +554,5 @@ export function assertFinalSettlementAndLedger(params: {
   assert.equal(ledgerAudit.negativeWalletCount, 0, "Negative wallet detected");
   assert.equal(ledgerAudit.totalDebitFen, ledgerAudit.totalCreditFen, `Ledger debit ${ledgerAudit.totalDebitFen} != credit ${ledgerAudit.totalCreditFen}`);
 
-  return { ledgerAudit, dailyReconcile: dailyRecVal };
+  return { ledgerAudit, dailyReconcile: dailyRecVal, derivedAmounts };
 }

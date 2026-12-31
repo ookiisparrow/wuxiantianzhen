@@ -70,8 +70,29 @@ export interface CounterexampleFixtureBundle {
   isReturnedSeedInBase: boolean;
 }
 
+class ProbeSetupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProbeSetupError";
+  }
+}
+
 function mutateMiddleDigit(card: string): string {
   return `${card.slice(0, 6)}${card[6] === "9" ? "8" : "9"}${card.slice(7)}`;
+}
+
+function replaceRequired(source: string, search: string, replacement: string): string {
+  if (!source.includes(search)) {
+    throw new ProbeSetupError(`PROBE_SETUP_ERROR: expected substring "${search}" not found`);
+  }
+  return source.replace(search, replacement);
+}
+
+function replaceAllRequired(source: string, search: string, replacement: string): string {
+  if (!source.includes(search)) {
+    throw new ProbeSetupError(`PROBE_SETUP_ERROR: expected substring "${search}" not found`);
+  }
+  return source.replaceAll(search, replacement);
 }
 
 function runProbe(fn: () => void): "accepted" | "rejected" {
@@ -79,6 +100,7 @@ function runProbe(fn: () => void): "accepted" | "rejected" {
     fn();
     return "accepted";
   } catch (err) {
+    if (err instanceof ProbeSetupError) throw err;
     if (err instanceof assert.AssertionError || (err as { code?: string })?.code === "ERR_ASSERTION") {
       return "rejected";
     }
@@ -536,13 +558,13 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("controlCsv", "accepted", () => { assertExportedBankCsvAndRedownload(validCsvArgs()); });
   check("wrongTargetAmount", "rejected", () => {
     const a = validCsvArgs();
-    a.rawCsvBuf = Buffer.from(a.rawCsvBuf.toString("utf8").replace(",28.00,", ",28.01,"), "utf8");
+    a.rawCsvBuf = Buffer.from(replaceRequired(a.rawCsvBuf.toString("utf8"), ",28.00,", ",28.01,"), "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
   });
   check("wrongOtherAmount", "rejected", () => {
     const a = validCsvArgs();
-    a.rawCsvBuf = Buffer.from(a.rawCsvBuf.toString("utf8").replace(",60.00,", ",60.01,"), "utf8");
+    a.rawCsvBuf = Buffer.from(replaceRequired(a.rawCsvBuf.toString("utf8"), ",60.00,", ",60.01,"), "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
   });
@@ -554,17 +576,15 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   });
   check("wrongTargetBatchMemo", "rejected", () => {
     const a = validCsvArgs();
-    a.rawCsvBuf = Buffer.from(a.rawCsvBuf.toString("utf8").replaceAll(batchId, "batch_20270116"), "utf8");
+    a.rawCsvBuf = Buffer.from(replaceAllRequired(a.rawCsvBuf.toString("utf8"), batchId, "batch_20270116"), "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
   });
   check("swappedTwoPayeeCardsInCsv", "rejected", () => {
     const a = validCsvArgs();
-    const swapped = a.rawCsvBuf
-      .toString("utf8")
-      .replace(targetCardNo, "__SWAP_TMP__")
-      .replace(seedCardNo, targetCardNo)
-      .replace("__SWAP_TMP__", seedCardNo);
+    const step1 = replaceRequired(a.rawCsvBuf.toString("utf8"), targetCardNo, "__SWAP_TMP__");
+    const step2 = replaceRequired(step1, seedCardNo, targetCardNo);
+    const swapped = replaceRequired(step2, "__SWAP_TMP__", seedCardNo);
     a.rawCsvBuf = Buffer.from(swapped, "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
@@ -576,7 +596,7 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("wrongPayoutCreditAccount", "rejected", () => {
     execFinalCheck((s) => {
       const pay = (s.collections.ledgerEntries ?? []).find((e) => e._id === `payout:${batchId}:${uid}`);
-      assert(pay);
+      if (!pay) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing payout ledger entry");
       const lines = pay.lines as Array<Record<string, unknown>>;
       lines[1]!.accountCode = "ASSET_DOUYIN_AR";
     });
@@ -587,7 +607,7 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("controlUnbalancedLedger", "rejected", () => {
     execFinalCheck((s) => {
       const pay = (s.collections.ledgerEntries ?? []).find((e) => e._id === `payout:${batchId}:${uid}`);
-      assert(pay);
+      if (!pay) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing payout ledger entry");
       const lines = pay.lines as Array<Record<string, unknown>>;
       lines[1]!.creditFen = Number(lines[1]!.creditFen) + 1;
     });
@@ -595,7 +615,7 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("balancedFreightDelta1Fen", "rejected", () => {
     const mutatedLedger = structuredClone(snapFinal.collections.ledgerEntries ?? []);
     const shipFee = mutatedLedger.find((e) => e._id === `ship_fee:${pkgId}`);
-    assert(shipFee);
+    if (!shipFee) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing ship_fee ledger entry");
     const lines = shipFee.lines as Array<Record<string, unknown>>;
     lines[0]!.debitFen = Number(lines[0]!.debitFen) + 1;
     lines[1]!.creditFen = Number(lines[1]!.creditFen) + 1;
@@ -679,26 +699,26 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   check("bankPartialReturnSettledWrongly", "rejected", () => {
     execFinalCheck((s) => {
       const b = (s.collections.settlementBatches ?? []).find((x) => x._id === batchId);
-      assert(b);
+      if (!b) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing settlement batch");
       const retIt = (b.items as Array<Record<string, unknown>>).find((i) => i.weaverId === seedWeaverId);
-      assert(retIt);
+      if (!retIt) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing returned weaver batch item");
       retIt.status = "paid";
     }, validFinalReconcile, { returnedWeaverId: seedWeaverId, expectedReturnedPayableFen: 6000 });
   });
   check("wrongTargetCardSameLast4InCsv", "rejected", () => {
     const a = validCsvArgs();
-    a.rawCsvBuf = Buffer.from(a.rawCsvBuf.toString("utf8").replace(targetCardNo, mutateMiddleDigit(targetCardNo)), "utf8");
+    a.rawCsvBuf = Buffer.from(replaceRequired(a.rawCsvBuf.toString("utf8"), targetCardNo, mutateMiddleDigit(targetCardNo)), "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
   });
   check("wrongSeedCardSameLast4InCsv", "rejected", () => {
     const a = validCsvArgs();
-    a.rawCsvBuf = Buffer.from(a.rawCsvBuf.toString("utf8").replace(seedCardNo, mutateMiddleDigit(seedCardNo)), "utf8");
+    a.rawCsvBuf = Buffer.from(replaceRequired(a.rawCsvBuf.toString("utf8"), seedCardNo, mutateMiddleDigit(seedCardNo)), "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
   });
   check("wrongSeedCardSameLast4InReceiptCsv", "rejected", () => {
-    const mutatedCsv = Buffer.from(rawCsvBuf.toString("utf8").replace(seedCardNo, mutateMiddleDigit(seedCardNo)), "utf8");
+    const mutatedCsv = Buffer.from(replaceRequired(rawCsvBuf.toString("utf8"), seedCardNo, mutateMiddleDigit(seedCardNo)), "utf8");
     reconcileBankReturnReceipt({ rawCsvBuf: mutatedCsv, batchDoc: batchExported, receipts: validReceipts, expectedCardsByWeaverId, expectedBatchId: batchId });
   });
   check("wrongReceiptTargetCardSameLast4", "rejected", () => {
@@ -718,12 +738,12 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   });
   check("sameDayOtherBatchInMemoCsv", "rejected", () => {
     const a = validCsvArgs();
-    a.rawCsvBuf = Buffer.from(a.rawCsvBuf.toString("utf8").replaceAll(batchId, `${batchId}_2`), "utf8");
+    a.rawCsvBuf = Buffer.from(replaceAllRequired(a.rawCsvBuf.toString("utf8"), batchId, `${batchId}_2`), "utf8");
     a.redownloadCsvContent = a.rawCsvBuf.toString("utf8");
     assertExportedBankCsvAndRedownload(a);
   });
   check("sameDayOtherBatchInMemoReceipt", "rejected", () => {
-    const mutatedCsv = Buffer.from(rawCsvBuf.toString("utf8").replaceAll(batchId, `${batchId}_2`), "utf8");
+    const mutatedCsv = Buffer.from(replaceAllRequired(rawCsvBuf.toString("utf8"), batchId, `${batchId}_2`), "utf8");
     reconcileBankReturnReceipt({ rawCsvBuf: mutatedCsv, batchDoc: batchExported, receipts: validReceipts, expectedCardsByWeaverId, expectedBatchId: batchId });
   });
   check("explicitFalseTaskFlag", "rejected", () => {
@@ -778,13 +798,14 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
     assertRealModalSpy(spy, 1);
   });
 
+  const probeEntries = Object.values(probes);
   return {
-    ok: true,
+    ok: probeEntries.every((p) => p.actual === p.expected),
     source: fixture.sourceLabel,
     checkedAt: new Date().toISOString(),
-    totalProbes: Object.keys(probes).length,
-    negativeRejected: Object.values(probes).filter((p) => p.expected === "rejected" && p.actual === "rejected").length,
-    positiveAccepted: Object.values(probes).filter((p) => p.expected === "accepted" && p.actual === "accepted").length,
+    totalProbes: probeEntries.length,
+    negativeRejected: probeEntries.filter((p) => p.expected === "rejected" && p.actual === "rejected").length,
+    positiveAccepted: probeEntries.filter((p) => p.expected === "accepted" && p.actual === "accepted").length,
     probes,
   };
 }
@@ -810,6 +831,7 @@ function main(): void {
     fs.writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
   console.log(JSON.stringify(report, null, 2));
+  if (!report.ok) process.exitCode = 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

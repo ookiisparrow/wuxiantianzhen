@@ -57,16 +57,21 @@ async function runStatus(args: string[]): Promise<void> {
 
   const result = evaluateAllScenarios(REPO_ROOT);
   let filtered = result.scenarios;
+  let nextAction = result.nextAction;
   if (parsed.values.scenario) {
     const sc = parsed.values.scenario;
     if (!isScenarioId(sc)) throw new Error(`Unknown --scenario "${sc}"`);
     filtered = result.scenarios.filter((s) => s.scenarioId === sc);
+    const only = filtered[0];
+    if (only) {
+      nextAction = { scenarioId: only.scenarioId, reason: only.detail, command: only.nextCommand };
+    }
   }
 
   if (parsed.values.json) {
-    console.log(JSON.stringify({ liveState: result.liveState, scenarios: filtered, nextAction: result.nextAction }, null, 2));
+    console.log(JSON.stringify({ liveState: result.liveState, scenarios: filtered, nextAction }, null, 2));
   } else {
-    console.log(formatStatusReport({ liveState: result.liveState, scenarios: filtered, nextAction: result.nextAction }));
+    console.log(formatStatusReport({ liveState: result.liveState, scenarios: filtered, nextAction }));
   }
 
   if (parsed.values["fail-if-stale"]) {
@@ -178,6 +183,7 @@ async function runReplayCounterexamples(args: string[]): Promise<void> {
     fs.writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
   console.log(JSON.stringify(report, null, 2));
+  if (!report.ok) process.exitCode = 1;
 }
 
 async function main(): Promise<void> {

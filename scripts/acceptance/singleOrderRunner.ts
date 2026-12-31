@@ -37,7 +37,7 @@ import {
 } from "./runtimeAndDrivers.ts";
 import { runSteps01To09 } from "./stepsFulfillment.ts";
 import { runSteps10To12 } from "./stepsSettlement.ts";
-import { readGitHead } from "./treeHash.ts";
+import { computeWatchedTreeState } from "./treeHash.ts";
 import type { StepRecord } from "./types.ts";
 
 const TWIN_DAEMON_SCRIPT = path.join(REPO_ROOT, ".agents/skills/verify-wxtz-bizflow/scripts/twin-daemon.ts");
@@ -63,7 +63,7 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
   fs.mkdirSync(outDir, { recursive: true });
 
   const t0 = performance.now();
-  const liveGit = readGitHead(REPO_ROOT);
+  const liveTree = computeWatchedTreeState(REPO_ROOT);
   const realStartMs = Date.now();
   const { startClockMs, baseOffsetMs, dispatchStart, dispatchEnd } = computeUnifiedStartAnchor(realStartMs);
   const [twinPort, cloudPort, workstationPort] = await Promise.all([getFreePort(), getFreePort(), getFreePort()]);
@@ -325,7 +325,7 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
       cloudInvoke("system.health"),
     ]);
     assert(doctorRes.ok && doctorRes.json.ok);
-    assert.equal(doctorRes.json.gitHead, liveGit.shortCommit, `Expected doctor.gitHead=${liveGit.shortCommit}, got ${String(doctorRes.json.gitHead)}`);
+    assert.equal(doctorRes.json.gitHead, liveTree.shortCommit, `Expected doctor.gitHead=${liveTree.shortCommit}, got ${String(doctorRes.json.gitHead)}`);
     assert.equal(doctorRes.json.strictAuth, true);
     assert(cloudHealth.ok && wsHealth.ok);
 
@@ -505,7 +505,11 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
     writeRedactedJson(path.join(outDir, "summary.json"), {
       ok: true,
       verdict: "单笔正常订单全程通过",
-      gitHead: doctorRes.json.gitHead,
+      gitHead: liveTree.gitHead,
+      shortCommit: liveTree.shortCommit,
+      watchedTreeHash: liveTree.watchedTreeHash,
+      watchedWorktreeClean: liveTree.watchedWorktreeClean,
+      packageTreeHashes: liveTree.packageTreeHashes,
       runId,
       elapsedMs: Math.round(performance.now() - t0),
       externalOrderId: extOrderId,
@@ -554,7 +558,7 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const isEnvBlock = msg.startsWith("ENV_BLOCKED_") || currentStepLabel.startsWith("0");
-    const verdict = isEnvBlock ? "环境阻断" : ctxRef?.coreFulfillmentPassed ? "核心履约通过" : "失败";
+    const verdict = isEnvBlock ? "环境阻断" : ctxRef?.coreFulfillmentPassed ? "核心履约通过（结算或收尾失败）" : "失败";
     console.error(`[FAIL at ${currentStepLabel}] ${msg}`);
 
     if (cloud) {
@@ -612,7 +616,11 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
     writeRedactedJson(path.join(outDir, "summary.json"), {
       ok: false,
       verdict,
-      gitHead: liveGit.shortCommit,
+      gitHead: liveTree.gitHead,
+      shortCommit: liveTree.shortCommit,
+      watchedTreeHash: liveTree.watchedTreeHash,
+      watchedWorktreeClean: liveTree.watchedWorktreeClean,
+      packageTreeHashes: liveTree.packageTreeHashes,
       runId,
       externalOrderId: extOrderId,
       failureDetail: { failedStep: currentStepLabel, lastPassedStep, error: redactText(msg, extOrderId) },
@@ -632,7 +640,11 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
     }
     process.exitCode = 1;
   } finally {
-    mp.disconnectMpTeardown();
+    try {
+      mp.disconnectMpTeardown();
+    } catch (mpErr) {
+      console.warn("[cleanup] mp disconnect ignored:", mpErr instanceof Error ? mpErr.message : String(mpErr));
+    }
     if (adminSpaceCreated) {
       await runEgoBrowserScript(
         `const fs = await import("node:fs");

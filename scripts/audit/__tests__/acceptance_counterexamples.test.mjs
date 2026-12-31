@@ -14,11 +14,17 @@ import {
   computeReceiptDigest,
   evaluateAllScenarios,
   milestoneReceiptPath,
+  recordRunFromDirectory,
   validateReceiptIntegrity,
   verifyCommittedReceipts,
   verifyRunArtifacts,
 } from "../../acceptance/receipt.ts";
-import { assertZeroPiiLeaks, scanTextForPiiLeaks } from "../../acceptance/redaction.ts";
+import {
+  assertZeroPiiLeaks,
+  auditDirectoryRedaction,
+  canonicalJson,
+  scanTextForPiiLeaks,
+} from "../../acceptance/redaction.ts";
 import { computeWatchedTreeState } from "../../acceptance/treeHash.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -217,4 +223,159 @@ test("committed milestone receipts under docs/review/acceptance-receipts pass in
     verified.receipts.some((r) => r.scenarioId === "P0-single-order" && r.outcome === "passed"),
     "Expected committed passing milestone receipt for P0-single-order",
   );
+});
+
+test("recordRunFromDirectory enforces original run version binding and blocks laundering old artifacts", async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-verbind-"));
+  const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-run-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmpRepo, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
+  try {
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@wxtz.local"]);
+    git(["config", "user.name", "wxtz-test"]);
+
+    const seedFiles = [
+      "packages/shared/src/index.ts",
+      "packages/cloud/src/index.ts",
+      "packages/workstation/src/index.ts",
+      "packages/admin/src/index.js",
+      "packages/mp-weaver/app.ts",
+      "scripts/acceptance/types.ts",
+      "scripts/acceptance/redaction.ts",
+      "scripts/acceptance/validators.ts",
+      "scripts/acceptance/financeValidators.ts",
+      "scripts/acceptance/receipt.ts",
+      "docs/16-plan.md",
+    ];
+    for (const rel of seedFiles) {
+      const abs = path.join(tmpRepo, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, `// seed ${rel}\nexport const v = 1;\n`, "utf8");
+    }
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "chore: seed c1"]);
+    const c1Head = git(["rev-parse", "HEAD"]).trim().toLowerCase();
+    const c1Short = c1Head.slice(0, 7);
+
+    fs.writeFileSync(path.join(tmpRun, "cloud.log"), "ok\n", "utf8");
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: c1Short,
+        runId: "run-c1",
+        externalOrderId: "6926123287248621582",
+        failureDetail: { failedStep: "1　进单", error: "simulated" },
+        steps: [{ step: "1　进单", verdict: "失败", evidence: "cloud.log" }],
+      }),
+      "utf8",
+    );
+
+    fs.writeFileSync(path.join(tmpRepo, "docs/16-plan.md"), "# doc update c2\n", "utf8");
+    git(["add", "docs/16-plan.md"]);
+    git(["commit", "-q", "-m", "docs: c2"]);
+
+    const boundRes = await recordRunFromDirectory({
+      repoRoot: tmpRepo,
+      scenarioId: "P0-single-order",
+      runDir: tmpRun,
+    });
+    assert.equal(boundRes.receipt.gitHead, c1Head);
+    assert.equal(boundRes.receipt.shortCommit, c1Short);
+    assert.ok(boundRes.receipt.validatorProof.checksPassed.includes("artifact_version_bound"));
+
+    fs.writeFileSync(path.join(tmpRepo, "packages/cloud/src/index.ts"), "export const v = 2;\n", "utf8");
+    git(["add", "packages/cloud/src/index.ts"]);
+    git(["commit", "-q", "-m", "feat: runtime change c3"]);
+    const c3Head = git(["rev-parse", "HEAD"]).trim().toLowerCase();
+    const c3Tree = computeWatchedTreeState(tmpRepo);
+
+    await assert.rejects(
+      () => recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun }),
+      /ARTIFACT_VERSION_MISMATCH/,
+    );
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        runId: "run-no-head",
+        externalOrderId: "6926123287248621582",
+        failureDetail: { failedStep: "1　进单", error: "simulated" },
+        steps: [{ step: "1　进单", verdict: "失败", evidence: "cloud.log" }],
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () => recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun }),
+      /ARTIFACT_MISSING_RUN_VERSION/,
+    );
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: c3Head,
+        watchedTreeHash: c3Tree.watchedTreeHash,
+        watchedWorktreeClean: false,
+        runId: "run-dirty-c3",
+        externalOrderId: "6926123287248621582",
+        failureDetail: { failedStep: "1　进单", error: "simulated" },
+        steps: [{ step: "1　进单", verdict: "失败", evidence: "cloud.log" }],
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () => recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun, commitMilestone: true }),
+      /ARTIFACT_DIRTY_RUN_FOR_MILESTONE/,
+    );
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+});
+
+test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing receipts", async () => {
+  const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-p1-"));
+  try {
+    fs.writeFileSync(path.join(tmpRun, "cloud.log"), "ok\n", "utf8");
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: true,
+        externalOrderId: "6926123287248621582",
+        steps: [{ step: "1　改派", verdict: "通过", evidence: "cloud.log" }],
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () => verifyRunArtifacts({ scenarioId: "P1-01-reassign", runDir: tmpRun }),
+      /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
+    );
+
+    const forgedP1 = makeMinimalValidReceipt(REPO_ROOT, "P1-01-reassign");
+    assert.throws(() => validateReceiptIntegrity(forgedP1, "forged-p1"), /has no dedicated domain validator/);
+  } finally {
+    fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+});
+
+test("canonicalJson normalizes undefined fields and auditDirectoryRedaction scans nested subdirectories", () => {
+  assert.equal(canonicalJson({ b: 1, a: undefined, arr: [undefined, "ok"] }), '{"arr":[null,"ok"],"b":1}');
+  assert.equal(canonicalJson(undefined), "null");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-redact-"));
+  try {
+    const nestedDir = path.join(tmpDir, "nested", "sub");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(path.join(nestedDir, "leak.log"), "contact phone: 13812001001\n", "utf8");
+    const res = auditDirectoryRedaction(tmpDir, ["6926123287248621582"]);
+    assert.equal(res.scannedFiles, 1);
+    assert.ok(res.leaks.some((l) => l.file === "nested/sub/leak.log" && l.kind === "mobile_phone"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
