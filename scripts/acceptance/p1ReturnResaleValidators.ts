@@ -527,6 +527,19 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(advEntry08.eventType, "return_advance", "step08: ret_adv eventType mismatch");
   assert.equal(advEntry08.bizId, ret.packageId, "step08: ret_adv bizId mismatch");
   assert.equal(advEntry08.payeeId, ret.fulfillWeaverId, "step08: ret_adv payeeId mismatch");
+  assert(
+    typeof retRef08.createdAt === "number" &&
+      Number.isSafeInteger(retRef08.createdAt) &&
+      retRef08.createdAt >= Number(retPkg07.aftersaleRequestedAt) &&
+      Number(retPkg07.aftersaleRequestedAt) > externalSignMs,
+    `step08: refund.createdAt (${String(retRef08.createdAt)}) must be >= aftersaleRequestedAt (${String(retPkg07.aftersaleRequestedAt)}) > externalSignMs (${externalSignMs})`,
+  );
+  assert(
+    typeof advEntry08.createdAt === "number" &&
+      Number.isSafeInteger(advEntry08.createdAt) &&
+      advEntry08.createdAt >= retRef08.createdAt,
+    `step08: return_advance createdAt (${String(advEntry08.createdAt)}) must be >= refund.createdAt (${retRef08.createdAt})`,
+  );
   const retAcc08 = (snapStep08.collections.weaverAccounts ?? []).find((a) => a.userId === ret.fulfillWeaverId);
   assert(retAcc08, "step08: missing return weaver account");
   assert.equal(Number(retAcc08.payableBalanceFen), 1400, "step08: payableBalanceFen must be 1400");
@@ -724,6 +737,8 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(retPayEntry.settlementBatchId, batchId, "returnResale payout settlementBatchId mismatch");
   assert.equal(retPayEntry.bizId, batchId, "returnResale payout bizId mismatch");
   assert.equal(retPayEntry.payeeId, ret.fulfillWeaverId, "returnResale payout payeeId mismatch");
+  assert.equal(refFinal.createdAt, retRef08.createdAt, "link2: refund.createdAt must remain immutable from step08 to final");
+  assert.deepEqual(advEntry, advEntry08, "return_advance entry must remain immutable from step08 to final");
   assert(
     typeof refFinal.createdAt === "number" &&
       Number.isSafeInteger(refFinal.createdAt) &&

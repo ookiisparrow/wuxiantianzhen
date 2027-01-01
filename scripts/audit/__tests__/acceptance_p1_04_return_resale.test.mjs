@@ -404,6 +404,8 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["resale order and cancelled package wrong qty 2", { db: (db) => { db.collections.orders[2].qty = 2; db.collections.orderPackages[3].itemsSnapshot[0].qty = 2; } }, /resale order qty mismatch/],
       ["resale cancelled package snapshot wrong SKU only", { db: (db) => { db.collections.orderPackages[3].itemsSnapshot[0].skuCode = "TZ-PAPA-01"; } }, /resale dup package skuCode mismatch/],
       ["resale cancelled package snapshot wrong qty only", { db: (db) => { db.collections.orderPackages[3].itemsSnapshot[0].qty = 2; } }, /resale dup package qty mismatch/],
+      ["step08 return_advance createdAt precedes externalSignMs (#360)", { s08: (s) => { s.collections.ledgerEntries.find((e) => e._id === "ret_adv:pkg_r").createdAt = signMs - 1000; } }, /step08: return_advance createdAt/],
+      ["step08 refund createdAt mutated from final (#360)", { s08: (s) => { s.collections.refunds[0].createdAt = stationMs - 1; } }, /refund\.createdAt must remain immutable/],
     ];
 
     for (const [label, mut, pattern] of mutations) {

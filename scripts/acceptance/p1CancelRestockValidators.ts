@@ -167,23 +167,65 @@ function assertNeverInTransitAndSellable(
   }
 }
 
-function assertSingleRestock(
+function assertGlobalExactRestocks(
   snap: PersistedDbSnapshot,
-  weaverId: string,
-  pkgId: string,
+  expectedByWeaver: ReadonlyMap<string, string>,
+  zeroStockWeavers: ReadonlySet<string>,
+  forbiddenPkgIds: ReadonlySet<string>,
   label: string,
 ): void {
-  const docs = (snap.collections.weaverStock ?? []).filter((st) => st.weaverId === weaverId && st.skuCode === SKU_SASA);
-  assert.equal(docs.length, 1, `${label}: expected 1 weaverStock doc for (${weaverId}, ${SKU_SASA}), got ${docs.length}`);
-  const st = docs[0]!;
-  assert.equal(Number(st.availableQty), 1, `${label}: expected availableQty=1, got ${String(st.availableQty)}`);
-  assert.equal(Number(st.reservedQty ?? 0), 0, `${label}: expected reservedQty=0, got ${String(st.reservedQty)}`);
-  const items = Array.isArray(st.items) ? (st.items as Array<Record<string, unknown>>) : [];
-  assert.equal(items.length, 1, `${label}: expected items.length=1, got ${items.length}`);
-  assert.equal(items[0]?.sourceType, "cancelled_order", `${label}: expected items[0].sourceType=cancelled_order`);
-  assert.equal(items[0]?.sourcePkgId, pkgId, `${label}: expected items[0].sourcePkgId=${pkgId}`);
-  const credited = readNumMap(st.creditedByPkg)[pkgId] ?? 0;
-  assert.equal(credited, 1, `${label}: expected creditedByPkg[${pkgId}]=1, got ${credited}`);
+  const allStocks = snap.collections.weaverStock ?? [];
+  const expectedOwnerByPkg = new Map<string, string>();
+  for (const [wid, pid] of expectedByWeaver.entries()) expectedOwnerByPkg.set(pid, wid);
+  const itemCountByPkg = new Map<string, number>();
+  const creditSumByPkg = new Map<string, number>();
+  for (const st of allStocks) {
+    const wid = String(st.weaverId ?? "");
+    const avail = Number(st.availableQty ?? 0);
+    const resv = Number(st.reservedQty ?? 0);
+    const items = Array.isArray(st.items) ? (st.items as Array<Record<string, unknown>>) : [];
+    const creditedMap = readNumMap(st.creditedByPkg);
+    const creditedEntries = Object.entries(creditedMap).filter(([, n]) => n > 0);
+    for (const it of items) {
+      const src = String(it.sourcePkgId ?? "");
+      if (!src) continue;
+      assert(!forbiddenPkgIds.has(src), `${label}: forbidden package ${src} restocked in ${String(st._id)}`);
+      const owner = expectedOwnerByPkg.get(src);
+      if (owner) {
+        assert.equal(wid, owner, `${label}: package ${src} unexpectedly restocked on weaver ${wid} (expected ${owner})`);
+        itemCountByPkg.set(src, (itemCountByPkg.get(src) ?? 0) + 1);
+      }
+    }
+    for (const [pid, n] of creditedEntries) {
+      assert(!forbiddenPkgIds.has(pid), `${label}: forbidden package ${pid} credited in ${String(st._id)}`);
+      const owner = expectedOwnerByPkg.get(pid);
+      if (owner) {
+        assert.equal(wid, owner, `${label}: package ${pid} unexpectedly credited on weaver ${wid} (expected ${owner})`);
+        creditSumByPkg.set(pid, (creditSumByPkg.get(pid) ?? 0) + n);
+      }
+    }
+    const hasActivity = avail > 0 || resv > 0 || items.length > 0 || creditedEntries.length > 0;
+    if (zeroStockWeavers.has(wid)) {
+      assert(!hasActivity, `${label}: unexpected weaverStock activity on (${wid}, ${String(st.skuCode ?? "")}) in ${String(st._id)}`);
+      continue;
+    }
+    const expectedPkgId = expectedByWeaver.get(wid);
+    if (!expectedPkgId) continue;
+    if (String(st.skuCode ?? "") !== SKU_SASA) {
+      assert(!hasActivity, `${label}: unexpected weaverStock activity on (${wid}, ${String(st.skuCode ?? "")}) in ${String(st._id)}`);
+      continue;
+    }
+    assert.equal(avail, 1, `${label}: expected availableQty=1 for ${wid}, got ${String(st.availableQty)}`);
+    assert.equal(resv, 0, `${label}: expected reservedQty=0 for ${wid}, got ${String(st.reservedQty)}`);
+    assert.equal(items.length, 1, `${label}: expected items.length=1 for ${wid}, got ${items.length}`);
+    assert.equal(items[0]?.sourceType, "cancelled_order", `${label}: expected items[0].sourceType=cancelled_order for ${wid}`);
+    assert.equal(items[0]?.sourcePkgId, expectedPkgId, `${label}: expected items[0].sourcePkgId=${expectedPkgId} for ${wid}`);
+    assert.deepEqual(creditedEntries, [[expectedPkgId, 1]], `${label}: expected creditedByPkg={${expectedPkgId}:1} for ${wid}`);
+  }
+  for (const [wid, pkgId] of expectedByWeaver.entries()) {
+    assert.equal(itemCountByPkg.get(pkgId) ?? 0, 1, `${label}: expected exactly 1 restock item for (${wid}, ${pkgId}), got ${itemCountByPkg.get(pkgId) ?? 0}`);
+    assert.equal(creditSumByPkg.get(pkgId) ?? 0, 1, `${label}: expected creditedByPkg sum=1 for (${wid}, ${pkgId}), got ${creditSumByPkg.get(pkgId) ?? 0}`);
+  }
 }
 
 export function validateP1CancelRestockArtifacts(params: {
@@ -277,37 +319,55 @@ export function validateP1CancelRestockArtifacts(params: {
   assertNeverInTransitAndSellable(snapFinal, branchPkgWeaverMap, "final");
   checksPassed.push("p1_03_never_in_transit_and_sellable_all_snapshots");
 
-  const prePkg07 = (snapStep07.collections.orderPackages ?? []).find((p) => p._id === preCancel.packageId);
-  const preShip07 = (snapStep07.collections.shipments ?? []).find((s) => s.packageId === preCancel.packageId);
-  assert.equal(prePkg07?.status, "ready_to_ship", `preCancel step07: expected ready_to_ship, got ${String(prePkg07?.status)}`);
-  assert.equal(preShip07?.status, "pickup_scheduled", `preCancel step07: expected pickup_scheduled, got ${String(preShip07?.status)}`);
-  assert.equal(Number(preShip07?.shippingCostFen), 350, `preCancel step07: expected shippingCostFen=350`);
-  assertLedgerPair(
-    snapStep07.collections.ledgerEntries ?? [],
-    `ship_fee:${preCancel.packageId}`,
-    "EXP_SHIPPING_PLATFORM",
-    "ASSET_DOUYIN_AR",
-    350,
-    undefined,
-    undefined,
-    "preCancel step07",
-  );
+  for (const [label, br] of [
+    ["control", control],
+    ["preCancel", preCancel],
+    ["postIntercept", postIntercept],
+  ] as const) {
+    const pkg07 = (snapStep07.collections.orderPackages ?? []).find((p) => p._id === br.packageId);
+    const ship07 = (snapStep07.collections.shipments ?? []).find((s) => s.packageId === br.packageId);
+    assert.equal(pkg07?.status, "ready_to_ship", `${label} step07: expected ready_to_ship, got ${String(pkg07?.status)}`);
+    assert.equal(ship07?.status, "pickup_scheduled", `${label} step07: expected pickup_scheduled, got ${String(ship07?.status)}`);
+    assert.equal(Number(ship07?.shippingCostFen), 350, `${label} step07: expected shippingCostFen=350, got ${String(ship07?.shippingCostFen)}`);
+    assertLedgerPair(
+      snapStep07.collections.ledgerEntries ?? [],
+      `ship_fee:${br.packageId}`,
+      "EXP_SHIPPING_PLATFORM",
+      "ASSET_DOUYIN_AR",
+      350,
+      undefined,
+      undefined,
+      `${label} step07`,
+    );
+  }
 
+  const posts = Array.isArray(twinChaos.submittedOnlinePosts)
+    ? twinChaos.submittedOnlinePosts.filter(isRecord)
+    : [];
+  assert.equal(
+    posts.length,
+    3,
+    `twin-chaos-state-final.json: expected exactly 3 submittedOnlinePosts (1 per branch), got ${posts.length}`,
+  );
+  for (const [label, br] of [
+    ["control", control],
+    ["preCancel", preCancel],
+    ["postIntercept", postIntercept],
+  ] as const) {
+    const hits = posts.filter((p) => Array.isArray(p.orderIds) && p.orderIds.map(String).includes(br.externalOrderId));
+    assert.equal(hits.length, 1, `twin-chaos-state-final.json: expected 1 submittedOnlinePosts entry for ${label} (${br.externalOrderId}), got ${hits.length}`);
+    const orderIds = Array.isArray(hits[0]!.orderIds) ? hits[0]!.orderIds.map(String) : [];
+    const trackingNos = Array.isArray(hits[0]!.trackingNos) ? hits[0]!.trackingNos.map(String) : [];
+    assert.deepEqual(orderIds, [br.externalOrderId], `twin-chaos-state-final.json: ${label} orderIds mismatch`);
+    assert.deepEqual(trackingNos, [br.trackingNo], `twin-chaos-state-final.json: ${label} trackingNos mismatch`);
+  }
   const cancelledTrackingNos = Array.isArray(twinChaos.cancelledTrackingNos)
     ? twinChaos.cancelledTrackingNos.map(String)
     : [];
-  assert.equal(
-    cancelledTrackingNos.filter((t) => t === preCancel.trackingNo).length,
-    1,
-    `twin-chaos-state-final.json: cancelledTrackingNos must include ${preCancel.trackingNo} exactly once`,
-  );
-  assert(
-    !cancelledTrackingNos.includes(control.trackingNo),
-    `twin-chaos-state-final.json: control trackingNo ${control.trackingNo} must NOT be cancelled`,
-  );
-  assert(
-    !cancelledTrackingNos.includes(postIntercept.trackingNo),
-    `twin-chaos-state-final.json: postIntercept trackingNo ${postIntercept.trackingNo} must NOT be cancelled`,
+  assert.deepEqual(
+    cancelledTrackingNos,
+    [preCancel.trackingNo],
+    `twin-chaos-state-final.json: cancelledTrackingNos must equal [${preCancel.trackingNo}], got ${JSON.stringify(cancelledTrackingNos)}`,
   );
 
   const preOrdFinal = (snapFinal.collections.orders ?? []).find((o) => o._id === preCancel.orderId);
@@ -354,7 +414,16 @@ export function validateP1CancelRestockArtifacts(params: {
   }
   assert.equal(preRelatedLedger.length, 2, `preCancel final: expected exactly 2 ledger entries (ship_fee + reversal), got ${preRelatedLedger.length}`);
 
-  assertSingleRestock(snapFinal, preCancel.fulfillWeaverId, preCancel.packageId, "preCancel final");
+  assertGlobalExactRestocks(
+    snapFinal,
+    new Map([
+      [preCancel.fulfillWeaverId, preCancel.packageId],
+      [postIntercept.fulfillWeaverId, postIntercept.packageId],
+    ]),
+    new Set([control.fulfillWeaverId]),
+    new Set([control.packageId]),
+    "final global restock",
+  );
   const preAcc = (snapFinal.collections.weaverAccounts ?? []).find((a) => a.userId === preCancel.fulfillWeaverId);
   if (preAcc) {
     assert.equal(Number(preAcc.yarnPoolBalanceFen ?? 0), 0, "preCancel final: yarnPoolBalanceFen must be 0");
@@ -417,6 +486,9 @@ export function validateP1CancelRestockArtifacts(params: {
 
   const postRefs = (snapFinal.collections.refunds ?? []).filter((r) => r.packageId === postIntercept.packageId);
   assert.equal(postRefs.length, 1, `postIntercept final: expected 1 refund doc, got ${postRefs.length}`);
+  assert.equal(postRefs[0]?.orderId, postIntercept.orderId, "postIntercept final: refund.orderId mismatch");
+  assert.equal(postRefs[0]?.channel, "douyin_online", "postIntercept final: refund.channel mismatch");
+  assert.equal(Number(postRefs[0]?.amountFen), 5800, `postIntercept final: refund.amountFen must be 5800, got ${String(postRefs[0]?.amountFen)}`);
   assert.equal(postRefs[0]?.trigger, "in_transit_intercept", "postIntercept final: refund.trigger mismatch");
   assert.equal(postRefs[0]?.weaverCraftPolicy, "keep_as_stock", "postIntercept final: refund.weaverCraftPolicy mismatch");
   assert.equal(postRefs[0]?.status, "succeeded", "postIntercept final: refund.status must be succeeded");
@@ -434,8 +506,6 @@ export function validateP1CancelRestockArtifacts(params: {
     (p) => branchPkgIds.has(String(p._id ?? "")) && UNRESOLVED_AFTERSALE_STATES.has(String(p.aftersaleState ?? "")),
   );
   assert.equal(unresolvedBranchPkgs.length, 0, `final: expected 0 branch packages with unresolved aftersaleState`);
-
-  assertSingleRestock(snapFinal, postIntercept.fulfillWeaverId, postIntercept.packageId, "postIntercept final");
 
   const postRelatedLedger = finalLedger.filter(
     (e) =>

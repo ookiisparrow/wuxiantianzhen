@@ -294,6 +294,10 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
       ["emptyRejectArbitrationCode not VALIDATION_ERROR", undefined, undefined, (s) => { s.duplicateChecks.emptyRejectArbitrationCode = "OK"; }, /VALIDATION_ERROR/],
       ["modalAudit only 1 call instead of 2", undefined, undefined, (s) => { s.modalAudit = { isMocked: false, callCount: 1, confirmCount: 1, cancelCount: 0, titles: ["退出审核"] }; }, /Expected 2 real wx\.showModal/],
       ["adminOverviewOpenQcTicketsCount non-zero", undefined, undefined, (s) => { s.todoClearanceChecks.adminOverviewOpenQcTicketsCount = 1; }, /adminOverviewOpenQcTicketsCount must be 0/],
+      ["dup rev2 decision verdict mutated to reject (#360)", (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_dup_2").verdict = "reject"; }, undefined, undefined, /verdict must be pass or exquisite/],
+      ["rework rev2 finalDecisionBy mutated to admin (#360)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_rew_2").finalDecisionBy = "usr_admin_local"; }, undefined, undefined, /rev2 expected blind reviewer revacc_rev_01/],
+      ["dup rev2 reuses rework rev2 imageHashes (#360)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_2").imageHashes = ["h_rew2_f", "h_rew2_s"]; }, undefined, undefined, /disjoint/],
+      ["returned seed package marked settled (#360)", (db) => { db.collections.orderPackages[0].status = "settled"; db.collections.orderPackages[0].settledBatchId = batchId; }, undefined, undefined, /must stay settled_ready/],
     ];
 
     for (const [label, dbMut, s6Mut, sumMut, pattern] of mutations) {

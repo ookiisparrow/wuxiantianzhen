@@ -433,6 +433,7 @@ export async function runP1ReworkPostQcAndSettle(ctx: P1ReworkPostQcContext): Pr
     assert.equal(Number((snapStep9.collections.weaverAccounts ?? []).find((a) => a.userId === br.fulfillWeaver.userId)?.payableBalanceFen ?? 0), 2800);
     assert.equal((snapStep9.collections.ledgerEntries ?? []).filter((e) => e._id === `accrue:${br.packageId}`).length, 1);
   }
+  writeRedactedJson(path.join(outDir, "db-snapshot-step09-d7-accrued.json"), snapStep9, allowedOrderIds);
 
   ctx.markPassed({
     externalOrderId: extControlId,
@@ -441,7 +442,7 @@ export async function runP1ReworkPostQcAndSettle(ctx: P1ReworkPostQcContext): Pr
     expected: "-60s保持0应付；满7天后3单各计提2800分且复跑唯一",
     actual: "临界-60s保持0应付；满7天后3位履约织女各应付2800分且复跑幂等唯一",
     relatedIds: branches.map((b) => `accrue:${b.packageId}`).join(", "),
-    evidence: "accrueCount=3",
+    evidence: "db-snapshot-step09-d7-accrued.json",
     verdict: "通过",
   });
 
@@ -454,29 +455,33 @@ export async function runP1ReworkPostQcAndSettle(ctx: P1ReworkPostQcContext): Pr
   const expectedPeriodLabel = `${expectedYmd.slice(0, 6)}${Number(expectedYmd.slice(6, 8)) <= 15 ? "上" : "下"}`;
 
   const rawCsvTmpPath = path.join(os.tmpdir(), `wxtz-p102-export-${runId}.csv`);
-  const exportUi = await ctx.runAdminEgo<{ batchId: string; suggestedFilename: string }>(`
-    const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
-    const page = task.page("p1");
-    await page.goto(${JSON.stringify(adminUrl)});
-    await page.waitForFunction(() => (document.querySelector("#btnOpenAuth")?.textContent || "").includes("账号"), undefined, { timeout: 15000 });
-    await page.click('button[data-tab="settings"]');
-    await page.waitForSelector('button[data-settings-sec="money"]', { timeout: 10000 });
-    await page.click('button[data-settings-sec="money"]');
-    await page.waitForSelector("#btnExportBankPayout", { timeout: 10000 });
-    const dlPromise = page.waitForEvent("download", { timeout: 30000 });
-    await page.click("#btnExportBankPayout");
-    const dl = await dlPromise;
-    const suggestedFilename = dl.suggestedFilename();
-    await dl.saveAs(${JSON.stringify(rawCsvTmpPath)});
-    await page.waitForSelector("button[data-open-settle]", { timeout: 10000 });
-    const batchId = await page.evaluate(() => document.querySelector("button[data-open-settle]")?.getAttribute("data-open-settle") || "");
-    fs.writeFileSync(OUT_FILE, JSON.stringify({ batchId, suggestedFilename }), "utf8");
-  `, 90_000);
+  let exportUi: { batchId: string; suggestedFilename: string };
+  let rawCsvBuf: Buffer;
+  try {
+    exportUi = await ctx.runAdminEgo<{ batchId: string; suggestedFilename: string }>(`
+      const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
+      const page = task.page("p1");
+      await page.goto(${JSON.stringify(adminUrl)});
+      await page.waitForFunction(() => (document.querySelector("#btnOpenAuth")?.textContent || "").includes("账号"), undefined, { timeout: 15000 });
+      await page.click('button[data-tab="settings"]');
+      await page.waitForSelector('button[data-settings-sec="money"]', { timeout: 10000 });
+      await page.click('button[data-settings-sec="money"]');
+      await page.waitForSelector("#btnExportBankPayout", { timeout: 10000 });
+      const dlPromise = page.waitForEvent("download", { timeout: 30000 });
+      await page.click("#btnExportBankPayout");
+      const dl = await dlPromise;
+      const suggestedFilename = dl.suggestedFilename();
+      await dl.saveAs(${JSON.stringify(rawCsvTmpPath)});
+      await page.waitForSelector("button[data-open-settle]", { timeout: 10000 });
+      const batchId = await page.evaluate(() => document.querySelector("button[data-open-settle]")?.getAttribute("data-open-settle") || "");
+      fs.writeFileSync(OUT_FILE, JSON.stringify({ batchId, suggestedFilename }), "utf8");
+    `, 90_000);
+    rawCsvBuf = fs.readFileSync(rawCsvTmpPath);
+  } finally {
+    fs.rmSync(rawCsvTmpPath, { force: true });
+  }
   const batchId = exportUi.batchId;
   assert(batchId && batchId.startsWith(`batch_${expectedYmd}`));
-
-  const rawCsvBuf = fs.readFileSync(rawCsvTmpPath);
-  fs.rmSync(rawCsvTmpPath, { force: true });
   fs.writeFileSync(path.join(outDir, "bank-payout-redacted.csv"), redactText(rawCsvBuf.toString("utf8"), allowedOrderIds), "utf8");
 
   const snapExported = readDbSnapshot(cloud.dbFile);

@@ -161,7 +161,7 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
             { _id: "ship_pkg_i", packageId: "pkg_i", trackingNo: "YD203", status: "cancelled", labelVerifiedAt: baseMs + 900, pickedUpAt: pickedUpMs, shippingCostFen: 350 },
           ],
           refunds: [
-            { _id: "ref_pkg_i", packageId: "pkg_i", trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded" },
+            { _id: "ref_pkg_i", orderId: "ord_i", packageId: "pkg_i", channel: "douyin_online", amountFen: 5800, trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded" },
           ],
           tickets: [
             { _id: `tkt_dy_postship_ref_${extPost}`, relatedId: "pkg_i", type: "after_sale", status: "resolved" },
@@ -219,18 +219,18 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
 
     const makeBaseStep07 = () => ({
       collections: {
-        orderPackages: [{ _id: "pkg_p", status: "ready_to_ship" }],
-        shipments: [{ _id: "ship_pkg_p", packageId: "pkg_p", status: "pickup_scheduled", shippingCostFen: 350 }],
+        orderPackages: specs.map((s) => ({ _id: s.pkg, status: "ready_to_ship" })),
+        shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "pickup_scheduled", shippingCostFen: 350 })),
         weaverStock: [],
-        ledgerEntries: [{
-          _id: "ship_fee:pkg_p",
+        ledgerEntries: specs.map((s) => ({
+          _id: `ship_fee:${s.pkg}`,
           eventType: "ship_fee",
-          bizId: "pkg_p",
+          bizId: s.pkg,
           lines: [
             { accountCode: "EXP_SHIPPING_PLATFORM", debitFen: 350, creditFen: 0 },
             { accountCode: "ASSET_DOUYIN_AR", debitFen: 0, creditFen: 350 },
           ],
-        }],
+        })),
       },
     });
 
@@ -243,7 +243,15 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       },
     });
 
-    const makeBaseChaos = () => ({ cancelledTrackingNos: ["YD202"] });
+    const makeBaseChaos = () => ({
+      submittedOnlinePosts: specs.map((s, idx) => ({
+        ts: baseMs + 800 + idx * 10,
+        carrierCode: "yunda",
+        orderIds: [s.ext],
+        trackingNos: [s.trk],
+      })),
+      cancelledTrackingNos: ["YD202"],
+    });
 
     const makeBaseSummary = () => ({
       ok: true,
@@ -349,8 +357,8 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       ["unvoided bagSticker on preCancel", { db: (db) => { db.collections.bagStickers[1].status = "bound"; } }, /bagSticker\.status must be void/],
       ["uncancelled shipment on preCancel", { db: (db) => { db.collections.shipments[1].status = "pickup_scheduled"; } }, /ship\.status must be cancelled/],
       ["double restock availableQty=2 on preCancel", { db: (db) => { db.collections.weaverStock[0].availableQty = 2; } }, /availableQty=1/],
-      ["twin cancelledTrackingNos missing preCancel trackingNo", { chaos: (c) => { c.cancelledTrackingNos = []; } }, /must include YD202/],
-      ["twin cancelledTrackingNos erroneously includes postIntercept", { chaos: (c) => { c.cancelledTrackingNos = ["YD202", "YD203"]; } }, /YD203 must NOT be cancelled/],
+      ["twin cancelledTrackingNos missing preCancel trackingNo", { chaos: (c) => { c.cancelledTrackingNos = []; } }, /cancelledTrackingNos must equal/],
+      ["twin cancelledTrackingNos erroneously includes postIntercept", { chaos: (c) => { c.cancelledTrackingNos = ["YD202", "YD203"]; } }, /cancelledTrackingNos must equal/],
       ["postIntercept aftersaleRequestedAt <= pickedUpAt", { s08: (s) => { s.collections.orderPackages[0].aftersaleRequestedAt = pickedUpMs; } }, /aftersaleRequestedAt/],
       ["missing yarn_prepaid_ret:pkg_i ledger entry", { db: (db) => { db.collections.ledgerEntries = db.collections.ledgerEntries.filter((e) => e._id !== "yarn_prepaid_ret:pkg_i"); } }, /expected exactly 3 ledger entries/],
       ["open tkt_dy_postship_ref ticket in final", { db: (db) => { db.collections.tickets[0].status = "open"; } }, /must be resolved/],
@@ -358,6 +366,10 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       ["mocked wx.previewImage", { sum: (s) => { s.previewAudit.spy.isMocked = true; } }, /wx\.previewImage/],
       ["wrong f4OverdrawClaimRejectedCode", { sum: (s) => { s.preCancelChecks.f4OverdrawClaimRejectedCode = "OK"; } }, /f4OverdrawClaimRejectedCode/],
       ["missing returnTrackingNo on resolved postIntercept pkg", { db: (db) => { delete db.collections.orderPackages[3].aftersaleReturnTrackingNo; } }, /aftersaleReturnTrackingNo mismatch/],
+      ["duplicate restock leaked to control weaver (#360)", { db: (db) => { const copy = structuredClone(db.collections.weaverStock[0]); copy.weaverId = "usr_c"; copy._id = "stock_usr_c_TZ-SASA-01"; db.collections.weaverStock.push(copy); } }, /unexpectedly restocked on weaver usr_c/],
+      ["postIntercept refund amountFen mutated to 1 (#360)", { db: (db) => { db.collections.refunds[0].amountFen = 1; } }, /refund\.amountFen must be 5800/],
+      ["step07 control branch missing pre-pickup freight (#360)", { s07: (s) => { s.collections.shipments[0].shippingCostFen = 0; s.collections.ledgerEntries = s.collections.ledgerEntries.filter((e) => e._id !== "ship_fee:pkg_c"); } }, /control step07: expected shippingCostFen=350/],
+      ["twin extra uncancelled rebooking for preCancel (#360)", { chaos: (c) => { c.submittedOnlinePosts.push({ ts: baseMs + 900, carrierCode: "yunda", orderIds: [extPre], trackingNos: ["YT_REBOOK"] }); } }, /expected exactly 3 submittedOnlinePosts/],
     ];
 
     for (const [label, mut, pattern] of mutations) {
