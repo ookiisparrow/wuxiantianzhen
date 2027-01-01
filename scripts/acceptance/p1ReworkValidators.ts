@@ -261,6 +261,11 @@ export function validateP1ReworkArtifacts(params: {
   assert.equal(ctrlRev.finalDecisionBy, "revacc_rev_01", `control: expected finalDecisionBy=revacc_rev_01, got ${String(ctrlRev.finalDecisionBy)}`);
   const ctrlDecs = allDecisions.filter((d) => d.reviewId === ctrlRev._id);
   assert.equal(ctrlDecs.length, 1, `control: expected 1 reviewDecision, got ${ctrlDecs.length}`);
+  assert.equal(ctrlDecs[0]?.reviewerId, "revacc_rev_01", `control: decision reviewerId mismatch: ${String(ctrlDecs[0]?.reviewerId)}`);
+  assert(ctrlDecs[0]?.verdict === "pass" || ctrlDecs[0]?.verdict === "exquisite", `control: decision verdict must be pass or exquisite, got ${String(ctrlDecs[0]?.verdict)}`);
+  if (ctrlRev.verdict !== undefined) {
+    assert.equal(ctrlDecs[0]?.verdict, ctrlRev.verdict, "control: decision verdict must match photoReview.verdict");
+  }
   checksPassed.push("p1_02_normal_control_single_blind_qc");
 
   const rewReviews = allReviews.filter((r) => r.targetId === reworkBranch.packageId);
@@ -276,9 +281,11 @@ export function validateP1ReworkArtifacts(params: {
   assert(typeof rewRev1.rejectReason === "string" && rewRev1.rejectReason.trim().length > 0, "rejectReworkBranch: rev1 missing non-empty rejectReason");
   const rew1Decs = allDecisions.filter((d) => d.reviewId === rewRev1._id);
   assert.equal(rew1Decs.length, 1, `rejectReworkBranch: rev1 expected 1 reviewDecision, got ${rew1Decs.length}`);
+  assert.equal(rew1Decs[0]?.reviewerId, "revacc_rev_01", `rejectReworkBranch: rev1 decision reviewerId mismatch: ${String(rew1Decs[0]?.reviewerId)}`);
   assert.equal(rew1Decs[0]?.verdict, "reject", "rejectReworkBranch: rev1 decision verdict must be reject");
 
   assert.equal(rewRev2.status, "approved", `rejectReworkBranch: rev2 expected approved, got ${String(rewRev2.status)}`);
+  assert.equal(rewRev2.finalDecisionBy, "revacc_rev_01", `rejectReworkBranch: rev2 expected blind reviewer revacc_rev_01, got ${String(rewRev2.finalDecisionBy)}`);
   assert.notEqual(rewRev2.duplicateFlag, true, "rejectReworkBranch: rev2 expected duplicateFlag !== true");
   assert(Number(rewRev2.createdAt) >= Number(rewRev1.decidedAt ?? 0), "rejectReworkBranch: rev2.createdAt must be >= rev1.decidedAt");
   const rew1Files = toStringList(rewRev1.photoFileIds);
@@ -287,11 +294,20 @@ export function validateP1ReworkArtifacts(params: {
   const rew2Hashes = toStringList(rewRev2.imageHashes);
   assert(rew1Files.length >= 2 && rew2Files.length >= 2, "rejectReworkBranch: both reviews require >= 2 photoFileIds");
   assert(rew1Hashes.length >= 2 && rew2Hashes.length >= 2, "rejectReworkBranch: both reviews require >= 2 imageHashes");
-  assertDisjointStrings(rew1Files, rew2Files, "rejectReworkBranch.photoFileIds");
-  assertDisjointStrings(rew1Hashes, rew2Hashes, "rejectReworkBranch.imageHashes");
+  assert.equal(new Set(rew2Hashes).size, rew2Hashes.length, "rejectReworkBranch: rev2 imageHashes must be unique");
+  assert.equal(new Set(rew2Files).size, rew2Files.length, "rejectReworkBranch: rev2 photoFileIds must be unique");
+  for (const other of allReviews) {
+    if (other._id === rewRev2._id) continue;
+    assertDisjointStrings(toStringList(other.photoFileIds), rew2Files, `rejectReworkBranch.rev2 vs ${String(other._id)} photoFileIds`);
+    assertDisjointStrings(toStringList(other.imageHashes), rew2Hashes, `rejectReworkBranch.rev2 vs ${String(other._id)} imageHashes`);
+  }
   const rew2Decs = allDecisions.filter((d) => d.reviewId === rewRev2._id);
   assert.equal(rew2Decs.length, 1, `rejectReworkBranch: rev2 expected 1 reviewDecision, got ${rew2Decs.length}`);
+  assert.equal(rew2Decs[0]?.reviewerId, "revacc_rev_01", `rejectReworkBranch: rev2 decision reviewerId mismatch: ${String(rew2Decs[0]?.reviewerId)}`);
   assert(rew2Decs[0]?.verdict === "pass" || rew2Decs[0]?.verdict === "exquisite", "rejectReworkBranch: rev2 decision must be pass or exquisite");
+  if (rewRev2.verdict !== undefined) {
+    assert.equal(rew2Decs[0]?.verdict, rewRev2.verdict, "rejectReworkBranch: rev2 decision verdict must match photoReview.verdict");
+  }
 
   const reworkChecks = isRecord(summary.reworkChecks) ? summary.reworkChecks : {};
   assert.equal(reworkChecks.weaverWorkRejectBannerVerified, true, "rejectReworkBranch: weaverWorkRejectBannerVerified must be true");
@@ -334,11 +350,21 @@ export function validateP1ReworkArtifacts(params: {
   assert.equal(dupRev2.duplicateFlag, false, "duplicatePhotoBranch: rev2 must have duplicateFlag === false");
   assert(Number(dupRev2.createdAt) >= Number(dupRev1.decidedAt ?? 0), "duplicatePhotoBranch: rev2.createdAt must be >= rev1.decidedAt");
   const dup2Hashes = toStringList(dupRev2.imageHashes);
+  const dup2Files = toStringList(dupRev2.photoFileIds);
   assert(dup2Hashes.length >= 2 && new Set(dup2Hashes).size === dup2Hashes.length, "duplicatePhotoBranch: rev2 must have distinct fresh imageHashes");
-  assertDisjointStrings(dup1Hashes, dup2Hashes, "duplicatePhotoBranch.imageHashes");
-  assertDisjointStrings(toStringList(dupRev1.photoFileIds), toStringList(dupRev2.photoFileIds), "duplicatePhotoBranch.photoFileIds");
+  assert(dup2Files.length >= 2 && new Set(dup2Files).size === dup2Files.length, "duplicatePhotoBranch: rev2 must have distinct fresh photoFileIds");
+  for (const other of allReviews) {
+    if (other._id === dupRev2._id) continue;
+    assertDisjointStrings(toStringList(other.imageHashes), dup2Hashes, `duplicatePhotoBranch.rev2 vs ${String(other._id)} imageHashes`);
+    assertDisjointStrings(toStringList(other.photoFileIds), dup2Files, `duplicatePhotoBranch.rev2 vs ${String(other._id)} photoFileIds`);
+  }
   const dup2Decs = allDecisions.filter((d) => d.reviewId === dupRev2._id);
   assert.equal(dup2Decs.length, 1, `duplicatePhotoBranch: rev2 expected 1 blind reviewDecision, got ${dup2Decs.length}`);
+  assert.equal(dup2Decs[0]?.reviewerId, "revacc_rev_01", `duplicatePhotoBranch: rev2 decision reviewerId mismatch: ${String(dup2Decs[0]?.reviewerId)}`);
+  assert(dup2Decs[0]?.verdict === "pass" || dup2Decs[0]?.verdict === "exquisite", `duplicatePhotoBranch: rev2 decision verdict must be pass or exquisite, got ${String(dup2Decs[0]?.verdict)}`);
+  if (dupRev2.verdict !== undefined) {
+    assert.equal(dup2Decs[0]?.verdict, dupRev2.verdict, "duplicatePhotoBranch: rev2 decision verdict must match photoReview.verdict");
+  }
   assert.equal(dupRev2.finalDecisionBy, "revacc_rev_01", "duplicatePhotoBranch: rev2 must be approved by blind reviewer revacc_rev_01");
 
   const dupChecks = isRecord(summary.duplicateChecks) ? summary.duplicateChecks : {};
@@ -391,6 +417,29 @@ export function validateP1ReworkArtifacts(params: {
 
   const batchDoc = (snapFinal.collections.settlementBatches ?? []).find((b) => b._id === batchId);
   assert(batchDoc && batchDoc.status === "paid", `Paid settlement batch ${batchId} missing`);
+  const batchItems = Array.isArray(batchDoc.items) ? (batchDoc.items as Array<Record<string, unknown>>) : [];
+  const seedItem = batchItems.find((i) => i.weaverId === returnedWeaverId);
+  assert(seedItem && seedItem.status === "failed", `Returned seed batch item missing for ${returnedWeaverId}`);
+  const seedPkgIds = Array.isArray(seedItem.packageIds) ? seedItem.packageIds.map(String).filter(Boolean) : [];
+  assert(seedPkgIds.length >= 1, `Returned seed batch item for ${returnedWeaverId} must list >= 1 packageId`);
+  for (const pid of seedPkgIds) {
+    const seedPkg = (snapFinal.collections.orderPackages ?? []).find((p) => p._id === pid);
+    assert(seedPkg, `Returned seed package ${pid} missing in final orderPackages`);
+    assert.equal(seedPkg.assignedWeaverId, returnedWeaverId, `Returned seed package ${pid} assignedWeaverId mismatch`);
+    assert.equal(seedPkg.status, "settled_ready", `Returned seed package ${pid} must stay settled_ready`);
+    assert.equal(seedPkg.settledBatchId, undefined, `Returned seed package ${pid} settledBatchId must remain undefined`);
+  }
+  const step09Path = path.join(runDir, "db-snapshot-step09-d7-accrued.json");
+  const step09Listed = Array.isArray(summary.steps) && summary.steps.some((s) => isRecord(s) && String(s.evidence ?? "").includes("db-snapshot-step09-d7-accrued.json"));
+  if (fs.existsSync(step09Path) || step09Listed) {
+    assert(fs.existsSync(step09Path), "Missing declared db-snapshot-step09-d7-accrued.json");
+    const snapStep09 = readJsonObject(step09Path) as unknown as PersistedDbSnapshot;
+    for (const br of allBranches) {
+      assert.equal((snapStep09.collections.orderPackages ?? []).find((p) => p._id === br.packageId)?.status, "settled_ready", `step09: ${br.packageId} must be settled_ready`);
+      assert.equal(Number((snapStep09.collections.weaverAccounts ?? []).find((a) => a.userId === br.fulfillWeaverId)?.payableBalanceFen ?? 0), 2800, `step09: ${br.fulfillWeaverId} payableBalanceFen must be 2800`);
+      assert.equal((snapStep09.collections.ledgerEntries ?? []).filter((e) => e._id === `accrue:${br.packageId}`).length, 1, `step09: expected 1 accrue:${br.packageId}`);
+    }
+  }
   checksPassed.push("p1_02_single_fulfillment_and_ledger_integrity");
 
   const previewAudit = isRecord(summary.previewAudit) ? summary.previewAudit : {};
