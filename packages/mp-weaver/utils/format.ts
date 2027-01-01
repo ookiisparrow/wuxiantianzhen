@@ -13,7 +13,7 @@ export type FormattedPackage = {
   isReadyStockReuse: boolean; bagQrCode: string; bagShortDisplay: string; shipmentStatus: string; boundTrackingNo: string; trackingLast4: string;
   expectedPickupText: string; courierName: string; courierPhone: string; reshipRequested: boolean; earlyRefundPending: boolean; pendingStockQc: boolean; isStallPrompted: boolean;
   photoManualCheck: boolean;
-  aftersaleState: string; aftersaleNoticeText: string; isFrozen: boolean; hasRejectionHint: boolean; rejectTagsText: string; rejectReasonText: string;
+  aftersaleState: string; aftersaleNoticeText: string; isFrozen: boolean; hasRejectionHint: boolean; rejectTagsText: string; rejectReasonText: string; rejectBannerText: string;
   labelVerified: boolean; buyerProvince: string; buyerCity: string; title: string; totalQty: number; craftFen: number;
   craftYuan: string; craftYuanShort: string; colorDots: YarnColorMeta[]; yarnNamesText: string; dueText: string;
   offerExpireAt?: number; stepIndex: number; statusText: string; isHeadMaking: boolean;
@@ -125,6 +125,17 @@ export function shouldShowLoadError(err: unknown): boolean {
 
 export const shortBagTail = (code: string): string => /(\d{3})$/.exec(code)?.[1] || code || "待贴号";
 
+export function formatRejectBannerDetail(rejectTagsText: string, rejectReasonText: string): string {
+  const tags = String(rejectTagsText || "").trim();
+  const reason = String(rejectReasonText || "").trim();
+  if (tags && reason) {
+    if (reason === tags || reason.includes(tags)) return reason;
+    if (tags.includes(reason)) return tags;
+    return `${tags} · ${reason}`;
+  }
+  return tags || reason || "请调整后重拍上传";
+}
+
 export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
   const items = Array.isArray(p.itemsSnapshot) ? p.itemsSnapshot : [];
   const title = items.length > 1
@@ -168,7 +179,7 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
     reshipRequested: Boolean(sp?.reshipRequestedAt), earlyRefundPending: Boolean(p.earlyRefundPendingAt), pendingStockQc: Boolean(p.pendingStockQcAt), isStallPrompted: Boolean(p.stallPromptedAt),
     photoManualCheck,
     aftersaleState: asState, aftersaleNoticeText, isFrozen, hasRejectionHint: Boolean(rejectTagsText || rejectReasonText),
-    rejectTagsText, rejectReasonText, labelVerified, buyerProvince: p.buyerProvince || "", buyerCity: p.buyerCity || "",
+    rejectTagsText, rejectReasonText, rejectBannerText: formatRejectBannerDetail(rejectTagsText, rejectReasonText), labelVerified, buyerProvince: p.buyerProvince || "", buyerCity: p.buyerCity || "",
     title, totalQty, craftFen, craftYuan: fenToYuanText(craftFen), craftYuanShort: formatShortYuan(craftFen),
     colorDots, yarnNamesText: colorDots.map((c) => c.name).join(" · "), dueText: formatDueDateText(p.dueAt, p.isReadyStockReuse),
     ...(typeof p.offerExpireAt === "number" && Number.isFinite(p.offerExpireAt) ? { offerExpireAt: p.offerExpireAt } : {}),

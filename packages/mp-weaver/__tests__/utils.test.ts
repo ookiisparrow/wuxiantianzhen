@@ -22,6 +22,7 @@ const formatMod = await loadUtil<{
   formatDueDateText: (dueAt?: number, isReadyStockReuse?: boolean) => string;
   formatPackageForV10: (p: Record<string, unknown>) => Record<string, unknown>;
   formatPauseUntilLabel: (pauseUntil?: number, nowMs?: number) => string;
+  formatRejectBannerDetail: (rejectTagsText: string, rejectReasonText: string) => string;
   formatShortYuan: (fen: number) => string;
   formatWeaverIncomeEntry: (e: Record<string, unknown>, hasBankCard: boolean) => Record<string, unknown>;
   resolveYarnSwatch: (code: string, fallbackName?: string) => { code: string; name: string; hex: string };
@@ -266,6 +267,29 @@ test("mp-weaver format: formatWeaverIncomeEntry distinguishes returned advance, 
   const normalSettled = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_n2", title: "小萨萨", qty: 1, craftFeeFen: 2800, status: "settled" }, true);
   assert.equal(normalSettled.subText, "已打款到你的收款储蓄卡");
   assert.equal(normalSettled.valClass, "c-ok");
+});
+
+test("mp-weaver format: formatRejectBannerDetail and formatPackageForV10 deduplicate identical reject tags and reason (#354)", () => {
+  assert.equal(formatMod.formatRejectBannerDetail("五官歪斜、瘪塌露棉", "五官歪斜、瘪塌露棉"), "五官歪斜、瘪塌露棉");
+  assert.equal(formatMod.formatRejectBannerDetail("五官歪斜", "左耳比右耳高一圈"), "五官歪斜 · 左耳比右耳高一圈");
+  assert.equal(formatMod.formatRejectBannerDetail("五官歪斜、瘪塌露棉", "五官歪斜"), "五官歪斜、瘪塌露棉");
+  assert.equal(formatMod.formatRejectBannerDetail("五官歪斜", "请调整五官歪斜并补棉"), "请调整五官歪斜并补棉");
+  assert.equal(formatMod.formatRejectBannerDetail("五官歪斜", ""), "五官歪斜");
+  assert.equal(formatMod.formatRejectBannerDetail("", "光线偏暗请重拍"), "光线偏暗请重拍");
+  assert.equal(formatMod.formatRejectBannerDetail("", ""), "请调整后重拍上传");
+
+  const dupRework = formatMod.formatPackageForV10({
+    _id: "pkg_rej_dup",
+    channel: "douyin_online",
+    status: "making",
+    queueSeq: 1,
+    latestRejectPartTags: ["五官歪斜", "瘪塌露棉"],
+    latestRejectReason: "五官歪斜、瘪塌露棉",
+    itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1, craftFeeFen: 2800 }],
+  });
+  assert.equal(dupRework.rejectTagsText, "五官歪斜、瘪塌露棉");
+  assert.equal(dupRework.rejectReasonText, "五官歪斜、瘪塌露棉");
+  assert.equal(dupRework.rejectBannerText, "五官歪斜、瘪塌露棉");
 });
 
 test("mp-weaver format: syncWeaverTabBadges caps counts at 99+ and removes badges when zero", () => {
