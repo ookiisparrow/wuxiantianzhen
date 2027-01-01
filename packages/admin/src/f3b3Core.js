@@ -123,7 +123,7 @@ export function downloadBlobFile(/** @type {string} */ filename, /** @type {Blob
   a.click(); setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 export const downloadTextFile = (/** @type {string} */ filename, /** @type {string} */ content) =>
-  downloadBlobFile(filename, new Blob(["\uFEFF" + content], { type: "text/csv;charset=utf-8;" }));
+  downloadBlobFile(filename, new Blob(["\uFEFF" + String(content ?? "").replace(/^\uFEFF+/, "")], { type: "text/csv;charset=utf-8;" }));
 
 /** @type {ReadonlyArray<[number, number, number, number, ReadonlyArray<number>] | null>} */
 const QR_EC_M_TABLE = [
