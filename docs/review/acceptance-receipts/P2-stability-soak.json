@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "P2-stability-soak",
+  "runId": "p2-ms-01",
+  "runnerVersion": "v2.2-receipt",
+  "outcome": "passed",
+  "failureClass": null,
+  "firstBreakpoint": null,
+  "lastPassedStep": "6　形式化与包体红线",
+  "recordedAtUtc": "2027-01-01T16:58:01.679Z",
+  "recordedAtCst": "2027-01-02 00:58:01.679",
+  "gitHead": "ee19d9effeec11891a90f55d4a4c53667bc02132",
+  "shortCommit": "ee19d9ef",
+  "watchedWorktreeClean": true,
+  "watchedTreeHash": "4a4eca8396e9d94ab6f61bde6e3405ef7d485dd557eff4ca21d80ff20aca5c9d",
+  "packageTreeHashes": {
+    "packages/shared/src": "565d10671fb44f64f6284cf666319347147cd2318ef855e524dc50b8ba87d48f",
+    "packages/cloud/src": "58676375958846634cf446a8feb731eb441c37913a89aeda675ffdcb107e3e89",
+    "packages/workstation/src": "1c25a5b86f8c5357ada3449b056cea9a03d8d51a94c7a4e23e77d5509d149ffe",
+    "packages/admin/src": "161c9e1e5ec3ebac8596fb49d4f3a0b7f89e6f558800f72c33a329da5160b42b",
+    "packages/mp-weaver": "ca714c46d409a3d7be7583e7af12ce5bdcd6b74db81146452a940577d2e862fd"
+  },
+  "validatorDigest": "26e82eb5194669f14e3ac2bafa997a7ef5300f0da885c5146f6fd94c3b3a2e7c",
+  "orderRef": {
+    "externalOrderId": "6926200088222290668",
+    "orderId": "ord_0myd7gcw477c3bf90f0",
+    "packageId": "pkg_0myd7gcw4be0ce4b3eb",
+    "settlementBatchId": "batch_20270116"
+  },
+  "steps": [
+    {
+      "stepId": "1　模糊测试500轮",
+      "verdict": "passed",
+      "evidenceFiles": [
+        "01-fuzz-500.json",
+        "01-fuzz-500.tap.log"
+      ]
+    },
+    {
+      "stepId": "2　72小时浸泡",
+      "verdict": "passed",
+      "evidenceFiles": [
+        "02-soak-72h.json"
+      ]
+    },
+    {
+      "stepId": "3　30天压测与尖峰",
+      "verdict": "passed",
+      "evidenceFiles": [
+        "03-plan-b-30day.json",
+        "plan-b-30day-persisted-db.json"
+      ]
+    },
+    {
+      "stepId": "4　断电重启与并发核销",
+      "verdict": "passed",
+      "evidenceFiles": [
+        "04-wal-crash-recovery.json",
+        "db-snapshot-step04-pre-recovery.json",
+        "db-snapshot-final.json"
+      ]
+    },
+    {
+      "stepId": "5　账本与库存核验",
+      "verdict": "passed",
+      "evidenceFiles": [
+        "05-ledger-stock-invariants.json"
+      ]
+    },
+    {
+      "stepId": "6　形式化与包体红线",
+      "verdict": "passed",
+      "evidenceFiles": [
+        "06-formal-and-cloud-bundle.json",
+        "06-formal-tlc.log"
+      ]
+    }
+  ],
+  "financialSummary": {
+    "orderPaidFen": 54064900,
+    "yarnAccrualFen": 30150,
+    "freightNetFen": 28700,
+    "craftFeeFen": 131100,
+    "settledPaidFen": 144450,
+    "returnedRetainedFen": 0,
+    "ledgerTotalDebitFen": 357940,
+    "ledgerTotalCreditFen": 357940,
+    "reconcileOk": true
+  },
+  "policyAssumptions": [
+    "cloud-bundle-lt-990KiB-headroom-ge-15KiB"
+  ],
+  "scopeBoundaries": [
+    "local-isolated-load-envelope"
+  ],
+  "evidenceDigests": {
+    "00-doctor.json": {
+      "sha256": "23bfb051e0d23f587a60ecd5c7f89b87918adb5b7e51b323803145639a4ab253",
+      "bytes": 343
+    },
+    "01-fuzz-500.json": {
+      "sha256": "207c978a598bea656c505f64aad6c3b53df2df6a8ecf584e05c55f93ce7f846b",
+      "bytes": 468
+    },
+    "01-fuzz-500.tap.log": {
+      "sha256": "36b6f58062498a278d7f0d9ae662bbc358a4784d6a8bdc163c19f7907f5742bc",
+      "bytes": 5981
+    },
+    "02-soak-72h.json": {
+      "sha256": "0ce50c57d05fa8b82c1b8b57f0e763089f2473cd571563f57a3208f1efb2d810",
+      "bytes": 3427
+    },
+    "03-plan-b-30day.json": {
+      "sha256": "a31b8b20ffb298c5aacd8ba54e020b0a12d793af9cbea58527a8989650d27517",
+      "bytes": 4877
+    },
+    "04-wal-crash-recovery.json": {
+      "sha256": "410a140bf5fed87027868b9c6540d659449ee1d72e3d4c01950063ed5d3b3509",
+      "bytes": 561
+    },
+    "05-ledger-stock-invariants.json": {
+      "sha256": "c8bbca40d729bf58ca86996fc52afa9695c5b76c3db7243726897d9bb3f0408d",
+      "bytes": 899
+    },
+    "06-formal-and-cloud-bundle.json": {
+      "sha256": "082ccc3ccd558c38693500dd660d3c5cdba1a91cd3dc023723e2294ae58e1f7c",
+      "bytes": 1985
+    },
+    "06-formal-tlc.log": {
+      "sha256": "a9bd8039f565550a5d6f6d6b2eff18282fa49fb7a087c582a41e57978e9ffdb0",
+      "bytes": 7569
+    },
+    "cloud.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "db-snapshot-final.json": {
+      "sha256": "403154062e3f572c2e8b9ca2e4ff155bf278101abd740938ac61adfc2c36c63b",
+      "bytes": 148523
+    },
+    "db-snapshot-step04-pre-recovery.json": {
+      "sha256": "b9043b347d1853ff130fca0be26fd6b47532423a38bd795fbf2cb810f6a0aa41",
+      "bytes": 99417
+    },
+    "plan-b-30day-persisted-db.json": {
+      "sha256": "44f67da602d3dfd8d9bd0ef2035167317ecc545045d3cd6e60b698b7e0e0722a",
+      "bytes": 14805574
+    },
+    "twin-chaos-state-final.json": {
+      "sha256": "2c0e64af25802dd452c8075a1f09335db44c3a2c3e417e53ef6ac0da02f93cd8",
+      "bytes": 16402
+    },
+    "twin.log": {
+      "sha256": "d4fc62947e9a06c9a5d8a713b1b585621f06036daaf6ee0fc4c62ac0a824c24e",
+      "bytes": 57
+    },
+    "webhook-alerts.json": {
+      "sha256": "01e2e21d216ccc4ba85987b560bfa1133bb5cfe2397b882b1f0b89f6cb54d609",
+      "bytes": 8229
+    },
+    "workstation.log": {
+      "sha256": "d5855ed36fc9f6c00aaa1d32b00eeda42af3d244ca6312d3eb37f042e3de5b4d",
+      "bytes": 142
+    }
+  },
+  "redactionAudit": {
+    "scannedFiles": 18,
+    "piiLeakCount": 0,
+    "allowedOrderIds": [
+      "6926200088222290668",
+      "6926200088222291096",
+      "6926200088222291524"
+    ]
+  },
+  "validatorProof": {
+    "mode": "redacted_artifact_replay",
+    "checksPassed": [
+      "redaction_zero_pii",
+      "evidence_sha256_manifest",
+      "step_evidence_and_cross_snapshot_ownership",
+      "p2_fuzz_500_five_suites_green",
+      "p2_soak_72h_864_ticks_zero_drift_zero_deadlock",
+      "p2_plan_b_30day_p95_drain_and_out_of_order",
+      "p2_wal_sigkill_2cycle_recovery_and_concurrent_payout",
+      "p2_persisted_double_entry_ledger_and_stock_zero_drift",
+      "p2_six_tla_formal_models_and_cloud_bundle_budget",
+      "artifact_version_bound"
+    ],
+    "bankNegativeControlsRejected": 0,
+    "consoleProbesVerified": []
+  },
+  "receiptKind": "milestone",
+  "receiptDigest": "e8cb082e9cb26f548eaa3c595c83e6ce75c90b4b9fe5a763846b970e02317128"
+}

@@ -271,6 +271,16 @@ async function runScenario(args: string[]): Promise<void> {
     });
     return;
   }
+  if (scenarioRaw === "P2-stability-soak") {
+    const mod = await import("./p2StabilitySoakRunner.ts");
+    await mod.runP2StabilitySoakAcceptance({
+      runId,
+      outDir,
+      recordReceipt: !parsed.values["no-record"],
+      commitReceipt: Boolean(parsed.values["commit-receipt"]),
+    });
+    return;
+  }
   throw new Error(`No dedicated runner implemented yet for scenario "${scenarioRaw}"`);
 }
 

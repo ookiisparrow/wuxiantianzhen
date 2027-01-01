@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { parseArgs } from "node:util";
 import {
   DAY_MS, HOUR_MS, MINUTE_MS, computeTaxBrakeSafeStock, evaluatePageCaptureOverflow, formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, nextNonFourShortSeq,
   type CloudActionOutput, type CloudCallArgs, type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
@@ -21,10 +22,11 @@ import {
 } from "@wxtz/workstation";
 import { BASE_YARNS } from "../dev/catalog.mjs";
 import {
-  SimHttpClient, createRng, formatCstDateTime, parseCsvLine, parseYuanStringToFen,
+  SimHttpClient, createRng, formatCstDateTime, parseCsvLine, parseYuanStringToFen, percentile,
   readDbSnapshot, runBounded, startIsolatedServer, verifyPersistedDoubleEntryLedger,
   type IsolatedServerHandle,
 } from "./_lib/cloudSim.ts";
+import { runPlanBP2Thresholds, saveSanitizedPlanBDb } from "./_lib/planBP2Benchmarks.ts";
 
 const SIM_PORT = Number(process.env.WXTZ_PLAN_B_PORT || 3898);
 const SIM_HOST = "127.0.0.1";
@@ -125,6 +127,14 @@ function verifyBankCsv(csvContent: string, expectedPayees: number, expectedTotal
 }
 
 async function main(): Promise<void> {
+  const cli = parseArgs({
+    options: {
+      out: { type: "string" },
+      "save-redacted-db": { type: "string" },
+    },
+    strict: false,
+    allowPositionals: false,
+  });
   const tStart = performance.now(), runId = `sim-plan-b-${Date.now()}`;
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-sim-plan-b-"));
   const tmpDataDir = path.join(tmpRoot, "data"), tmpHotFolder = path.join(tmpRoot, "hotfolder");
@@ -217,7 +227,7 @@ async function main(): Promise<void> {
 
     await api.admin("admin.toggleStyleEnrollment", { weaverId: weavers[0]!.userId, skuCode: "SKU-SIM-20", certified: true });
     await api.admin("admin.toggleStyleEnrollment", { weaverId: weavers[1]!.userId, skuCode: "SKU-SIM-20", certified: true });
-    await api.admin("admin.upsertProduct", { _id: "prod_sim_01_ready", skuCode: "SKU-SIM-01", saleType: "ready_stock", title: "现货·天真手作挂件 01", priceFen: 4800, buyerShipFeeFen: 0, isOnSale: true, sortOrder: 99, coverFileIds: [], detailFileIds: [] });
+    await api.admin("admin.upsertProduct", { _id: "prod_sim_01_ready", skuCode: "SKU-SIM-01", saleType: "ready_stock", title: "现货·天真手作挂件 01", priceFen: styles[0]!.retailPriceFen, buyerShipFeeFen: 0, isOnSale: true, sortOrder: 99, coverFileIds: [], detailFileIds: [] });
 
     const baselineStockPlan = await api.admin<Record<string, { craftCapacity: number; taxBrake: { brakeLevel: string } }>>("admin.liveSafeStockPlan", { horizonDays: 5, doudianShopId: "D1" });
     assert.ok(baselineStockPlan["SKU-SIM-01"]?.taxBrake.brakeLevel === "normal" && (baselineStockPlan["SKU-SIM-20"]?.craftCapacity ?? 9999) < (baselineStockPlan["SKU-SIM-01"]?.craftCapacity ?? 0) / 5);
@@ -286,10 +296,15 @@ async function main(): Promise<void> {
             skipSealCount++;
           } else {
             const subRes = await api.weaver<{ nextStatus: string; reviewId?: string }>(w.openid, "weaver.submitFinishedWork", photoPayload, dayAt(day, 15, 0));
-            assert.equal(subRes.nextStatus, "photo_review");
-            await api.reviewer("oid_reviewer_sim", await ensureReviewerToken(dayAt(day, 15, 30)), "reviewer.decide", { reviewId: subRes.reviewId!, verdict: "pass", dwellMs: 2600 }, dayAt(day, 15, 30));
-            assert.equal((await api.weaver<{ status: string }>(w.openid, "weaver.sealAndSubmit", { packageId: pkg._id, bagStickerCode: sticker, sealedPhotoFileId: `cloud://local/seal_${pkg._id}.jpg` }, dayAt(day, 16, 0))).status, "ready_to_ship");
-            qcPassedCount++;
+            if (subRes.nextStatus === "photo_review") {
+              await api.reviewer("oid_reviewer_sim", await ensureReviewerToken(dayAt(day, 15, 30)), "reviewer.decide", { reviewId: subRes.reviewId!, verdict: "pass", dwellMs: 2600 }, dayAt(day, 15, 30));
+              assert.equal((await api.weaver<{ status: string }>(w.openid, "weaver.sealAndSubmit", { packageId: pkg._id, bagStickerCode: sticker, sealedPhotoFileId: `cloud://local/seal_${pkg._id}.jpg` }, dayAt(day, 16, 0))).status, "ready_to_ship");
+              qcPassedCount++;
+            } else {
+              assert.equal(subRes.nextStatus, "awaiting_seal");
+              assert.equal((await api.weaver<{ status: string }>(w.openid, "weaver.sealAndSubmit", { packageId: pkg._id, bagStickerCode: sticker, sealedPhotoFileId: `cloud://local/seal_${pkg._id}.jpg` }, dayAt(day, 16, 0))).status, "ready_to_ship");
+              skipSealCount++;
+            }
           }
           sealedThisDay.push({ pkgId: pkg._id, extIds: pkg.externalOrderIds, weaverId: w.userId });
         }
@@ -573,6 +588,19 @@ async function main(): Promise<void> {
     assert.ok(payout2.payeeCount > 0 && payout2.decryptFailedWeavers.length === 0);
     const payout2CsvFen = verifyBankCsv(payout2.csvContent, payout2.payeeCount, payout2.totalAmountFen, "Batch #2");
     await api.admin("admin.confirmBankPayoutPaid", { batchId: payout2.batchId }, dayAt(28, 18, 0));
+
+    const p2Thresholds = await runPlanBP2Thresholds({
+      api,
+      dbFilePath,
+      baseDayMs: dayAt(29, 10, 0),
+      skuCodes: styles.slice(0, 17).map((s) => s.skuCode),
+      signedTrackers: fulfilledTrackers.filter((t) => t.stageTag === "normal_settle" && typeof t.signedAtMs === "number"),
+      weightSurchargeTrackers,
+      cancelledFullExtId: stage1RefundExtIds[0]!,
+      cancelledMadeExtId: stage3CancelledTrackers[0]!.externalOrderIds[0]!,
+      calcPercentile: percentile,
+    });
+
     assert.equal((await api.admin<{ mismatches: string[] }>("cron.dailySettleAndReconcile", { forceFullScan: true }, dayAt(30, 16, 0))).mismatches.length, 0);
     await api.admin("cron.weeklyGovernance", {}, dayAt(30, 17, 0));
     engine.dispose();
@@ -585,7 +613,9 @@ async function main(): Promise<void> {
     const { orders, orderPackages, externalOrderIndex, shipments, weaverStock } = readDbJson(dbFilePath).collections;
     const orderIdSet = new Set<string>(orders.map((o) => o._id)), pkgIdSet = new Set<string>(orderPackages.map((p) => p._id)), extIdxByKey = new Map<string, (typeof externalOrderIndex)[number]>(externalOrderIndex.map((x) => [x._id, x]));
     const douyinExtIds = orders.filter((o) => o.channel === "douyin_online" && o.externalOrderId).map((o) => o.externalOrderId!);
-    assert.ok(orderIdSet.size === orders.length && new Set(douyinExtIds).size === douyinExtIds.length && douyinExtIds.length === 8000);
+    const simDouyinExtIds = orders.filter((o) => !seedOrderIds.has(o._id) && o.channel === "douyin_online" && o.externalOrderId).map((o) => o.externalOrderId!);
+    const expectedSimDouyinOrders = 8000 + p2Thresholds.addedDouyinOrders;
+    assert.ok(orderIdSet.size === orders.length && new Set(douyinExtIds).size === douyinExtIds.length && simDouyinExtIds.length === expectedSimDouyinOrders, `expected simDouyin=${expectedSimDouyinOrders}, got sim=${simDouyinExtIds.length} total=${douyinExtIds.length}`);
     assert.ok(new Set(shipments.map((s) => s._id)).size === shipments.length && new Set(shipments.map((s) => s.packageId)).size === shipments.length);
     const orphanedShipments = shipments.filter((s) => !pkgIdSet.has(s.packageId)).length;
     const orphanedPackages = orderPackages.filter((p) => !seedPackageIds.has(p._id) && (p.orderIds.length === 0 || p.orderIds.some((oid) => !orderIdSet.has(oid) && !seedOrderIds.has(oid)) || (p.channel === "douyin_online" && p.externalOrderIds.some((e) => extIdxByKey.get(`douyin_online:${e}`)?.packageId !== p._id)))).length;
@@ -596,7 +626,11 @@ async function main(): Promise<void> {
     const refundRatePct = Number(((refundedDouyinOrders / douyinExtIds.length) * 100).toFixed(2));
     assert.ok(refundRatePct >= 17.5 && refundRatePct <= 20.0);
 
-    console.log(JSON.stringify({
+    if (typeof cli.values["save-redacted-db"] === "string" && cli.values["save-redacted-db"].trim()) {
+      saveSanitizedPlanBDb(dbFilePath, path.resolve(cli.values["save-redacted-db"].trim()));
+    }
+
+    const report = {
       ok: true, elapsedSec: Number(((performance.now() - tStart) / 1000).toFixed(2)),
       scale: {
         weaversSeeded: weavers.length, weaversJzh: 70, weaversNational: 70, weaversRemote: 10,
@@ -651,8 +685,16 @@ async function main(): Promise<void> {
         duplicateOrders: 0, duplicateShipments: 0, orphanedPackages, orphanedShipments,
         strandedCancelPickupPending: strandedCancelPickup,
       },
+      p2Thresholds,
       httpLatency: api.getLatencyStats(),
-    }, null, 2));
+    };
+    const reportJson = JSON.stringify(report, null, 2);
+    if (typeof cli.values.out === "string" && cli.values.out.trim()) {
+      const target = path.resolve(cli.values.out.trim());
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, `${reportJson}\n`, "utf8");
+    }
+    console.log(reportJson);
   } catch (err) {
     console.error("[PlanB-30Day-Sim] FAILED:", err instanceof Error ? err.stack || err.message : String(err));
     if (server?.logs.length) console.error("[dev-server logs tail]:\n" + server.logs.slice(-40).join("\n"));

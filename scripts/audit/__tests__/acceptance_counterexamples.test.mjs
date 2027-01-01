@@ -40,7 +40,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
   const tree = computeWatchedTreeState(repoRoot);
   const contract = getScenarioEvidenceContract(scenarioId);
-  const stepCount = contract ? contract.stepCount : scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : 10;
+  const stepCount = contract ? contract.stepCount : scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : scenarioId === "P2-stability-soak" ? 6 : 10;
   const steps = Array.from({ length: stepCount }, (_, idx) => {
     const req = contract ? contract.requiredStepEvidence[idx] ?? [] : [];
     return {
@@ -457,12 +457,39 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P3-real-store-wave1", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP2 = makeMinimalValidReceipt(REPO_ROOT, "P2-stability-soak");
-    assert.throws(() => validateReceiptIntegrity(forgedP2, "forged-p2"), /has no dedicated domain validator/);
+    const forgedP3 = makeMinimalValidReceipt(REPO_ROOT, "P3-real-store-wave1");
+    assert.throws(() => validateReceiptIntegrity(forgedP3, "forged-p3"), /has no dedicated domain validator/);
+
+    await assert.rejects(
+      () => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }),
+      /Missing summary\.evidenceHashes manifest for passing P2-stability-soak run/,
+    );
+
+    const p2MissingPolicyUnsigned = {
+      ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P2-stability-soak")),
+      orderRef: {
+        externalOrderId: "6926200087248621581",
+        orderId: "ord_p2_01",
+        packageId: "pkg_p2_01",
+        settlementBatchId: "batch_20270116",
+      },
+      policyAssumptions: [],
+      redactionAudit: {
+        scannedFiles: 1,
+        piiLeakCount: 0,
+        allowedOrderIds: ["6926200087248621581", "6926200087248621582", "6926200087248621583"],
+      },
+    };
+    delete p2MissingPolicyUnsigned.receiptDigest;
+    const p2MissingPolicy = { ...p2MissingPolicyUnsigned, receiptDigest: computeReceiptDigest(p2MissingPolicyUnsigned) };
+    assert.throws(
+      () => validateReceiptIntegrity(p2MissingPolicy, "p2-missing-policy"),
+      /cloud-bundle-lt-990KiB-headroom-ge-15KiB/,
+    );
 
     const p105MissingPolicyUnsigned = {
       ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim")),

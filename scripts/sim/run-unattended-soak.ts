@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { parseArgs } from "node:util";
 import {
   AppError,
   COLLECTIONS,
@@ -270,6 +273,13 @@ async function runSoak(): Promise<{
     { sub: "usr_admin_soak", role: "admin", exp: T0 + 30 * DAY_MS },
     SOAK_JWT_SECRET,
   );
+  let uncaughtExceptions = 0;
+  const onUncaught = (err: unknown) => {
+    uncaughtExceptions += 1;
+    console.error("[sim:soak] uncaught:", err instanceof Error ? err.stack || err.message : String(err));
+  };
+  process.on("uncaughtException", onUncaught);
+  process.on("unhandledRejection", onUncaught);
 
   try {
     // Configure cloud alert webhook via real admin route
@@ -1002,7 +1012,32 @@ async function runSoak(): Promise<{
       throw new Error(`Unexpected full world invariant violations: ${unexpectedFullViolations.join("; ")}`);
     }
 
-    const ok = Object.values(invariants).every((inv) => inv.passed);
+    const configDocs = await db.findWhere<{ _id: string } & Record<string, unknown>>(COLLECTIONS.CONFIG, {});
+    let expiredStuckLeaseCount = 0;
+    for (const doc of configDocs) {
+      const id = String(doc._id ?? "");
+      const isLease = id === "settlementBatchLock" || id === "dispatchTickLock" || id.startsWith("cronJob_");
+      if (!isLease) continue;
+      const status = typeof doc.status === "string" ? doc.status : "";
+      const expiresAt = typeof doc.expiresAt === "number" ? doc.expiresAt : 0;
+      const holderId = typeof doc.holderId === "string" ? doc.holderId : "";
+      if ((status === "running" || holderId.length > 0) && expiresAt > 0 && expiresAt < endNow) {
+        expiredStuckLeaseCount += 1;
+      }
+    }
+    const finalReconcile = await call("cron.dailySettleAndReconcile", {}, endNow, { invocationSource: "timer" });
+    const finalMismatches = finalReconcile.ok && finalReconcile.data && typeof finalReconcile.data === "object"
+      ? ((finalReconcile.data as { mismatches?: unknown[] }).mismatches ?? [])
+      : [];
+    const unexpectedDailyReconcileMismatches = finalMismatches.filter((m) => !String(m).includes("usr_w_mismatch")).length;
+    const unexpectedLedgerDriftCount = unexpectedFullViolations.length;
+
+    const ok =
+      Object.values(invariants).every((inv) => inv.passed)
+      && uncaughtExceptions === 0
+      && unexpectedLedgerDriftCount === 0
+      && unexpectedDailyReconcileMismatches === 0
+      && expiredStuckLeaseCount === 0;
     return {
       ok,
       simulation: {
@@ -1012,14 +1047,27 @@ async function runSoak(): Promise<{
         fiveMinuteWatchdogTicks: fiveMinWatchdogRuns,
         hourlyDispatchTicks: hourlyDispatchRuns,
         watchdogErrorTicks,
+        uncaughtExceptions,
+        unexpectedLedgerDriftCount,
+        unexpectedDailyReconcileMismatches,
+        expiredStuckLeaseCount,
       },
       invariants,
     };
   } finally {
     globalThis.fetch = originalFetch;
+    process.off("uncaughtException", onUncaught);
+    process.off("unhandledRejection", onUncaught);
   }
 }
 
+const cli = parseArgs({ options: { out: { type: "string" } }, strict: false, allowPositionals: false });
 const summary = await runSoak();
-console.log(JSON.stringify(summary, null, 2));
+const outJson = JSON.stringify(summary, null, 2);
+if (typeof cli.values.out === "string" && cli.values.out.trim()) {
+  const target = path.resolve(cli.values.out.trim());
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `${outJson}\n`, "utf8");
+}
+console.log(outJson);
 process.exitCode = summary.ok ? 0 : 1;
