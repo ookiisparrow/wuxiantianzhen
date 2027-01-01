@@ -28,9 +28,16 @@ import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
 import {
   assertP105BranchOwnershipAndChronology,
   assertP105Provenance,
+  assertP105Step10WeekAndClockParity,
+  assertP105SupplierExportAudits,
   assertRawSupplierYarnCsvMatchesAddress,
+  extractP105SupplierAudits,
+  formatCstCompactYmd,
+  normalizeWeekKey,
 } from "./p1YarnClaimHelpers.ts";
 export { assertRawSupplierYarnCsvMatchesAddress };
+import { sha256Hex } from "./redaction.ts";
+import { assertValidImageMagicBytes } from "./stepContracts.ts";
 import {
   assertCleanVerifiedMpConsole,
   assertExternalSignBackPropagated,
@@ -60,6 +67,7 @@ interface YarnClaimRef {
   claimId: string;
   weekKey: string;
   nextWeekKey: string;
+  step10ProbeAtMs?: number;
   exportBatchId: string;
   sendAddrId: string;
   fulfillWeaverId: string;
@@ -72,8 +80,6 @@ const EXPECTED_SUPPLIER_HEADER = [
 const SEED_YARN_CLAIM_ID = "claim_usr_w_live_01_2026W48";
 const SEED_YARN_OUT_ID = "yarn_out:claim_usr_w_live_01_2026W48";
 const ISO_WEEK_RE = /^\d{4}W(?:0[1-9]|[1-4]\d|5[0-3])$/;
-const EXACT_ONE_CLAIM_RE = /(?:^|[^\d])1 笔/;
-const EXACT_ZERO_CLAIM_RE = /(?:^|[^\d])0 笔/;
 const EXACT_ZERO_PICKUP_RE = /实揽发货 0 单/;
 const EXACT_ZERO_SIGN_RE = /签收 0 单/;
 const EXACT_THREE_SIGN_RE = /签收 3 单/;
@@ -99,17 +105,10 @@ const EXPECTED_F4_CONTROL_CODES: Readonly<Record<string, string | number>> = {
   invalidPositiveFloorOptionRejected: "VALIDATION_ERROR",
 };
 
-const normalizeWeekKey = (raw: string): string => raw.trim().toUpperCase().replace(/-/g, "");
-
 function readJsonObject(filePath: string): Record<string, unknown> {
   const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
   assert(isRecord(parsed), `Expected JSON object at ${filePath}`);
   return parsed;
-}
-
-function formatCstCompactYmd(utcMs: number): string {
-  const cst = new Date(utcMs + 8 * 3600_000);
-  return `${cst.getUTCFullYear()}${String(cst.getUTCMonth() + 1).padStart(2, "0")}${String(cst.getUTCDate()).padStart(2, "0")}`;
 }
 
 function parseBranchRef(raw: unknown, label: string, expectedQty: number): BranchRef {
@@ -141,7 +140,16 @@ function parseYarnClaimRef(raw: unknown): YarnClaimRef {
   assert(ISO_WEEK_RE.test(nextWeekKey), `Invalid yarnClaim.nextWeekKey format: "${nextWeekKey}"`);
   assert.notEqual(normalizeWeekKey(nextWeekKey), normalizeWeekKey(weekKey), "nextWeekKey must differ from claim weekKey");
   assert.equal(claimId, `claim_${fulfillWeaverId}_${weekKey}`, `yarnClaim.claimId mismatch: ${claimId}`);
-  return { claimId, weekKey, nextWeekKey, exportBatchId, sendAddrId, fulfillWeaverId };
+  const rawProbe = raw.step10ProbeAtMs;
+  let step10ProbeAtMs: number | undefined;
+  if (rawProbe !== undefined) {
+    assert(
+      typeof rawProbe === "number" && Number.isSafeInteger(rawProbe) && rawProbe > 0,
+      `Invalid yarnClaim.step10ProbeAtMs: ${String(rawProbe)}`,
+    );
+    step10ProbeAtMs = rawProbe;
+  }
+  return { claimId, weekKey, nextWeekKey, ...(step10ProbeAtMs !== undefined ? { step10ProbeAtMs } : {}), exportBatchId, sendAddrId, fulfillWeaverId };
 }
 
 function assertLedgerLines(
@@ -499,10 +507,21 @@ export async function validateP1YarnClaimArtifacts(params: {
     cardShot: path.join(runDir, "08a-step03-reviewer-card.jpg"),
     frontPreview: path.join(runDir, "08b-step03-preview-front.jpg"),
     sidePreview: path.join(runDir, "08c-step03-preview-side.jpg"),
+    inTransitShot: path.join(runDir, "16b-step08-mp-in-transit.jpg"),
+    receivedShot: path.join(runDir, "16c-step08-mp-received.jpg"),
   };
   for (const reqFile of Object.values(paths)) {
     assert(fs.existsSync(reqFile), `Missing required P1-05 artifact: ${path.basename(reqFile)}`);
   }
+  const inTransitShotBytes = fs.readFileSync(paths.inTransitShot);
+  const receivedShotBytes = fs.readFileSync(paths.receivedShot);
+  assertValidImageMagicBytes(inTransitShotBytes, "16b-step08-mp-in-transit.jpg");
+  assertValidImageMagicBytes(receivedShotBytes, "16c-step08-mp-received.jpg");
+  assert.notEqual(
+    sha256Hex(inTransitShotBytes),
+    sha256Hex(receivedShotBytes),
+    "Step 8 in-transit and received screenshots must be distinct images",
+  );
 
   const doctorDoc = readJsonObject(paths.doctor);
   const snap05 = readJsonObject(paths.step05) as unknown as PersistedDbSnapshot;
@@ -624,11 +643,6 @@ export async function validateP1YarnClaimArtifacts(params: {
     formatCstWeekKey(claim06.createdAt),
     `step06: yarnClaim.weekKey (${claimRef.weekKey}) must match claim.createdAt CST week (${formatCstWeekKey(claim06.createdAt)})`,
   );
-  assert.equal(
-    claimRef.nextWeekKey,
-    formatCstWeekKey(claim06.createdAt + 7 * 86_400_000),
-    `step06: yarnClaim.nextWeekKey (${claimRef.nextWeekKey}) must match claim.createdAt + 7d CST week (${formatCstWeekKey(claim06.createdAt + 7 * 86_400_000)})`,
-  );
   const claimExpectedCore = {
     claimId: claimRef.claimId,
     weaverId: wClaimId,
@@ -698,35 +712,14 @@ export async function validateP1YarnClaimArtifacts(params: {
       assert.deepEqual(manifestDoc[key], manifestVal[key], `step07: manifest top-level ${key} contradicts value.${key}`);
     }
   }
-  const assertSupplierAudits = (audits: ReadonlyArray<Record<string, unknown>>, label: string) => {
-    const expAuds = audits
-      .filter((a) => a.action === "exportSupplierYarnCsv")
-      .sort((a, b) => Number(a.createdAt ?? 0) - Number(b.createdAt ?? 0));
-    const redAuds = audits.filter((a) => a.action === "redownloadSupplierYarnCsv");
-    assert.equal(expAuds.length, 2, `${label}: expected exactly 2 exportSupplierYarnCsv audits (1 claim + 0 repeat), got ${expAuds.length}`);
-    assert.equal(redAuds.length, 1, `${label}: expected exactly 1 redownloadSupplierYarnCsv audit, got ${redAuds.length}`);
-    const [expFirst, expRepeat] = expAuds as [Record<string, unknown>, Record<string, unknown>];
-    const redAud = redAuds[0]!;
-    assert(
-      expFirst.targetId === claimRef.exportBatchId && EXACT_ONE_CLAIM_RE.test(String(expFirst.summary ?? "")),
-      `${label}: first exportSupplierYarnCsv audit must match ${claimRef.exportBatchId} with 1 claim`,
-    );
-    assert(
-      EXACT_ZERO_CLAIM_RE.test(String(expRepeat.summary ?? "")),
-      `${label}: repeat exportSupplierYarnCsv audit must record 0 claims, got "${String(expRepeat.summary ?? "")}"`,
-    );
-    assert(
-      redAud.targetId === claimRef.exportBatchId && EXACT_ONE_CLAIM_RE.test(String(redAud.summary ?? "")),
-      `${label}: redownloadSupplierYarnCsv audit must match ${claimRef.exportBatchId} with 1 claim`,
-    );
-    assert(
-      typeof expFirst.createdAt === "number" && typeof redAud.createdAt === "number" && typeof expRepeat.createdAt === "number" &&
-        claimExpectedCore.createdAt < expFirst.createdAt && expFirst.createdAt <= redAud.createdAt && expFirst.createdAt <= expRepeat.createdAt,
-      `${label}: supplier audit timestamp order invalid`,
-    );
-  };
-  assertSupplierAudits(snap07.collections.auditLog ?? [], "step07");
-  assertSupplierAudits(snapFinal.collections.auditLog ?? [], "final");
+  const supplierAudits07 = assertP105SupplierExportAudits({
+    audits: snap07.collections.auditLog ?? [],
+    exportBatchId: claimRef.exportBatchId,
+    normWeek,
+    claimCreatedAt: claimExpectedCore.createdAt,
+    manifestCreatedAt,
+    label: "step07",
+  });
   const wClaimUser07 = (snap07.collections.users ?? []).find((u) => u._id === wClaimId);
   const addrDoc07 = (snap07.collections.addresses ?? []).find((a) => a._id === claimRef.sendAddrId && a.ownerUserId === wClaimId);
   assert(wClaimUser07 && typeof wClaimUser07.weaverNo === "string", "step07: missing wClaim user doc");
@@ -755,6 +748,16 @@ export async function validateP1YarnClaimArtifacts(params: {
   );
   const receivedConfirmedAt: number = claim08.receivedConfirmedAt;
   assert.equal(Number((snap08.collections.weaverAccounts ?? []).find((a) => a.userId === wClaimId)?.yarnPoolBalanceFen), 70, "step08: receive confirm must not double-debit yarn pool");
+  assertP105SupplierExportAudits({
+    audits: snap08.collections.auditLog ?? [],
+    exportBatchId: claimRef.exportBatchId,
+    normWeek,
+    claimCreatedAt: claimExpectedCore.createdAt,
+    manifestCreatedAt,
+    receivedConfirmedAt,
+    label: "step08",
+  });
+  assert.deepEqual(extractP105SupplierAudits(snap08), supplierAudits07, "step08: supplier export audits mutated after step07");
   checksPassed.push("p1_05_three_way_claim_supplier_csv_and_receive_parity");
 
   assertP105BranchOwnershipAndChronology({
@@ -784,6 +787,7 @@ export async function validateP1YarnClaimArtifacts(params: {
       e.createdAt >= receivedConfirmedAt,
   );
   assert(zero09, "step09: missing independent zero-sign audit entry with timestamp >= step08 receivedConfirmedAt");
+  assert.deepEqual(extractP105SupplierAudits(snap09), supplierAudits07, "step09: supplier export audits mutated after step07");
   const logImports = (snapFinal.collections.auditLog ?? []).filter((e) => e.action === "importDouyinLogistics");
   const zeroAfter08 = logImports.find(
     (e) =>
@@ -798,18 +802,8 @@ export async function validateP1YarnClaimArtifacts(params: {
       zeroAfter08.createdAt < posImport.createdAt,
     "Missing independent Step 9 zero-sign control strictly after receivedConfirmedAt and before 3-sign import",
   );
-
-  assertP105BranchOwnershipAndChronology({
-    summary,
-    branchEntries,
-    allSnapshots,
-    snap05,
-    snap06,
-    snap10,
-    snapFinal,
-    claimCreatedAt: claim06.createdAt,
-    batchId,
-  });
+  assert.deepEqual(extractP105SupplierAudits(snap10), supplierAudits07, "step10: supplier export audits mutated after step07");
+  assert.deepEqual(extractP105SupplierAudits(snapFinal), supplierAudits07, "final: supplier export audits mutated after step07");
 
   for (const [label, br] of branchEntries) {
     assert.equal((snap10.collections.orderPackages ?? []).find((p) => p._id === br.packageId)?.status, "settled_ready", `step10: ${label} must be settled_ready`);
@@ -850,6 +844,17 @@ export async function validateP1YarnClaimArtifacts(params: {
   );
   const externalSignMs = Number(clockChecks.externalSignMs);
   const reconcileNowMs = Number(clockChecks.reconcileNowMs);
+  assertP105Step10WeekAndClockParity({
+    claimWeekKey: claimRef.weekKey,
+    claimCreatedAt: claim06.createdAt,
+    receivedConfirmedAt,
+    externalSignMs,
+    nextWeekKey: claimRef.nextWeekKey,
+    ...(claimRef.step10ProbeAtMs !== undefined ? { step10ProbeAtMs: claimRef.step10ProbeAtMs } : {}),
+    ...(f4Doc.probeAtUtcMs !== undefined ? { f4ProbeAtUtcMs: f4Doc.probeAtUtcMs } : {}),
+    snap10,
+    branchPackageIds: branchEntries.map(([, br]) => br.packageId),
+  });
 
   const finalLedger = snapFinal.collections.ledgerEntries ?? [];
   const batchDoc = (snapFinal.collections.settlementBatches ?? []).find((b) => b._id === batchId);
@@ -869,18 +874,6 @@ export async function validateP1YarnClaimArtifacts(params: {
       JSON.stringify([...claimItem.packageIds].map(String).sort()) === JSON.stringify([claimA.packageId, claimB.packageId].sort()),
     "wClaim batch item mismatch",
   );
-
-  assertP105BranchOwnershipAndChronology({
-    summary,
-    branchEntries,
-    allSnapshots,
-    snap05,
-    snap06,
-    snap10,
-    snapFinal,
-    claimCreatedAt: claim06.createdAt,
-    batchId,
-  });
 
   for (const [label, br] of branchEntries) {
     const ord = (snapFinal.collections.orders ?? []).find((o) => o._id === br.orderId);
