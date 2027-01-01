@@ -88,6 +88,25 @@ function inferFailureClass(summary: Record<string, unknown>, override?: FailureC
   return "product_bug";
 }
 
+function assertExpectedPassedSteps(
+  scenarioId: ScenarioId,
+  steps: ReadonlyArray<ReceiptStepEntry>,
+  evidenceDigests: Record<string, unknown>,
+  label: string,
+): void {
+  const expectedCount = scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : 10;
+  assert.equal(steps.length, expectedCount, `${label}: ${scenarioId} passed receipt requires ${expectedCount} steps, got ${steps.length}`);
+  for (let i = 0; i < expectedCount; i++) {
+    const s = steps[i]!;
+    assert.equal(s.verdict, "passed", `${label}: every ${scenarioId} step must be passed (step ${i + 1})`);
+    assert(s.stepId.startsWith(`${i + 1}　`), `${label}: step ${i + 1} expected prefix "${i + 1}　", got "${s.stepId}"`);
+    for (const ef of s.evidenceFiles) {
+      if (scenarioId === "P0-single-order" && /^(?:front|side)=/.test(ef)) continue;
+      assert(Object.hasOwn(evidenceDigests, ef), `${label}: step "${s.stepId}" references "${ef}" missing from evidenceDigests`);
+    }
+  }
+}
+
 export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): AcceptanceReceipt {
   assert(isRecord(raw), `${fileLabel}: receipt must be a JSON object`);
   assert.equal(raw.schemaVersion, 1, `${fileLabel}: unsupported schemaVersion`);
@@ -130,9 +149,8 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
     assert.equal(receipt.failureClass, null, `${fileLabel}: passed receipt must have failureClass=null`);
     assert.equal(receipt.firstBreakpoint, null, `${fileLabel}: passed receipt must have firstBreakpoint=null`);
     assert(Object.keys(receipt.evidenceDigests).length > 0, `${fileLabel}: passed receipt requires non-empty evidenceDigests`);
+    assertExpectedPassedSteps(receipt.scenarioId, receipt.steps, receipt.evidenceDigests, fileLabel);
     if (receipt.scenarioId === "P0-single-order") {
-      assert.equal(receipt.steps.length, 12, `${fileLabel}: P0-single-order passed receipt requires 12 steps`);
-      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P0 step must be passed`);
       assert(receipt.financialSummary !== null, `${fileLabel}: P0 passed receipt missing financialSummary`);
       assert.equal(
         receipt.financialSummary.ledgerTotalDebitFen,
@@ -144,8 +162,6 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     } else if (receipt.scenarioId === "P1-01-reassign" || receipt.scenarioId === "P1-02-rework") {
       const tag = receipt.scenarioId === "P1-01-reassign" ? "P1-01" : "P1-02";
-      assert(receipt.steps.length >= 10, `${fileLabel}: ${receipt.scenarioId} passed receipt requires >= 10 steps`);
-      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every ${receipt.scenarioId} step must be passed`);
       assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: ${receipt.scenarioId} requires >= 3 allowedOrderIds`);
       assert(receipt.financialSummary !== null, `${fileLabel}: ${receipt.scenarioId} passed receipt missing financialSummary`);
       assert.equal(receipt.financialSummary.orderPaidFen, 17400, `${fileLabel}: ${tag} orderPaidFen must be 17400`);
@@ -162,8 +178,6 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     } else if (receipt.scenarioId === "P1-03-cancel-restock") {
-      assert(receipt.steps.length >= 10, `${fileLabel}: P1-03-cancel-restock passed receipt requires >= 10 steps`);
-      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P1-03-cancel-restock step must be passed`);
       assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: P1-03-cancel-restock requires >= 3 allowedOrderIds`);
       assert(
         receipt.policyAssumptions.includes("F-4:allowNegativeYarnFloorFen=0(pending-final-decision)"),
@@ -185,8 +199,6 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     } else if (receipt.scenarioId === "P1-04-return-resale") {
-      assert(receipt.steps.length >= 10, `${fileLabel}: P1-04-return-resale passed receipt requires >= 10 steps`);
-      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P1-04-return-resale step must be passed`);
       assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: P1-04-return-resale requires >= 3 allowedOrderIds`);
       assert(
         receipt.policyAssumptions.includes("F-3:douyinReturnAdvanceBp=5000(pending-final-decision)"),
@@ -208,8 +220,6 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     } else if (receipt.scenarioId === "P1-05-yarn-claim") {
-      assert(receipt.steps.length >= 10, `${fileLabel}: P1-05-yarn-claim passed receipt requires >= 10 steps`);
-      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P1-05-yarn-claim step must be passed`);
       assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: P1-05-yarn-claim requires >= 3 allowedOrderIds`);
       assert(
         receipt.redactionAudit.allowedOrderIds.includes(receipt.orderRef.externalOrderId),
@@ -324,7 +334,13 @@ export async function verifyRunArtifacts(params: {
       `SCENARIO_VALIDATOR_UNIMPLEMENTED: ${scenarioId} has no dedicated domain validator; refusing to verify passing artifacts`,
     );
   }
-  const checksPassed: string[] = ["redaction_zero_pii", "evidence_sha256_manifest"];
+  const checksPassed: string[] = ["redaction_zero_pii", ...(rawEvidenceHashes ? ["evidence_sha256_manifest"] : [])];
+  if (outcome === "passed" && scenarioId.startsWith("P1-")) {
+    assert(rawEvidenceHashes !== null && Object.keys(rawEvidenceHashes).length > 0, `Missing summary.evidenceHashes manifest for passing ${scenarioId} run`);
+    const rawSteps = Array.isArray(summary.steps) ? summary.steps.filter(isRecord) : [];
+    const parsedSteps: ReceiptStepEntry[] = rawSteps.map((s) => ({ stepId: String(s.step ?? "unknown"), verdict: mapStepVerdict(s.verdict), evidenceFiles: parseEvidenceFiles(s.evidence) }));
+    assertExpectedPassedSteps(scenarioId, parsedSteps, evidenceDigests, "summary.json");
+  }
 
   if (outcome === "passed" && scenarioId === "P1-01-reassign") {
     const p1Res = validateP1ReassignArtifacts({ runDir, summary });

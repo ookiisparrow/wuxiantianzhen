@@ -3,12 +3,77 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { validateP1YarnClaimArtifacts } from "../../acceptance/p1YarnClaimValidators.ts";
+import { assertRawSupplierYarnCsvMatchesAddress, validateP1YarnClaimArtifacts } from "../../acceptance/p1YarnClaimValidators.ts";
 import { makeSolidPng } from "../../acceptance/redaction.ts";
 
-test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and rejects 50 domain mutations", async () => {
+test("P1-05 raw supplier CSV pre-redaction guard rejects middle-4 phone digit mutation and masking (#364)", () => {
+  const exportBatchId = "YARN_2026W53_20270101";
+  const claimId = "claim_usr_clm_2026W53";
+  const rawPhone = "13819001002";
+  const addrDoc = {
+    _id: "addr_p105_902",
+    ownerUserId: "usr_clm",
+    contactName: "林婉织",
+    contactPhone: rawPhone,
+    province: "浙江省",
+    city: "杭州市",
+    district: "拱墅区",
+    detail: "湖墅南路 902 号",
+  };
+  const mkRawBuf = (phone) =>
+    Buffer.from(
+      "\uFEFF" + [
+        "批次号,申领单号,收件人,手机号,省份,城市,区县,详细地址,供应商标准编码,数量,备注",
+        `${exportBatchId},${claimId},林婉织,${phone},浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-001,2,无限天真代发·ZJ26902`,
+        `${exportBatchId},${claimId},林婉织,${phone},浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-002,1,无限天真代发·ZJ26902`,
+      ].join("\r\n"),
+      "utf8",
+    );
+  const validBuf = mkRawBuf(rawPhone);
+  assertRawSupplierYarnCsvMatchesAddress({
+    exportCsvBuf: validBuf,
+    redownloadCsvBuf: Buffer.from(validBuf),
+    exportBatchId,
+    claimId,
+    addrDoc,
+    weaverNo: "ZJ26902",
+    expectedRawPhone: rawPhone,
+  });
+  const wrongMid4 = mkRawBuf("13800001002");
+  assert.throws(
+    () =>
+      assertRawSupplierYarnCsvMatchesAddress({
+        exportCsvBuf: wrongMid4,
+        redownloadCsvBuf: Buffer.from(wrongMid4),
+        exportBatchId,
+        claimId,
+        addrDoc,
+        weaverNo: "ZJ26902",
+        expectedRawPhone: rawPhone,
+      }),
+    /raw phone mismatch/,
+  );
+  const maskedBoth = mkRawBuf("138****1002");
+  assert.throws(
+    () =>
+      assertRawSupplierYarnCsvMatchesAddress({
+        exportCsvBuf: maskedBoth,
+        redownloadCsvBuf: Buffer.from(maskedBoth),
+        exportBatchId,
+        claimId,
+        addrDoc,
+        weaverNo: "ZJ26902",
+        expectedRawPhone: rawPhone,
+      }),
+    /unmasked 11-digit mobile/,
+  );
+});
+
+test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and rejects >=60 domain mutations", async () => {
   const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-p105-"));
   try {
+    const runId = "p105-syn-01";
+    const gitHead = "cabc7cf3";
     const extCtrl = "6926125087248621581";
     const extA = "6926125087248621582";
     const extB = "6926125087248621583";
@@ -94,13 +159,26 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     const ctrlPay = { _id: `payout:${batchId}:usr_c`, eventType: "payout", bizId: batchId, settlementBatchId: batchId, payeeId: "usr_c", createdAt: batchPaidAt, lines: [{ accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 2800, creditFen: 0, subAccountId: "usr_c" }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 2800 }] };
     const clmPay = { _id: `payout:${batchId}:usr_clm`, eventType: "payout", bizId: batchId, settlementBatchId: batchId, payeeId: "usr_clm", createdAt: batchPaidAt, lines: [{ accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 11200, creditFen: 0, subAccountId: "usr_clm" }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 11200 }] };
 
+    const makeBaseDoctor = () => ({
+      runId,
+      gitHead,
+      strictAuth: true,
+      allowedOrderIds: [extCtrl, extA, extB],
+    });
+
     const makeBaseStep05 = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [],
         orderPackages: [
           { _id: "pkg_c", status: "shipped", assignedWeaverId: "usr_c" },
           { _id: "pkg_a", status: "shipped", assignedWeaverId: "usr_clm" },
           { _id: "pkg_b", status: "making", assignedWeaverId: "usr_clm" },
+        ],
+        shipments: [
+          { _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit", pickedUpAt: pickup1Ms },
+          { _id: "ship_pkg_a", packageId: "pkg_a", status: "in_transit", pickedUpAt: pickup1Ms },
         ],
         users: [{ _id: "usr_clm", weaverNo: "ZJ26902", savedYarnDraft: { "YARN-WHITE-01": 2 } }],
         weaverAccounts: [
@@ -114,6 +192,8 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     });
 
     const makeBaseStep06 = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [],
         orderPackages: [
@@ -151,6 +231,8 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     });
 
     const makeBaseStep07 = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [makeManifestDoc()],
         users: [{ _id: "usr_clm", weaverNo: "ZJ26902", savedYarnDraft: {} }],
@@ -165,11 +247,14 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
         auditLog: [
           { _id: "a_exp", action: "exportSupplierYarnCsv", targetId: exportBatchId, summary: "导出江浙沪主供应商线材单 1 笔并标为 dispatched", createdAt: exportMs },
           { _id: "a_red", action: "redownloadSupplierYarnCsv", targetId: exportBatchId, summary: `重新下载线材供应商批次 ${exportBatchId} CSV（1 笔）`, createdAt: exportMs + 1000 },
+          { _id: "a_exp_0", action: "exportSupplierYarnCsv", targetId: `${exportBatchId}_2`, summary: "导出江浙沪主供应商线材单 0 笔并标为 dispatched", createdAt: exportMs + 2000 },
         ],
       },
     });
 
     const makeBaseStep08 = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [makeManifestDoc()],
         weaverAccounts: [
@@ -183,6 +268,8 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     });
 
     const makeBaseStep09 = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [makeManifestDoc()],
         orderPackages: specs.map((s) => ({ _id: s.pkg, status: "shipped", assignedWeaverId: s.w })),
@@ -198,6 +285,8 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     });
 
     const makeBaseStep10 = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [makeManifestDoc()],
         orderPackages: specs.map((s) => ({ _id: s.pkg, status: "settled_ready", assignedWeaverId: s.w })),
@@ -212,21 +301,43 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     });
 
     const makeBaseFinal = () => ({
+      runId,
+      gitHead,
       collections: {
         config: [makeManifestDoc()],
         orders: [
-          { _id: "ord_c", externalOrderId: extCtrl, totalPaidFen: 5800, status: "fulfilled" },
-          { _id: "ord_a", externalOrderId: extA, totalPaidFen: 17400, status: "fulfilled" },
-          { _id: "ord_b", externalOrderId: extB, totalPaidFen: 5800, status: "fulfilled" },
+          { _id: "ord_c", externalOrderId: extCtrl, qty: 1, totalPaidFen: 5800, status: "fulfilled" },
+          { _id: "ord_a", externalOrderId: extA, qty: 3, totalPaidFen: 17400, status: "fulfilled" },
+          { _id: "ord_b", externalOrderId: extB, qty: 1, totalPaidFen: 5800, status: "fulfilled" },
         ],
         orderPackages: [
           { _id: "pkg_seed", status: "settled_ready", assignedWeaverId: "usr_w_live_01" },
           ...specs.map((s) => ({
-            _id: s.pkg, status: "settled", assignedWeaverId: s.w, signedAt: signMs,
-            settleEligibleAt: signMs + 7 * 86_400_000, settledBatchId: batchId,
+            _id: s.pkg,
+            orderIds: [s.ord],
+            externalOrderIds: [s.ext],
+            itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: s.key === "claimBatchA" ? 3 : 1 }],
+            status: "settled",
+            assignedWeaverId: s.w,
+            signedAt: signMs,
+            settleEligibleAt: signMs + 7 * 86_400_000,
+            settledBatchId: batchId,
           })),
         ],
-        shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "signed", labelVerifiedAt: baseMs + 900, shippingCostFen: 350 })),
+        externalOrderIndex: specs.map((s) => ({
+          _id: `douyin_online:${s.ext}`,
+          orderId: s.ord,
+          packageId: s.pkg,
+        })),
+        shipments: specs.map((s) => ({
+          _id: `ship_${s.pkg}`,
+          packageId: s.pkg,
+          trackingNo: s.trk,
+          status: "signed",
+          labelVerifiedAt: baseMs + 900,
+          pickedUpAt: s.key === "claimBatchB" ? pickup2Ms : pickup1Ms,
+          shippingCostFen: 350,
+        })),
         bagStickers: specs.map((s) => ({ _id: `bs_${s.bag}`, code: s.bag, weaverId: s.w, status: "bound", boundPackageId: s.pkg })),
         photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved", finalDecisionBy: "revacc_rev_01", photoSlots: { frontOnScaleCard: s.f, sidePlumpness: s.s }, imageHashes: [s.h1, s.h2] })),
         reviewDecisions: specs.map((s) => ({ _id: `dec_${s.rev}`, reviewId: s.rev, reviewerId: "revacc_rev_01", verdict: "pass" })),
@@ -314,9 +425,11 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
 
     const makeBaseSummary = () => ({
       ok: true,
+      runId,
+      gitHead,
       externalOrderId: extCtrl,
       allowedOrderIds: [extCtrl, extA, extB],
-      chain: { settlementBatchId: batchId, returnedPayeeWeaverId: "usr_w_live_01", returnedPayeeRetainedFen: 6000 },
+      chain: { orderId: "ord_c", packageId: "pkg_c", settlementBatchId: batchId, returnedPayeeWeaverId: "usr_w_live_01", returnedPayeeRetainedFen: 6000 },
       branches: {
         control: { externalOrderId: extCtrl, orderId: "ord_c", packageId: "pkg_c", fulfillWeaverId: "usr_c", reviewId: "rev_c", bagCode: "BAG-C1", trackingNo: "YD501", qty: 1 },
         claimBatchA: { externalOrderId: extA, orderId: "ord_a", packageId: "pkg_a", fulfillWeaverId: "usr_clm", reviewId: "rev_a", bagCode: "BAG-A1", trackingNo: "YD502", qty: 3 },
@@ -331,6 +444,7 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
     });
 
     const writeFixture = (mut = {}) => {
+      const doctor = makeBaseDoctor(); if (mut.doctor) mut.doctor(doctor);
       const s05 = makeBaseStep05(); if (mut.s05) mut.s05(s05);
       const s06 = makeBaseStep06(); if (mut.s06) mut.s06(s06);
       const s07 = makeBaseStep07(); if (mut.s07) mut.s07(s07);
@@ -341,6 +455,7 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       const chaos = makeBaseChaos(); if (mut.chaos) mut.chaos(chaos);
       const f4 = makeBaseF4(); if (mut.f4) mut.f4(f4);
       const bank = makeBaseBankReceipt(); if (mut.bank) mut.bank(bank);
+      fs.writeFileSync(path.join(tmpRun, "00-doctor.json"), JSON.stringify(doctor), "utf8");
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step05-pre-threshold-2skeins.json"), JSON.stringify(s05), "utf8");
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step06-yarn-claimed-confirmed.json"), JSON.stringify(s06), "utf8");
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step07-supplier-batch-dispatched.json"), JSON.stringify(s07), "utf8");
@@ -400,7 +515,7 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       ["manifest top-level contradicts value", { s07: (s) => { s.collections.config[0].claimIds = ["claim_other"]; } }, /contradicts value\.claimIds/],
       ["extra yarnClaim sharing exportBatchId", { s07: (s) => { s.collections.yarnClaims.push({ ...makeBaseClaim("dispatched", 2, { exportBatchId }), _id: "claim_usr_c_2026W53", weaverId: "usr_c" }); } }, /step07: expected 1 non-seed yarnClaim/],
       ["extra yarn_out omitting payeeId in step05", { s05: (s) => { s.collections.ledgerEntries.push({ _id: "yarn_out:sneaky", eventType: "yarn_out", bizId: "sneaky", createdAt: pickup1Ms, lines: [{ accountCode: "LIAB_YARN_POOL", debitFen: 1200, creditFen: 0, subAccountId: "usr_clm" }, { accountCode: "LIAB_SUPPLIER_PAYABLE", debitFen: 0, creditFen: 1200 }] }); } }, /account drifts|expected 0 non-seed yarn_out/],
-      ["supplier audit 11 claims false match", { s07: (s) => { s.collections.auditLog[0].summary = "导出 11 笔"; } }, /missing exportSupplierYarnCsv audit entry for exactly 1 claim/],
+      ["supplier audit 11 claims false match", { s07: (s) => { s.collections.auditLog[0].summary = "导出 11 笔"; } }, /first exportSupplierYarnCsv audit must match/],
       ["supplier CSV double BOM", { supCsv: (c) => `\uFEFF\uFEFF${c}` }, /double UTF-8 BOM/],
       ["supplier CSV masked phone mismatch addrDoc", { supCsv: (c) => c.replace("138****1002", "139****9999") }, /phone mismatch against address doc/],
       ["deleted address in final", { db: (d) => { d.collections.addresses = []; } }, /sendAddrId missing or mutated/],
@@ -410,7 +525,7 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       ["non-numeric createdAt in step06", { s06: (s) => { const idx = s.collections.ledgerEntries.findIndex((e) => e._id === "accrue_yarn:pkg_b"); s.collections.ledgerEntries[idx] = { ...s.collections.ledgerEntries[idx], createdAt: "not-a-number" }; } }, /missing numeric createdAt/],
       ["null yarnPoolBalanceFen in step05", { s05: (s) => { s.collections.weaverAccounts[0] = { ...s.collections.weaverAccounts[0], yarnPoolBalanceFen: null }; } }, /F-4 violation negative or invalid/],
       ["step09 missing zero-sign audit", { s09: (s) => { s.collections.auditLog = []; } }, /step09: missing independent zero-sign audit entry/],
-      ["backdated zero-sign audit createdAt=1", { s09: (s) => { s.collections.auditLog[2].createdAt = 1; } }, /step09: missing independent zero-sign audit entry/],
+      ["backdated zero-sign audit createdAt=1", { s09: (s) => { s.collections.auditLog[3].createdAt = 1; } }, /step09: missing independent zero-sign audit entry/],
       ["f4 metadata wrong wClaimPoolBeforeClawbackFen", { f4: (f) => { f.wClaimPoolBeforeClawbackFen = -330; } }, /wClaimPoolBeforeClawbackFen must be 70/],
       ["nested F-4 config override", { s08: (s) => { s.collections.config.push({ _id: "yarn", value: { policy: { allowNegativeYarnFloorFen: -400 } } }); } }, /F-4 config override detected/],
       ["step05 claimB premature pickedUpAt", { s05: (s) => { s.collections.shipments = [{ _id: "ship_pkg_b", packageId: "pkg_b", pickedUpAt: pickup2Ms }]; } }, /must not have pickedUpAt yet/],
@@ -430,8 +545,8 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       ["step07 missing export manifest", { s07: (s) => { s.collections.config = []; } }, /step07: expected exactly 1 yarn_export_manifest/],
       ["step07 non-empty skippedMissingAddressClaimIds", { s07: (s) => { s.collections.config[0].value.skippedMissingAddressClaimIds = [claimId]; } }, /skippedMissingAddressClaimIds must be empty/],
       ["step07 export timestamp <= claim timestamp", { s07: (s) => { s.collections.config[0].value.createdAt = claimMs; } }, /manifest\.createdAt must be > claim\.createdAt/],
-      ["step07 missing exportSupplierYarnCsv audit", { s07: (s) => { s.collections.auditLog = s.collections.auditLog.filter((a) => a.action !== "exportSupplierYarnCsv"); } }, /missing exportSupplierYarnCsv audit/],
-      ["step07 missing redownloadSupplierYarnCsv audit", { s07: (s) => { s.collections.auditLog = s.collections.auditLog.filter((a) => a.action !== "redownloadSupplierYarnCsv"); } }, /missing redownloadSupplierYarnCsv audit/],
+      ["step07 missing exportSupplierYarnCsv audit", { s07: (s) => { s.collections.auditLog = s.collections.auditLog.filter((a) => a.action !== "exportSupplierYarnCsv"); } }, /expected exactly 2 exportSupplierYarnCsv audits/],
+      ["step07 missing redownloadSupplierYarnCsv audit", { s07: (s) => { s.collections.auditLog = s.collections.auditLog.filter((a) => a.action !== "redownloadSupplierYarnCsv"); } }, /expected exactly 1 redownloadSupplierYarnCsv audit/],
       ["supplier CSV wrong header", { supCsv: (c) => c.replace("供应商标准编码", "错误列") }, /unexpected header/],
       ["supplier CSV wrong SKU JZH-4P-009", { supCsv: (c) => c.replace("JZH-4P-002", "JZH-4P-009") }, /supplierSkuCode mismatch/],
       ["supplier CSV wrong qty 2->1", { supCsv: (c) => c.replace(",2,无限天真代发", ",1,无限天真代发") }, /qty mismatch/],
@@ -460,6 +575,26 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       ["bank CSV memo 共1包 instead of 共2包 for wClaim", { csv: (c) => c.replace("ZJ26902-202701上·无限天真委托加工费·batch_20270115·共2包", "ZJ26902-202701上·无限天真委托加工费·batch_20270115·共1包") }, /package count mismatch/],
       ["bank receipt paid wClaim mutated to RETURNED", { bank: (b) => { b.receipts[2].status = "RETURNED"; b.receipts[2].returnReason = "账户异常"; } }, /BANK_RECEIPT_STATUS_MISMATCH/],
       ["zeroed freight on claimBatchA", { db: (d) => { d.collections.shipments[1].shippingCostFen = 0; } }, /FREIGHT_DELTA/],
+      ["swapped control and claimBatchB orderIds/externalOrderIds (#364)", { db: (d) => { const pc = d.collections.orderPackages.find((p) => p._id === "pkg_c"); const pb = d.collections.orderPackages.find((p) => p._id === "pkg_b"); [pc.orderIds, pb.orderIds] = [pb.orderIds, pc.orderIds]; [pc.externalOrderIds, pb.externalOrderIds] = [pb.externalOrderIds, pc.externalOrderIds]; } }, /expected 1 unique package/],
+      ["swapped summary.branches orderId between control and claimBatchB (#364)", { sum: (s) => { [s.branches.control.orderId, s.branches.claimBatchB.orderId] = [s.branches.claimBatchB.orderId, s.branches.control.orderId]; s.chain.orderId = s.branches.control.orderId; } }, /expected 1 unique order/],
+      ["claimBatchB accrue_yarn 1 day before pickedUpAt (#364)", {
+        s06: (s) => { s.collections.ledgerEntries = s.collections.ledgerEntries.map((e) => (e._id === "accrue_yarn:pkg_b" ? { ...e, createdAt: pickup2Ms - 86_400_000 } : e)); },
+        s07: (s) => { s.collections.ledgerEntries = s.collections.ledgerEntries.map((e) => (e._id === "accrue_yarn:pkg_b" ? { ...e, createdAt: pickup2Ms - 86_400_000 } : e)); },
+        s08: (s) => { s.collections.ledgerEntries = s.collections.ledgerEntries.map((e) => (e._id === "accrue_yarn:pkg_b" ? { ...e, createdAt: pickup2Ms - 86_400_000 } : e)); },
+        s09: (s) => { s.collections.ledgerEntries = s.collections.ledgerEntries.map((e) => (e._id === "accrue_yarn:pkg_b" ? { ...e, createdAt: pickup2Ms - 86_400_000 } : e)); },
+        s10: (s) => { s.collections.ledgerEntries = s.collections.ledgerEntries.map((e) => (e._id === "accrue_yarn:pkg_b" ? { ...e, createdAt: pickup2Ms - 86_400_000 } : e)); },
+        db: (d) => { d.collections.ledgerEntries = d.collections.ledgerEntries.map((e) => (e._id === "accrue_yarn:pkg_b" ? { ...e, createdAt: pickup2Ms - 86_400_000 } : e)); },
+      }, /precedes shipment pickedUpAt/],
+      ["claimBatchB craft accrue 1 day before settleEligibleAt (#364)", {
+        s10: (s) => { s.collections.ledgerEntries = s.collections.ledgerEntries.map((e) => (e._id === "accrue:pkg_b" ? { ...e, createdAt: signMs + 6 * 86_400_000 } : e)); },
+        db: (d) => { d.collections.ledgerEntries = d.collections.ledgerEntries.map((e) => (e._id === "accrue:pkg_b" ? { ...e, createdAt: signMs + 6 * 86_400_000 } : e)); },
+      }, /precedes settleEligibleAt/],
+      ["returned seed package deleted from final orderPackages (#364)", { db: (d) => { d.collections.orderPackages = d.collections.orderPackages.filter((p) => p._id !== "pkg_seed"); } }, /Returned seed package pkg_seed missing/],
+      ["returned seed package reassigned to control weaver and settled (#364)", { db: (d) => { const sp = d.collections.orderPackages.find((p) => p._id === "pkg_seed"); sp.assignedWeaverId = "usr_c"; sp.status = "settled"; sp.settledBatchId = batchId; } }, /Returned seed package pkg_seed assignedWeaverId mismatch/],
+      ["repeat exportSupplierYarnCsv audit mutated from 0 to 1 claim (#364)", { s07: (s) => { s.collections.auditLog[2].summary = "导出江浙沪主供应商线材单 1 笔并标为 dispatched"; }, db: (d) => { d.collections.auditLog[2].summary = "导出江浙沪主供应商线材单 1 笔并标为 dispatched"; } }, /repeat exportSupplierYarnCsv audit must record 0 claims/],
+      ["nextWeekKey mutated backwards to 2026W52 (#364)", { sum: (s) => { s.yarnClaim.nextWeekKey = "2026W52"; } }, /nextWeekKey.*must match claim\.createdAt \+ 7d/],
+      ["step06 snapshot mixed from another runId (#364)", { s06: (s) => { s.runId = "other-run-99"; } }, /step06: snapshot runId mismatch/],
+      ["00-doctor.json strictAuth mutated to false (#364)", { doctor: (d) => { d.strictAuth = false; } }, /00-doctor\.json: strictAuth must be true/],
     ];
 
     assert(mutations.length >= 50, `Expected >=50 mutations, got ${mutations.length}`);

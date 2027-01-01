@@ -9,6 +9,7 @@ import {
   asFen,
   asLedgerEntryId,
   asUserId,
+  formatCstWeekKey,
   type LedgerEntryDoc,
   type WeaverAccountDoc,
 } from "@wxtz/shared";
@@ -24,6 +25,12 @@ import {
   assertRedactedBankReturnReceiptMatchesBatch,
 } from "./financeValidators.ts";
 import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
+import {
+  assertP105BranchOwnershipAndChronology,
+  assertP105Provenance,
+  assertRawSupplierYarnCsvMatchesAddress,
+} from "./p1YarnClaimHelpers.ts";
+export { assertRawSupplierYarnCsvMatchesAddress };
 import {
   assertCleanVerifiedMpConsole,
   assertExternalSignBackPropagated,
@@ -66,6 +73,7 @@ const SEED_YARN_CLAIM_ID = "claim_usr_w_live_01_2026W48";
 const SEED_YARN_OUT_ID = "yarn_out:claim_usr_w_live_01_2026W48";
 const ISO_WEEK_RE = /^\d{4}W(?:0[1-9]|[1-4]\d|5[0-3])$/;
 const EXACT_ONE_CLAIM_RE = /(?:^|[^\d])1 笔/;
+const EXACT_ZERO_CLAIM_RE = /(?:^|[^\d])0 笔/;
 const EXACT_ZERO_PICKUP_RE = /实揽发货 0 单/;
 const EXACT_ZERO_SIGN_RE = /签收 0 单/;
 const EXACT_THREE_SIGN_RE = /签收 3 单/;
@@ -473,6 +481,7 @@ export async function validateP1YarnClaimArtifacts(params: {
   const checksPassed: string[] = [];
 
   const paths = {
+    doctor: path.join(runDir, "00-doctor.json"),
     step05: path.join(runDir, "db-snapshot-step05-pre-threshold-2skeins.json"),
     step06: path.join(runDir, "db-snapshot-step06-yarn-claimed-confirmed.json"),
     step07: path.join(runDir, "db-snapshot-step07-supplier-batch-dispatched.json"),
@@ -495,6 +504,7 @@ export async function validateP1YarnClaimArtifacts(params: {
     assert(fs.existsSync(reqFile), `Missing required P1-05 artifact: ${path.basename(reqFile)}`);
   }
 
+  const doctorDoc = readJsonObject(paths.doctor);
   const snap05 = readJsonObject(paths.step05) as unknown as PersistedDbSnapshot;
   const snap06 = readJsonObject(paths.step06) as unknown as PersistedDbSnapshot;
   const snap07 = readJsonObject(paths.step07) as unknown as PersistedDbSnapshot;
@@ -551,6 +561,7 @@ export async function validateP1YarnClaimArtifacts(params: {
     ["step10", snap10],
     ["final", snapFinal],
   ];
+  assertP105Provenance({ doctorDoc, summary, allSnapshots });
   assertNonNegativeYarnPoolAcrossAllSnapshots(allSnapshots, returnedWeaverId);
   for (const [label, snap] of allSnapshots) {
     assertZeroUnlinkedLiabilityAndBalanced(snap.collections.ledgerEntries ?? [], label);
@@ -608,6 +619,16 @@ export async function validateP1YarnClaimArtifacts(params: {
   assert.equal(claims06.length, 1, `step06: expected 1 non-seed yarnClaim, got ${claims06.length}`);
   const claim06 = claims06[0]!;
   assert(typeof claim06.createdAt === "number" && Number.isSafeInteger(claim06.createdAt), "step06: claim.createdAt must be integer");
+  assert.equal(
+    claimRef.weekKey,
+    formatCstWeekKey(claim06.createdAt),
+    `step06: yarnClaim.weekKey (${claimRef.weekKey}) must match claim.createdAt CST week (${formatCstWeekKey(claim06.createdAt)})`,
+  );
+  assert.equal(
+    claimRef.nextWeekKey,
+    formatCstWeekKey(claim06.createdAt + 7 * 86_400_000),
+    `step06: yarnClaim.nextWeekKey (${claimRef.nextWeekKey}) must match claim.createdAt + 7d CST week (${formatCstWeekKey(claim06.createdAt + 7 * 86_400_000)})`,
+  );
   const claimExpectedCore = {
     claimId: claimRef.claimId,
     weaverId: wClaimId,
@@ -678,17 +699,29 @@ export async function validateP1YarnClaimArtifacts(params: {
     }
   }
   const assertSupplierAudits = (audits: ReadonlyArray<Record<string, unknown>>, label: string) => {
-    const expAud = audits.find(
-      (a) => a.action === "exportSupplierYarnCsv" && a.targetId === claimRef.exportBatchId && EXACT_ONE_CLAIM_RE.test(String(a.summary ?? "")),
-    );
-    const redAud = audits.find(
-      (a) => a.action === "redownloadSupplierYarnCsv" && a.targetId === claimRef.exportBatchId && EXACT_ONE_CLAIM_RE.test(String(a.summary ?? "")),
-    );
-    assert(expAud, `${label}: missing exportSupplierYarnCsv audit entry for exactly 1 claim`);
-    assert(redAud, `${label}: missing redownloadSupplierYarnCsv audit entry for exactly 1 claim`);
+    const expAuds = audits
+      .filter((a) => a.action === "exportSupplierYarnCsv")
+      .sort((a, b) => Number(a.createdAt ?? 0) - Number(b.createdAt ?? 0));
+    const redAuds = audits.filter((a) => a.action === "redownloadSupplierYarnCsv");
+    assert.equal(expAuds.length, 2, `${label}: expected exactly 2 exportSupplierYarnCsv audits (1 claim + 0 repeat), got ${expAuds.length}`);
+    assert.equal(redAuds.length, 1, `${label}: expected exactly 1 redownloadSupplierYarnCsv audit, got ${redAuds.length}`);
+    const [expFirst, expRepeat] = expAuds as [Record<string, unknown>, Record<string, unknown>];
+    const redAud = redAuds[0]!;
     assert(
-      typeof expAud.createdAt === "number" && typeof redAud.createdAt === "number" &&
-        claimExpectedCore.createdAt < expAud.createdAt && expAud.createdAt <= redAud.createdAt,
+      expFirst.targetId === claimRef.exportBatchId && EXACT_ONE_CLAIM_RE.test(String(expFirst.summary ?? "")),
+      `${label}: first exportSupplierYarnCsv audit must match ${claimRef.exportBatchId} with 1 claim`,
+    );
+    assert(
+      EXACT_ZERO_CLAIM_RE.test(String(expRepeat.summary ?? "")),
+      `${label}: repeat exportSupplierYarnCsv audit must record 0 claims, got "${String(expRepeat.summary ?? "")}"`,
+    );
+    assert(
+      redAud.targetId === claimRef.exportBatchId && EXACT_ONE_CLAIM_RE.test(String(redAud.summary ?? "")),
+      `${label}: redownloadSupplierYarnCsv audit must match ${claimRef.exportBatchId} with 1 claim`,
+    );
+    assert(
+      typeof expFirst.createdAt === "number" && typeof redAud.createdAt === "number" && typeof expRepeat.createdAt === "number" &&
+        claimExpectedCore.createdAt < expFirst.createdAt && expFirst.createdAt <= redAud.createdAt && expFirst.createdAt <= expRepeat.createdAt,
       `${label}: supplier audit timestamp order invalid`,
     );
   };
@@ -724,6 +757,18 @@ export async function validateP1YarnClaimArtifacts(params: {
   assert.equal(Number((snap08.collections.weaverAccounts ?? []).find((a) => a.userId === wClaimId)?.yarnPoolBalanceFen), 70, "step08: receive confirm must not double-debit yarn pool");
   checksPassed.push("p1_05_three_way_claim_supplier_csv_and_receive_parity");
 
+  assertP105BranchOwnershipAndChronology({
+    summary,
+    branchEntries,
+    allSnapshots,
+    snap05,
+    snap06,
+    snap10,
+    snapFinal,
+    claimCreatedAt: claim06.createdAt,
+    batchId,
+  });
+
   for (const [label, br] of branchEntries) {
     assert.equal((snap09.collections.orderPackages ?? []).find((p) => p._id === br.packageId)?.status, "shipped", `step09: ${label} must stay shipped`);
     assert.equal((snap09.collections.orderPackages ?? []).find((p) => p._id === br.packageId)?.signedAt, undefined, `step09: ${label} signedAt must be undefined`);
@@ -753,6 +798,18 @@ export async function validateP1YarnClaimArtifacts(params: {
       zeroAfter08.createdAt < posImport.createdAt,
     "Missing independent Step 9 zero-sign control strictly after receivedConfirmedAt and before 3-sign import",
   );
+
+  assertP105BranchOwnershipAndChronology({
+    summary,
+    branchEntries,
+    allSnapshots,
+    snap05,
+    snap06,
+    snap10,
+    snapFinal,
+    claimCreatedAt: claim06.createdAt,
+    batchId,
+  });
 
   for (const [label, br] of branchEntries) {
     assert.equal((snap10.collections.orderPackages ?? []).find((p) => p._id === br.packageId)?.status, "settled_ready", `step10: ${label} must be settled_ready`);
@@ -813,6 +870,18 @@ export async function validateP1YarnClaimArtifacts(params: {
     "wClaim batch item mismatch",
   );
 
+  assertP105BranchOwnershipAndChronology({
+    summary,
+    branchEntries,
+    allSnapshots,
+    snap05,
+    snap06,
+    snap10,
+    snapFinal,
+    claimCreatedAt: claim06.createdAt,
+    batchId,
+  });
+
   for (const [label, br] of branchEntries) {
     const ord = (snapFinal.collections.orders ?? []).find((o) => o._id === br.orderId);
     const pkg = (snapFinal.collections.orderPackages ?? []).find((p) => p._id === br.packageId);
@@ -862,12 +931,25 @@ export async function validateP1YarnClaimArtifacts(params: {
   assert.equal(Number(finalClaimAcc?.yarnPoolBalanceFen), 70, "final: wClaim yarnPool must be 70");
   const retAcc = (snapFinal.collections.weaverAccounts ?? []).find((a) => a.userId === returnedWeaverId);
   assert(retAcc && Number(retAcc.payableBalanceFen) === returnedRetainedFen, "Returned seed weaver balance mismatch");
-  for (const rpkg of (snapFinal.collections.orderPackages ?? []).filter((p) => p.assignedWeaverId === returnedWeaverId)) {
-    if (Array.isArray(seedItem.packageIds) && seedItem.packageIds.map(String).includes(String(rpkg._id))) {
-      assert.equal(rpkg.status, "settled_ready", `Returned seed package ${String(rpkg._id)} must stay settled_ready`);
-      assert.equal(rpkg.settledBatchId, undefined, `Returned seed package ${String(rpkg._id)} must not carry settledBatchId`);
-    }
+  const seedPkgIds = Array.isArray(seedItem.packageIds) ? seedItem.packageIds.map(String).filter(Boolean) : [];
+  assert(seedPkgIds.length >= 1, "Returned seed batch item must reference >= 1 packageId");
+  for (const pid of seedPkgIds) {
+    const rpkg = (snapFinal.collections.orderPackages ?? []).find((p) => p._id === pid);
+    assert(rpkg, `Returned seed package ${pid} missing in final orderPackages`);
+    assert.equal(rpkg.assignedWeaverId, returnedWeaverId, `Returned seed package ${pid} assignedWeaverId mismatch`);
+    assert.equal(rpkg.status, "settled_ready", `Returned seed package ${pid} must stay settled_ready`);
+    assert.equal(rpkg.settledBatchId, undefined, `Returned seed package ${pid} must not carry settledBatchId`);
   }
+  assert.equal(
+    (snapFinal.collections.orderPackages ?? []).filter((p) => p.settledBatchId === batchId && p.assignedWeaverId === returnedWeaverId).length,
+    0,
+    `Returned seed weaver ${returnedWeaverId} must have 0 packages settled in ${batchId}`,
+  );
+  assert.equal(
+    finalLedger.filter((e) => e.eventType === "payout" && e.payeeId === returnedWeaverId && e.settlementBatchId === batchId).length,
+    0,
+    `Returned seed weaver ${returnedWeaverId} must have 0 payout ledger entries for ${batchId}`,
+  );
   const activeBatches = (snapFinal.collections.settlementBatches ?? []).filter((b) => b.status !== "voided");
   assert.equal(activeBatches.length, 1, `Expected 1 active settlementBatch, got ${activeBatches.length}`);
 

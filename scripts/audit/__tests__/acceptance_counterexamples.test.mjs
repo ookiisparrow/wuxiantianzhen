@@ -35,11 +35,16 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
   const tree = computeWatchedTreeState(repoRoot);
-  const steps = Array.from({ length: 12 }, (_, idx) => ({
+  const stepCount = scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : 10;
+  const steps = Array.from({ length: stepCount }, (_, idx) => ({
     stepId: `${idx + 1}　步骤`,
     verdict: "passed",
     evidenceFiles: [`0${idx + 1}.json`],
   }));
+  const evidenceDigests = {
+    "db-snapshot-final.json": { sha256: "a".repeat(64), bytes: 1024 },
+    ...Object.fromEntries(steps.map((s) => [s.evidenceFiles[0], { sha256: "b".repeat(64), bytes: 128 }])),
+  };
   const unsigned = {
     schemaVersion: 1,
     scenarioId,
@@ -49,7 +54,7 @@ function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
     outcome: "passed",
     failureClass: null,
     firstBreakpoint: null,
-    lastPassedStep: "12　步骤",
+    lastPassedStep: `${stepCount}　步骤`,
     recordedAtUtc: "2026-12-31T14:00:00.000Z",
     recordedAtCst: "2026-12-31 22:00:00.000",
     gitHead: tree.gitHead,
@@ -78,11 +83,9 @@ function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
     },
     policyAssumptions: ["14-day-payout-cadence:ops-schedule-not-backend-hard-lock"],
     scopeBoundaries: ["no-doudian-58yuan-platform-settlement-or-commission-reconcile"],
-    evidenceDigests: {
-      "db-snapshot-final.json": { sha256: "a".repeat(64), bytes: 1024 },
-    },
+    evidenceDigests,
     redactionAudit: {
-      scannedFiles: 1,
+      scannedFiles: Object.keys(evidenceDigests).length,
       piiLeakCount: 0,
       allowedOrderIds: ["6926123287248621582"],
     },
@@ -130,6 +133,18 @@ test("receipt anti-forgery rejects tampered digest, missing P0 steps, and forged
   const missingStep = { ...missingStepUnsigned, receiptDigest: computeReceiptDigest(missingStepUnsigned) };
   assert.throws(() => validateReceiptIntegrity(missingStep, "short-steps"), /requires 12 steps/);
 
+  const missingDigestUnsigned = structuredClone(valid);
+  delete missingDigestUnsigned.evidenceDigests["08.json"];
+  delete missingDigestUnsigned.receiptDigest;
+  const missingDigest = { ...missingDigestUnsigned, receiptDigest: computeReceiptDigest(missingDigestUnsigned) };
+  assert.throws(() => validateReceiptIntegrity(missingDigest, "missing-step-evidence"), /missing from evidenceDigests/);
+
+  const p105ShortUnsigned = { ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim")) };
+  p105ShortUnsigned.steps = p105ShortUnsigned.steps.slice(0, 10);
+  delete p105ShortUnsigned.receiptDigest;
+  const p105Short = { ...p105ShortUnsigned, receiptDigest: computeReceiptDigest(p105ShortUnsigned) };
+  assert.throws(() => validateReceiptIntegrity(p105Short, "p105-short-steps"), /requires 11 steps/);
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-forged-run-"));
   try {
     fs.writeFileSync(
@@ -144,6 +159,10 @@ test("receipt anti-forgery rejects tampered digest, missing P0 steps, and forged
     await assert.rejects(
       () => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpDir }),
       /Missing required P0 artifact/,
+    );
+    await assert.rejects(
+      () => verifyRunArtifacts({ scenarioId: "P1-05-yarn-claim", runDir: tmpDir }),
+      /Missing summary\.evidenceHashes manifest for passing P1-05-yarn-claim run/,
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
