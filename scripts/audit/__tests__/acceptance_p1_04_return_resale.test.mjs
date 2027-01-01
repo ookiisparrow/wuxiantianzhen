@@ -6,7 +6,7 @@ import test from "node:test";
 import { validateP1ReturnResaleArtifacts } from "../../acceptance/p1ReturnResaleValidators.ts";
 import { makeSolidPng } from "../../acceptance/redaction.ts";
 
-test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and rejects 34 domain mutations", () => {
+test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and rejects 49 domain mutations", () => {
   const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-p104-"));
   try {
     const extCtrl = "6926124087248621581";
@@ -39,9 +39,9 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
           },
         ],
         orders: [
-          { _id: "ord_c", externalOrderId: extCtrl, totalPaidFen: 5800, status: "fulfilled" },
-          { _id: "ord_r", externalOrderId: extRet, totalPaidFen: 5800, status: "refunded" },
-          { _id: "ord_rs", externalOrderId: extResale, totalPaidFen: 5800, status: "fulfilled" },
+          { _id: "ord_c", externalOrderId: extCtrl, totalPaidFen: 5800, status: "fulfilled", createdAt: baseMs, paidAt: baseMs },
+          { _id: "ord_r", externalOrderId: extRet, totalPaidFen: 5800, status: "refunded", createdAt: baseMs, paidAt: baseMs },
+          { _id: "ord_rs", externalOrderId: extResale, totalPaidFen: 5800, status: "fulfilled", createdAt: resaleMs - 10_000, paidAt: resaleMs - 10_000 },
         ],
         orderPackages: [
           { _id: "pkg_seed", status: "settled_ready", assignedWeaverId: "usr_w_live_01" },
@@ -56,7 +56,10 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
         ],
         photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved", finalDecisionBy: "revacc_rev_01" })),
         reviewDecisions: specs.map((s) => ({ _id: `dec_${s.rev}`, reviewId: s.rev, reviewerId: "revacc_rev_01", verdict: "pass" })),
-        dispatchOffers: [],
+        dispatchOffers: [
+          { _id: "offer_pkg_c_1", packageId: "pkg_c", attemptNo: 1, weaverId: "usr_c", status: "accepted", offeredAt: baseMs + 100, expireAt: baseMs + 3_600_100, respondedAt: baseMs + 500 },
+          { _id: "offer_pkg_r_1", packageId: "pkg_r", attemptNo: 1, weaverId: "usr_r", status: "accepted", offeredAt: baseMs + 100, expireAt: baseMs + 3_600_100, respondedAt: baseMs + 500 },
+        ],
         bagStickers: [
           { _id: "bs_c", code: "BAG-C1", weaverId: "usr_c", status: "bound", boundPackageId: "pkg_c" },
           { _id: "bs_r", code: "BAG-R1", weaverId: "usr_r", status: "bound", boundPackageId: "pkg_r" },
@@ -190,8 +193,8 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
     const makeBaseStep06 = () => ({
       collections: {
         orderPackages: [
-          { _id: "pkg_c", status: "shipped" },
-          { _id: "pkg_r", status: "shipped" },
+          { _id: "pkg_c", status: "shipped", assignedWeaverId: "usr_c" },
+          { _id: "pkg_r", status: "shipped", assignedWeaverId: "usr_r" },
         ],
         shipments: [
           { _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit" },
@@ -203,8 +206,8 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
     const makeBaseStep07 = () => ({
       collections: {
         orderPackages: [
-          { _id: "pkg_c", status: "settled_ready" },
-          { _id: "pkg_r", status: "signed", aftersaleState: "signed_return_pending", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, aftersaleRequestedAt: aftersaleReqMs, aftersaleReturnTrackingNo: "SF104RET20260001" },
+          { _id: "pkg_c", status: "settled_ready", assignedWeaverId: "usr_c" },
+          { _id: "pkg_r", status: "signed", assignedWeaverId: "usr_r", aftersaleState: "signed_return_pending", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, aftersaleRequestedAt: aftersaleReqMs, aftersaleReturnTrackingNo: "SF104RET20260001" },
         ],
         tickets: [{ _id: `tkt_dy_postship_ref_${extRet}`, relatedId: "pkg_r", status: "open" }],
         weaverAccounts: [
@@ -221,7 +224,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       collections: {
         config: [{ _id: "analyticsSnapshot", value: { excessStock: { weaverExcessQty: 0, returnStationQty: 1, totalQty: 1 } } }],
         orders: [{ _id: "ord_r", status: "refunded", totalPaidFen: 5800 }],
-        orderPackages: [{ _id: "pkg_r", status: "returned", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001" }],
+        orderPackages: [{ _id: "pkg_r", status: "returned", assignedWeaverId: "usr_r", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001" }],
         refunds: [{
           _id: "ref_ord_r_1", orderId: "ord_r", packageId: "pkg_r", channel: "douyin_online", trigger: "buyer_return_7d",
           weaverCraftPolicy: "keep_paid", status: "succeeded", amountFen: 5800, returnStationStatus: "received_at_station",
@@ -232,9 +235,29 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
         ledgerEntries: [
           { _id: "accrue_yarn:pkg_r", eventType: "yarn_accrue_ship", bizId: "pkg_r", lines: [{ accountCode: "EXP_MATERIAL_COST", debitFen: 400, creditFen: 0 }, { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 400, subAccountId: "usr_r" }] },
           { _id: "ship_fee:pkg_r", eventType: "ship_fee", bizId: "pkg_r", lines: [{ accountCode: "EXP_SHIPPING_PLATFORM", debitFen: 350, creditFen: 0 }, { accountCode: "ASSET_DOUYIN_AR", debitFen: 0, creditFen: 350 }] },
-          { _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] },
+          { _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", createdAt: stationMs, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] },
         ],
       },
+    });
+
+    const makeBaseChaos = () => ({
+      submittedOnlinePosts: [
+        { ts: baseMs + 800, carrierCode: "yunda", orderIds: [extCtrl], trackingNos: ["YD301"] },
+        { ts: baseMs + 850, carrierCode: "yunda", orderIds: [extRet], trackingNos: ["YD302"] },
+      ],
+      cancelledTrackingNos: [],
+    });
+
+    const makeBaseBankReceipt = () => ({
+      batchId,
+      exportedTotalFen: 11600,
+      batchCreatedAtUtcMs: batchCreatedAt,
+      reconciledAtUtcMs: reconciledAt,
+      receipts: [
+        { weaverId: "usr_w_live_01", payeeName: "林织巧", cardNoOrMask: "621483******8821", amountFen: 6000, status: "RETURNED", returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET" },
+        { weaverId: "usr_c", payeeName: "织甲", cardNoOrMask: "621483******7761", amountFen: 2800, status: "SUCCESS", bankTxnNo: "CMB2027011401" },
+        { weaverId: "usr_r", payeeName: "织乙", cardNoOrMask: "621483******7762", amountFen: 2800, status: "SUCCESS", bankTxnNo: "CMB2027011402" },
+      ],
     });
 
     const makeBaseCsv = () => [
@@ -290,7 +313,9 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       const s08 = makeBaseStep08();
       if (mut.s08) mut.s08(s08);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step08-return-at-station.json"), JSON.stringify(s08), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "twin-chaos-state-final.json"), JSON.stringify({}), "utf8");
+      const chaos = makeBaseChaos();
+      if (mut.chaos) mut.chaos(chaos);
+      fs.writeFileSync(path.join(tmpRun, "twin-chaos-state-final.json"), JSON.stringify(chaos), "utf8");
       fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), mut.csv ? mut.csv(makeBaseCsv()) : makeBaseCsv(), "utf8");
       fs.writeFileSync(path.join(tmpRun, "bank-receipt-controls.json"), JSON.stringify({
         negativeControls: {
@@ -301,7 +326,9 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
           sameDayOtherBatchInMemo: "rejected: ok",
         },
       }), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({ reconciledAtUtcMs: reconciledAt }), "utf8");
+      const bank = makeBaseBankReceipt();
+      if (mut.bank) mut.bank(bank);
+      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify(bank), "utf8");
       fs.writeFileSync(path.join(tmpRun, "mp-console.log"), "[P104_PROBE_1]\n[P104_PROBE_2]\n", "utf8");
       fs.writeFileSync(path.join(tmpRun, "08a-step03-reviewer-card.jpg"), Buffer.concat([makeSolidPng(20, 20, [10, 20, 30]), Buffer.alloc(600, 1)]));
       fs.writeFileSync(path.join(tmpRun, "08b-step03-preview-front.jpg"), Buffer.concat([makeSolidPng(22, 22, [40, 50, 60]), Buffer.alloc(600, 2)]));
@@ -341,7 +368,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["broken link4b resale dup pkg left in confirming", { db: (db) => { db.collections.orderPackages[3].status = "confirming"; } }, /resale dup package must be cancelled_full/],
       ["broken link4c resale order not fulfilled", { db: (db) => { db.collections.orders[2].status = "paid"; } }, /resale order status must be fulfilled/],
       ["open tkt_dy_postship_ref ticket in final", { db: (db) => { db.collections.tickets[0].status = "open"; } }, /must be resolved/],
-      ["redacted CSV memo 共0包 for return-station weaver", { csv: (c) => c.replace("ZJ26802-202701上·无限天真委托加工费·batch_20270114·共1包", "ZJ26802-202701上·无限天真委托加工费·batch_20270114·共0包") }, /pkgCount mismatch/],
+      ["redacted CSV memo 共0包 for return-station weaver", { csv: (c) => c.replace("ZJ26802-202701上·无限天真委托加工费·batch_20270114·共1包", "ZJ26802-202701上·无限天真委托加工费·batch_20270114·共0包") }, /package count mismatch/],
       ["mocked wx.previewImage", { sum: (s) => { s.previewAudit.spy.isMocked = true; } }, /wx\.previewImage/],
       ["mocked wx.showModal", { sum: (s) => { s.modalAudit.isMocked = true; } }, /wx\.showModal/],
       ["duplicate paid settlementBatch for return weaver", { db: (db) => { db.collections.settlementBatches.push({ _id: "batch_dup", status: "paid", createdAt: batchCreatedAt, paidAt: batchPaidAt, totalAmountFen: 2800, items: [{ weaverId: "usr_r", amountFen: 2800, packageIds: [], status: "paid" }] }); } }, /duplicate settlement batch/],
@@ -354,12 +381,25 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["duplicate refund doc reusing resaleOrderId", { db: (db) => { db.collections.refunds.push({ ...db.collections.refunds[0], _id: "ref_dup_999", packageId: "pkg_other" }); } }, /expected 1 refund doc across package\/order\/resaleOrderId/],
       ["resale dup pkg carrying bagQrCode", { db: (db) => { db.collections.orderPackages[3].bagQrCode = "BAG-FAKE"; } }, /must have no bagQrCode/],
       ["returnTrackingNo equals outbound trackingNo", { db: (db) => { db.collections.orderPackages[2].aftersaleReturnTrackingNo = "YD302"; }, s07: (s) => { s.collections.orderPackages[1].aftersaleReturnTrackingNo = "YD302"; }, s08: (s) => { s.collections.orderPackages[0].aftersaleReturnTrackingNo = "YD302"; }, sum: (s) => { s.branches.returnResaleBranch.returnTrackingNo = "YD302"; } }, /returnTrackingNo distinct/],
-      ["redacted CSV wrong memo period and description", { csv: (c) => c.replace(`ZJ26802-202701上·无限天真委托加工费·${batchId}·共1包`, `ZJ26802-WRONG·伪造描述·${batchId}·共1包`) }, /memo prefix mismatch/],
+      ["redacted CSV wrong memo period and description", { csv: (c) => c.replace(`ZJ26802-202701上·无限天真委托加工费·${batchId}·共1包`, `ZJ26802-WRONG·伪造描述·${batchId}·共1包`) }, /memo prefix segment mismatch/],
       ["step07 frozen package with premature ret_adv", { s07: (s) => { s.collections.ledgerEntries.push({ _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] }); } }, /0 craft\/return accrual entries/],
       ["step08 premature alt ret_bal", { s08: (s) => { s.collections.ledgerEntries.push({ _id: "ret_bal:pkg_r:alt", eventType: "return_resale_balance", bizId: "pkg_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] }); } }, /return_resale_balance must not exist yet/],
       ["payout ledger wrong settlementBatchId", { db: (db) => { const p = db.collections.ledgerEntries.find((e) => e._id === `payout:${batchId}:usr_r`); if (p) p.settlementBatchId = "batch_WRONG"; } }, /settlementBatchId mismatch/],
       ["resoldAt after batch paidAt", { db: (db) => { db.collections.refunds[0].resoldAt = batchPaidAt + 86_400_000; } }, /resoldAt must be <= batch\.paidAt/],
       ["final refund metadata mutated", { db: (db) => { db.collections.refunds[0].status = "rejected"; } }, /refund\.status mismatch/],
+      ["step08 duplicate return_advance entry", { s08: (s) => { const adv = s.collections.ledgerEntries.find((e) => e._id === "ret_adv:pkg_r"); s.collections.ledgerEntries.push({ ...adv, _id: "ret_adv:pkg_r:duplicate" }); } }, /expected exactly 3 returnResale ledger entries/],
+      ["ret_bal posted 1s before resale order created", { db: (db) => { const ord = db.collections.orders.find((o) => o._id === "ord_rs"); const bal = db.collections.ledgerEntries.find((e) => e._id === "ret_bal:pkg_r"); bal.createdAt = ord.createdAt - 1000; } }, /return_resale_balance createdAt.*cannot precede resale order/],
+      ["refund resoldAt 1s before resale order created", { db: (db) => { const ord = db.collections.orders.find((o) => o._id === "ord_rs"); db.collections.refunds[0].resoldAt = ord.createdAt - 1000; } }, /refund\.resoldAt.*cannot precede resale order/],
+      ["returned package assignedWeaverId swapped to control weaver", { db: (db) => { db.collections.orderPackages[2].assignedWeaverId = "usr_c"; } }, /assignedWeaverId/],
+      ["returned bagSticker weaverId swapped to control weaver", { db: (db) => { db.collections.bagStickers[1].weaverId = "usr_c"; } }, /bagSticker/],
+      ["returned dispatchOffer weaverId swapped to control weaver", { db: (db) => { db.collections.dispatchOffers[1].weaverId = "usr_c"; } }, /dispatchOffer/],
+      ["bank receipt paid weaver mutated to RETURNED 1 fen", { bank: (b) => { const row = b.receipts.find((r) => r.weaverId === "usr_r"); Object.assign(row, { amountFen: 1, status: "RETURNED", returnReason: "FAKE" }); } }, /BANK_RECEIPT_/],
+      ["bank receipt returned seed mutated to SUCCESS", { bank: (b) => { const row = b.receipts.find((r) => r.weaverId === "usr_w_live_01"); Object.assign(row, { status: "SUCCESS", bankTxnNo: "CMBFAKE01" }); } }, /BANK_RECEIPT_STATUS_MISMATCH/],
+      ["bank receipt receipts emptied", { bank: (b) => { b.receipts = []; } }, /BANK_RECEIPT_MISSING/],
+      ["redacted CSV memo period altered to 200001下", { csv: (c) => c.replace(/-202701上·/g, "-200001下·") }, /CSV memo prefix segment mismatch/],
+      ["twin extra online booking for resale order", { chaos: (c) => { c.submittedOnlinePosts.push({ ts: baseMs + 900, carrierCode: "yunda", orderIds: [extResale], trackingNos: ["YT_EXTRA_RESALE"] }); } }, /expected exactly 2 submittedOnlinePosts/],
+      ["twin missing outbound booking for return order", { chaos: (c) => { c.submittedOnlinePosts = c.submittedOnlinePosts.slice(0, 1); } }, /expected exactly 2 submittedOnlinePosts/],
+      ["twin non-empty cancelledTrackingNos", { chaos: (c) => { c.cancelledTrackingNos = ["YD302"]; } }, /expected 0 cancelledTrackingNos/],
     ];
 
     for (const [label, mut, pattern] of mutations) {

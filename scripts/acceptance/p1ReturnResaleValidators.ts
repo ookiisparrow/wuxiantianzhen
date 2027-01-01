@@ -6,8 +6,8 @@ import {
   assertBankNegativeControlsAllRejected,
   assertFinalReconcileResponse,
   assertFreightReconciliationDelta,
-  assertReceiptTimestampOrder,
   assertRedactedBankCsvMatchesBatch,
+  assertRedactedBankReturnReceiptMatchesBatch,
 } from "./financeValidators.ts";
 import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
 import {
@@ -196,6 +196,94 @@ function assertZeroUnlinkedPayouts(entries: ReadonlyArray<Record<string, unknown
   }
 }
 
+function assertBalancedLedgerEntries(entries: ReadonlyArray<Record<string, unknown>>, label: string): void {
+  for (const e of entries) {
+    const lines = Array.isArray(e.lines) ? e.lines.filter(isRecord) : [];
+    assert(lines.length >= 2, `${label}: ledger entry ${String(e._id)} must have >= 2 lines`);
+    let dr = 0;
+    let cr = 0;
+    for (const l of lines) {
+      const d = Number(l.debitFen ?? 0);
+      const c = Number(l.creditFen ?? 0);
+      assert(Number.isSafeInteger(d) && d >= 0 && Number.isSafeInteger(c) && c >= 0, `${label}: invalid amounts on ${String(e._id)}`);
+      dr += d;
+      cr += c;
+    }
+    assert(dr > 0 && dr === cr, `${label}: unbalanced ledger entry ${String(e._id)} (dr=${dr}, cr=${cr})`);
+  }
+}
+
+function sumSubAccountCreditNetFen(
+  entries: ReadonlyArray<Record<string, unknown>>,
+  accountCode: string,
+  subAccountId: string,
+): number {
+  let sum = 0;
+  for (const e of entries) {
+    const lines = Array.isArray(e.lines) ? e.lines.filter(isRecord) : [];
+    for (const l of lines) {
+      if (l.accountCode === accountCode && l.subAccountId === subAccountId) {
+        sum += Number(l.creditFen ?? 0) - Number(l.debitFen ?? 0);
+      }
+    }
+  }
+  return sum;
+}
+
+function assertP1ReturnResaleTwinShipments(params: {
+  twinChaos: Record<string, unknown>;
+  control: ControlBranchRef;
+  ret: ReturnResaleBranchRef;
+}): void {
+  const { twinChaos, control, ret } = params;
+  const rawPosts = twinChaos.submittedOnlinePosts;
+  assert(Array.isArray(rawPosts), "twin-chaos-state-final.json missing submittedOnlinePosts array");
+  const posts = rawPosts.filter(isRecord);
+  assert.equal(
+    posts.length,
+    2,
+    `twin-chaos-state-final.json: expected exactly 2 submittedOnlinePosts (control + original return order), got ${posts.length}`,
+  );
+  assert(
+    !posts.some((p) => Array.isArray(p.orderIds) && p.orderIds.map(String).includes(ret.resaleExternalOrderId)),
+    `twin-chaos-state-final.json: resale order ${ret.resaleExternalOrderId} must never trigger Doudian online shipment booking`,
+  );
+  for (const [label, br] of [["control", control], ["returnResaleBranch", ret]] as const) {
+    const hits = posts.filter((p) => Array.isArray(p.orderIds) && p.orderIds.map(String).includes(br.externalOrderId));
+    assert.equal(hits.length, 1, `twin-chaos-state-final.json: expected 1 submittedOnlinePosts entry for ${label} (${br.externalOrderId}), got ${hits.length}`);
+    const hit = hits[0]!;
+    const orderIds = Array.isArray(hit.orderIds) ? hit.orderIds.map(String) : [];
+    const trackingNos = Array.isArray(hit.trackingNos) ? hit.trackingNos.map(String) : [];
+    assert.deepEqual(orderIds, [br.externalOrderId], `twin-chaos-state-final.json: ${label} orderIds mismatch`);
+    assert.deepEqual(trackingNos, [br.trackingNo], `twin-chaos-state-final.json: ${label} trackingNos mismatch`);
+  }
+  const cancelledTrackingNos = Array.isArray(twinChaos.cancelledTrackingNos)
+    ? twinChaos.cancelledTrackingNos.map(String)
+    : [];
+  assert.equal(
+    cancelledTrackingNos.length,
+    0,
+    `twin-chaos-state-final.json: expected 0 cancelledTrackingNos in P1-04, got ${JSON.stringify(cancelledTrackingNos)}`,
+  );
+  if (Array.isArray(twinChaos.auditLog) && twinChaos.auditLog.length > 0) {
+    const bookedAudits = twinChaos.auditLog.filter(
+      (a): a is Record<string, unknown> =>
+        isRecord(a) && a.pathname === "/api/order/create_online_send_track_nos_and_deliver_goods",
+    );
+    assert.equal(
+      bookedAudits.length,
+      2,
+      `twin-chaos-state-final.json: expected 2 create_online_send_track_nos_and_deliver_goods audit entries, got ${bookedAudits.length}`,
+    );
+    const bookedNotes = new Set(bookedAudits.map((a) => String(a.note ?? "")));
+    assert.deepEqual(
+      bookedNotes,
+      new Set([`booked=${control.trackingNo}`, `booked=${ret.trackingNo}`]),
+      `twin-chaos-state-final.json: booked audit notes mismatch: ${JSON.stringify([...bookedNotes])}`,
+    );
+  }
+}
+
 export function validateP1ReturnResaleArtifacts(params: {
   runDir: string;
   summary: Record<string, unknown>;
@@ -237,6 +325,7 @@ export function validateP1ReturnResaleArtifacts(params: {
   const snapStep06 = readJsonObject(step06DbPath) as unknown as PersistedDbSnapshot;
   const snapStep07 = readJsonObject(step07DbPath) as unknown as PersistedDbSnapshot;
   const snapStep08 = readJsonObject(step08DbPath) as unknown as PersistedDbSnapshot;
+  const twinChaos = readJsonObject(twinChaosPath);
   const bankControlsDoc = readJsonObject(bankControlsPath);
   const bankReceiptDoc = readJsonObject(bankReceiptPath);
 
@@ -276,6 +365,7 @@ export function validateP1ReturnResaleArtifacts(params: {
 
   const allReviews = snapFinal.collections.photoReviews ?? [];
   const allDecisions = snapFinal.collections.reviewDecisions ?? [];
+  const allOffers = snapFinal.collections.dispatchOffers ?? [];
   for (const [label, br] of [["control", control], ["returnResaleBranch", ret]] as const) {
     const revs = allReviews.filter((r) => r.targetId === br.packageId);
     assert.equal(revs.length, 1, `${label}: expected 1 photoReview, got ${revs.length}`);
@@ -283,6 +373,11 @@ export function validateP1ReturnResaleArtifacts(params: {
     assert.equal(revs[0]?.status, "approved", `${label}: expected approved`);
     assert.equal(revs[0]?.finalDecisionBy, "revacc_rev_01", `${label}: expected finalDecisionBy=revacc_rev_01`);
     assert.equal(allDecisions.filter((d) => d.reviewId === br.reviewId).length, 1, `${label}: expected 1 reviewDecision`);
+    const brOffers = allOffers.filter((o) => o.packageId === br.packageId);
+    assert.equal(brOffers.length, 1, `${label}: expected 1 dispatchOffer, got ${brOffers.length}`);
+    assert.equal(brOffers[0]?.attemptNo, 1, `${label}: dispatchOffer attemptNo mismatch`);
+    assert.equal(brOffers[0]?.weaverId, br.fulfillWeaverId, `${label}: dispatchOffer weaverId mismatch`);
+    assert.equal(brOffers[0]?.status, "accepted", `${label}: dispatchOffer status mismatch`);
   }
   assert.equal(
     allReviews.filter((r) => r.targetId === ret.resaleCancelledPackageId).length,
@@ -290,7 +385,7 @@ export function validateP1ReturnResaleArtifacts(params: {
     "resaleCancelledPackageId must have 0 photoReviews",
   );
   assert.equal(
-    (snapFinal.collections.dispatchOffers ?? []).filter((o) => o.packageId === ret.resaleCancelledPackageId).length,
+    allOffers.filter((o) => o.packageId === ret.resaleCancelledPackageId).length,
     0,
     "resaleCancelledPackageId must have 0 dispatchOffers",
   );
@@ -299,6 +394,7 @@ export function validateP1ReturnResaleArtifacts(params: {
     0,
     "resaleCancelledPackageId must have 0 shipments",
   );
+  assertP1ReturnResaleTwinShipments({ twinChaos, control, ret });
   checksPassed.push("p1_04_distinct_entities_f3_default_and_blind_qc");
 
   const clockChecks = isRecord(summary.clockChecks) ? summary.clockChecks : {};
@@ -313,6 +409,7 @@ export function validateP1ReturnResaleArtifacts(params: {
     const pkg06 = (snapStep06.collections.orderPackages ?? []).find((p) => p._id === br.packageId);
     const ship06 = (snapStep06.collections.shipments ?? []).find((s) => s.packageId === br.packageId);
     assert.equal(pkg06?.status, "shipped", `step06 zero-sign control expected shipped for ${br.packageId}`);
+    assert.equal(pkg06?.assignedWeaverId, br.fulfillWeaverId, `step06 assignedWeaverId mismatch for ${br.packageId}`);
     assert.equal(pkg06?.signedAt, undefined, `step06 zero-sign control expected signedAt=undefined for ${br.packageId}`);
     assert.equal(ship06?.status, "in_transit", `step06 zero-sign control expected in_transit for ${br.packageId}`);
   }
@@ -322,8 +419,10 @@ export function validateP1ReturnResaleArtifacts(params: {
   const retTicketId = `tkt_dy_postship_ref_${ret.externalOrderId}`;
   const retTicket07 = (snapStep07.collections.tickets ?? []).find((t) => t._id === retTicketId);
   assert.equal(ctrlPkg07?.status, "settled_ready", "step07: control must reach settled_ready after D+7");
+  assert.equal(ctrlPkg07?.assignedWeaverId, control.fulfillWeaverId, "step07: control assignedWeaverId mismatch");
   assert.equal((snapStep07.collections.ledgerEntries ?? []).filter((e) => e._id === `accrue:${control.packageId}`).length, 1, "step07: control must have 1 accrue entry");
   assert.equal(retPkg07?.status, "signed", `step07: returnResaleBranch must stay signed while frozen, got ${String(retPkg07?.status)}`);
+  assert.equal(retPkg07?.assignedWeaverId, ret.fulfillWeaverId, "step07: returnResaleBranch assignedWeaverId mismatch");
   assert.equal(retPkg07?.aftersaleState, "signed_return_pending", "step07: returnResaleBranch must carry signed_return_pending");
   assert.equal(retPkg07?.signedAt, externalSignMs, "step07: returnResaleBranch signedAt mismatch");
   assert.equal(retPkg07?.settleEligibleAt, externalSignMs + 7 * 86_400_000, "step07: returnResaleBranch settleEligibleAt mismatch");
@@ -344,14 +443,21 @@ export function validateP1ReturnResaleArtifacts(params: {
   checksPassed.push("p1_04_zero_sign_control_and_d7_return_freeze");
 
   const retOrd08 = (snapStep08.collections.orders ?? []).find((o) => o._id === ret.orderId);
+  const ctrlPkg08 = (snapStep08.collections.orderPackages ?? []).find((p) => p._id === control.packageId);
   const retPkg08 = (snapStep08.collections.orderPackages ?? []).find((p) => p._id === ret.packageId);
-  const retRef08 = (snapStep08.collections.refunds ?? []).find((r) => r._id === ret.refundId);
+  const retRefunds08 = (snapStep08.collections.refunds ?? []).filter((r) => r.packageId === ret.packageId || r.orderId === ret.orderId);
+  assert.equal(retRefunds08.length, 1, `step08: expected 1 refund doc for return package/order, got ${retRefunds08.length}`);
+  const retRef08 = retRefunds08[0]!;
+  assert.equal(retRef08._id, ret.refundId, `step08: refund _id mismatch: ${String(retRef08._id)} vs ${ret.refundId}`);
   assert.equal(retOrd08?.status, "refunded", "step08: original order must be refunded");
   assert.equal(Number(retOrd08?.totalPaidFen), 5800, "step08: original order totalPaidFen must be 5800");
+  if (ctrlPkg08) {
+    assert.equal(ctrlPkg08.assignedWeaverId, control.fulfillWeaverId, "step08: control assignedWeaverId mismatch");
+  }
   assert.equal(retPkg08?.status, "returned", "step08: package must be returned");
+  assert.equal(retPkg08?.assignedWeaverId, ret.fulfillWeaverId, "step08: return package assignedWeaverId mismatch");
   assert.equal(retPkg08?.aftersaleState, "resolved", "step08: package aftersaleState must be resolved");
   assert.equal(retPkg08?.aftersaleReturnTrackingNo, ret.returnTrackingNo, "step08: aftersaleReturnTrackingNo mismatch");
-  assert(retRef08, `step08: refund ${ret.refundId} missing`);
   assert.equal(retRef08.orderId, ret.orderId, "step08: refund.orderId mismatch");
   assert.equal(retRef08.packageId, ret.packageId, "step08: refund.packageId mismatch");
   assert.equal(retRef08.channel, "douyin_online", "step08: refund.channel mismatch");
@@ -373,20 +479,54 @@ export function validateP1ReturnResaleArtifacts(params: {
     "step08: excessStock must reflect exactly 1 return-station item and match weaverStock",
   );
   const ledger08 = snapStep08.collections.ledgerEntries ?? [];
-  assertLedgerPair(ledger08, `accrue_yarn:${ret.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, ret.fulfillWeaverId, "cr", "step08");
-  assertLedgerPair(ledger08, `ship_fee:${ret.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "step08");
-  assertLedgerPair(ledger08, `ret_adv:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "step08");
+  assertZeroUnlinkedPayouts(ledger08, "step08");
+  assertBalancedLedgerEntries(ledger08, "step08");
   assert.equal(
     ledger08.filter((e) => e._id === `ret_bal:${ret.packageId}` || e.eventType === "return_resale_balance").length,
     0,
     "step08: return_resale_balance must not exist yet",
   );
   assert.equal(ledger08.filter((e) => e._id === `accrue:${ret.packageId}`).length, 0, "step08: accrue must not exist on returned pkg");
+  const retRelatedLedger08 = ledger08.filter(
+    (e) =>
+      e.bizId === ret.packageId ||
+      e.bizId === ret.resaleCancelledPackageId ||
+      e.payeeId === ret.fulfillWeaverId ||
+      String(e._id ?? "").startsWith(`ret_adv:${ret.packageId}`) ||
+      String(e._id ?? "").startsWith(`ret_bal:${ret.packageId}`) ||
+      (Array.isArray(e.lines) && e.lines.some((l) => isRecord(l) && l.subAccountId === ret.fulfillWeaverId)),
+  );
+  assert.equal(
+    retRelatedLedger08.length,
+    3,
+    `step08: expected exactly 3 returnResale ledger entries (accrue_yarn + ship_fee + ret_adv), got ${retRelatedLedger08.length}`,
+  );
+  assert.equal(
+    ledger08.filter((e) => e.eventType === "return_advance" && (e.bizId === ret.packageId || e.payeeId === ret.fulfillWeaverId)).length,
+    1,
+    "step08: expected exactly 1 return_advance entry for return package/weaver",
+  );
+  assertLedgerPair(retRelatedLedger08, `accrue_yarn:${ret.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, ret.fulfillWeaverId, "cr", "step08");
+  assertLedgerPair(retRelatedLedger08, `ship_fee:${ret.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "step08");
+  const advEntry08 = assertLedgerPair(retRelatedLedger08, `ret_adv:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "step08");
+  assert.equal(advEntry08.eventType, "return_advance", "step08: ret_adv eventType mismatch");
+  assert.equal(advEntry08.bizId, ret.packageId, "step08: ret_adv bizId mismatch");
+  assert.equal(advEntry08.payeeId, ret.fulfillWeaverId, "step08: ret_adv payeeId mismatch");
   const retAcc08 = (snapStep08.collections.weaverAccounts ?? []).find((a) => a.userId === ret.fulfillWeaverId);
   assert(retAcc08, "step08: missing return weaver account");
   assert.equal(Number(retAcc08.payableBalanceFen), 1400, "step08: payableBalanceFen must be 1400");
   assert.equal(Number(retAcc08.yarnPoolBalanceFen), 400, "step08: yarnPoolBalanceFen must be 400");
   assert.equal(Number(retAcc08.prepaidYarnBalanceFen ?? 0), 0, "step08: prepaidYarnBalanceFen must be 0");
+  assert.equal(
+    sumSubAccountCreditNetFen(ledger08, "LIAB_WEAVER_PAYABLE", ret.fulfillWeaverId),
+    Number(retAcc08.payableBalanceFen),
+    "step08: ledger LIAB_WEAVER_PAYABLE net must equal weaverAccount.payableBalanceFen",
+  );
+  assert.equal(
+    sumSubAccountCreditNetFen(ledger08, "LIAB_YARN_POOL", ret.fulfillWeaverId),
+    Number(retAcc08.yarnPoolBalanceFen),
+    "step08: ledger LIAB_YARN_POOL net must equal weaverAccount.yarnPoolBalanceFen",
+  );
   checksPassed.push("p1_04_station_arrival_advance_1400_and_stock_1");
 
   const finalLedger = snapFinal.collections.ledgerEntries ?? [];
@@ -402,14 +542,23 @@ export function validateP1ReturnResaleArtifacts(params: {
   const origExtIdx = finalIndices.find((i) => i._id === `douyin_online:${ret.externalOrderId}`);
 
   assert(retOrdFinal && retOrdFinal.externalOrderId === ret.externalOrderId && retOrdFinal.status === "refunded" && Number(retOrdFinal.totalPaidFen) === 5800, "link1: original refunded order mismatch");
+  assert(
+    typeof retOrdFinal.createdAt === "number" && Number.isSafeInteger(retOrdFinal.createdAt) && retOrdFinal.createdAt > 0,
+    "link1: original refunded order missing valid createdAt",
+  );
+  assert(externalSignMs > retOrdFinal.createdAt, `link1: externalSignMs (${externalSignMs}) must be > original order createdAt (${retOrdFinal.createdAt})`);
   assert(retPkgFinal && retPkgFinal.status === "returned" && retPkgFinal.aftersaleState === "resolved" && retPkgFinal.settledBatchId === undefined, "link1: original returned package mismatch");
+  assert.equal(retPkgFinal.assignedWeaverId, ret.fulfillWeaverId, "link1: original returned package assignedWeaverId mismatch");
   assert.deepEqual(retPkgFinal.orderIds, [ret.orderId], "link1: original pkg orderIds mismatch");
   assert.deepEqual(retPkgFinal.externalOrderIds, [ret.externalOrderId], "link1: original pkg externalOrderIds mismatch");
   assert.equal(retPkgFinal.aftersaleReturnTrackingNo, ret.returnTrackingNo, "link1: aftersaleReturnTrackingNo mismatch");
   assert(retShipFinal && retShipFinal.status === "signed" && retShipFinal.trackingNo === ret.trackingNo && Number(retShipFinal.shippingCostFen) === 350, "link1: original shipment mismatch");
   assert(typeof retShipFinal.labelVerifiedAt === "number" && retShipFinal.labelVerifiedAt > 0, "link1: ship.labelVerifiedAt must be > 0");
   assert(typeof retShipFinal.pickedUpAt === "number" && retShipFinal.pickedUpAt > 0, "link1: ship.pickedUpAt must be > 0");
-  assert(retStickerFinal && retStickerFinal.status === "bound" && retStickerFinal.boundPackageId === ret.packageId, "link1: bagSticker mismatch");
+  assert(
+    retStickerFinal && retStickerFinal.status === "bound" && retStickerFinal.boundPackageId === ret.packageId && retStickerFinal.weaverId === ret.fulfillWeaverId,
+    "link1: bagSticker mismatch",
+  );
   assert(origExtIdx && origExtIdx.orderId === ret.orderId && origExtIdx.packageId === ret.packageId, "link1: original externalOrderIndex mismatch");
   assert(
     origExtIdx.indexPurpose !== "resale_dedup" && origExtIdx.returnStationResale !== true && origExtIdx.resaleRefundId === undefined,
@@ -481,6 +630,17 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(ordResale._id, ret.resaleOrderId, "link4: resaleOrderId mismatch");
   assert.equal(ordResale.status, "fulfilled", "link4: resale order status must be fulfilled");
   assert.equal(Number(ordResale.totalPaidFen), 5800, "link4: resale order totalPaidFen must be 5800");
+  assert(
+    typeof ordResale.createdAt === "number" && Number.isSafeInteger(ordResale.createdAt) && ordResale.createdAt > 0,
+    "link4: resale order missing valid createdAt",
+  );
+  if (ordResale.paidAt !== undefined) {
+    assert(
+      typeof ordResale.paidAt === "number" && Number.isSafeInteger(ordResale.paidAt) && ordResale.paidAt >= ordResale.createdAt,
+      `link4: resale order paidAt (${String(ordResale.paidAt)}) must be >= createdAt (${ordResale.createdAt})`,
+    );
+  }
+  const resaleAnchorMs = typeof ordResale.paidAt === "number" ? Math.max(ordResale.createdAt, ordResale.paidAt) : ordResale.createdAt;
 
   const pkgsWithResale = finalPkgs.filter(
     (p) =>
@@ -531,15 +691,37 @@ export function validateP1ReturnResaleArtifacts(params: {
   const retPayEntry = assertLedgerPair(retRelatedLedger, `payout:${batchId}:${ret.fulfillWeaverId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 2800, ret.fulfillWeaverId, "dr", "returnResale final");
   assert.equal(advEntry.eventType, "return_advance", "return_advance eventType mismatch");
   assert.equal(advEntry.bizId, ret.packageId, "return_advance bizId mismatch");
+  assert.equal(advEntry.payeeId, ret.fulfillWeaverId, "return_advance payeeId mismatch");
   assert.equal(balEntry.eventType, "return_resale_balance", "return_resale_balance eventType mismatch");
   assert.equal(balEntry.bizId, ret.packageId, "return_resale_balance bizId mismatch");
+  assert.equal(balEntry.payeeId, ret.fulfillWeaverId, "return_resale_balance payeeId mismatch");
   assert.equal(retPayEntry.eventType, "payout", "returnResale payout eventType mismatch");
   assert.equal(retPayEntry.settlementBatchId, batchId, "returnResale payout settlementBatchId mismatch");
   assert.equal(retPayEntry.bizId, batchId, "returnResale payout bizId mismatch");
   assert.equal(retPayEntry.payeeId, ret.fulfillWeaverId, "returnResale payout payeeId mismatch");
   assert(
-    Number(advEntry.createdAt) >= Number(retPkg07.aftersaleRequestedAt) && Number(retPkg07.aftersaleRequestedAt) > externalSignMs,
-    "return_advance createdAt must be >= aftersaleRequestedAt > externalSignMs",
+    typeof refFinal.createdAt === "number" &&
+      Number.isSafeInteger(refFinal.createdAt) &&
+      refFinal.createdAt >= Number(retPkg07.aftersaleRequestedAt),
+    `refund.createdAt (${String(refFinal.createdAt)}) must be >= aftersaleRequestedAt (${String(retPkg07.aftersaleRequestedAt)})`,
+  );
+  assert(
+    Number(advEntry.createdAt) >= refFinal.createdAt &&
+      Number(advEntry.createdAt) >= Number(retPkg07.aftersaleRequestedAt) &&
+      Number(retPkg07.aftersaleRequestedAt) > externalSignMs,
+    "return_advance createdAt must be >= refund.createdAt >= aftersaleRequestedAt > externalSignMs",
+  );
+  assert(
+    ordResale.createdAt > Number(advEntry.createdAt) && ordResale.createdAt > refFinal.createdAt,
+    `resale order createdAt (${ordResale.createdAt}) must be strictly after return_advance (${String(advEntry.createdAt)}) and refund.createdAt (${refFinal.createdAt})`,
+  );
+  assert(
+    Number(balEntry.createdAt) >= resaleAnchorMs,
+    `return_resale_balance createdAt (${String(balEntry.createdAt)}) cannot precede resale order createdAt/paidAt (${resaleAnchorMs})`,
+  );
+  assert(
+    Number(refFinal.resoldAt) >= resaleAnchorMs,
+    `refund.resoldAt (${String(refFinal.resoldAt)}) cannot precede resale order createdAt/paidAt (${resaleAnchorMs})`,
   );
   assert(Number(balEntry.createdAt) > Number(advEntry.createdAt), "return_resale_balance must be posted after return_advance");
   assert(Number(retPayEntry.createdAt) > Number(balEntry.createdAt), "returnResale payout must be posted after return_resale_balance");
@@ -579,7 +761,11 @@ export function validateP1ReturnResaleArtifacts(params: {
   const ctrlSticker = (snapFinal.collections.bagStickers ?? []).find((s) => s.code === control.bagCode);
   assert(ctrlOrdFinal && ctrlOrdFinal.status === "fulfilled" && Number(ctrlOrdFinal.totalPaidFen) === 5800, "control final: expected fulfilled order (5800)");
   assert(ctrlPkgFinal && ctrlPkgFinal.status === "settled" && ctrlPkgFinal.settledBatchId === batchId, "control final: expected settled pkg in batch");
-  assert(ctrlSticker && ctrlSticker.status === "bound" && ctrlSticker.boundPackageId === control.packageId, "control final: expected bound bagSticker");
+  assert.equal(ctrlPkgFinal.assignedWeaverId, control.fulfillWeaverId, "control final: assignedWeaverId mismatch");
+  assert(
+    ctrlSticker && ctrlSticker.status === "bound" && ctrlSticker.boundPackageId === control.packageId && ctrlSticker.weaverId === control.fulfillWeaverId,
+    "control final: expected bound bagSticker",
+  );
   assert(ctrlShipFinal && ctrlShipFinal.trackingNo === control.trackingNo, "control final: trackingNo mismatch");
   assertExternalSignBackPropagated({
     pkgDoc: ctrlPkgFinal,
@@ -646,11 +832,14 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.deepEqual(ctrlItem.packageIds, [control.packageId], "control batch item packageIds mismatch");
   assert.equal(ctrlItem.paidAt, batchDoc.paidAt, "control batch item paidAt must equal batch.paidAt");
   assert(retItem && retItem.status === "paid" && Number(retItem.amountFen) === 2800, "returnResale batch item mismatch");
+  assert.equal(retItem.weaverId, retPkgFinal.assignedWeaverId, "returnResale batch item weaverId must match package assignedWeaverId");
   assert.deepEqual(retItem.packageIds, [], "returnResale batch item packageIds must be []");
   assert.equal(retItem.paidAt, batchDoc.paidAt, "returnResale batch item paidAt must equal batch.paidAt");
   assert.equal(retPayEntry.createdAt, retItem.paidAt, "returnResale payout ledger createdAt must match batch item paidAt");
   assert(Number(batchDoc.createdAt) > Number(balEntry.createdAt), "settlement batch must be created after return_resale_balance");
   assert(Number(refFinal.resoldAt) <= Number(batchDoc.paidAt), "refund.resoldAt must be <= batch.paidAt");
+  assert(Number(batchDoc.createdAt) >= Number(refFinal.resoldAt), "settlement batch must be created at or after refund.resoldAt");
+  assert(Number(retPayEntry.createdAt) > Number(batchDoc.createdAt), "returnResale payout must occur after batch.createdAt");
   checksPassed.push("p1_04_control_and_batch_settlement_verified");
 
   const previewAudit = isRecord(summary.previewAudit) ? summary.previewAudit : {};
@@ -672,17 +861,20 @@ export function validateP1ReturnResaleArtifacts(params: {
   );
   checksPassed.push("unmocked_preview_and_modal");
 
+  const redactedCsvText = fs.readFileSync(redactedCsvPath, "utf8");
   assertRedactedBankCsvMatchesBatch({
-    redactedCsvText: fs.readFileSync(redactedCsvPath, "utf8"),
+    redactedCsvText,
     batchDoc,
     snap: snapFinal,
     expectedBatchId: batchId,
   });
   const bankNegativeControlsRejected = assertBankNegativeControlsAllRejected(bankControlsDoc);
-  assertReceiptTimestampOrder({
-    batchCreatedAt: Number(batchDoc.createdAt),
-    reconciledAtUtcMs: Number(bankReceiptDoc.reconciledAtUtcMs),
-    batchPaidAt: Number(batchDoc.paidAt),
+  assertRedactedBankReturnReceiptMatchesBatch({
+    bankReceiptDoc,
+    redactedCsvText,
+    batchDoc,
+    snap: snapFinal,
+    expectedBatchId: batchId,
   });
   checksPassed.push("bank_csv_controls_and_timestamps");
 

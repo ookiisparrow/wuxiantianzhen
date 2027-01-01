@@ -65,6 +65,32 @@ export function assertFreightReconciliationDelta(params: {
   return { ledgerShipNetFen };
 }
 
+function deriveExpectedBatchPeriodLabel(batchDoc: Record<string, unknown>, expectedBatchId: string): string {
+  const createdAt = batchDoc.createdAt;
+  assert(
+    typeof createdAt === "number" && Number.isSafeInteger(createdAt) && createdAt > 0,
+    `Batch ${expectedBatchId} missing valid positive createdAt`,
+  );
+  const cst = new Date(createdAt + 8 * 3600_000);
+  const createdYmd = `${cst.getUTCFullYear()}${String(cst.getUTCMonth() + 1).padStart(2, "0")}${String(cst.getUTCDate()).padStart(2, "0")}`;
+  if (typeof batchDoc.batchDate === "string" && batchDoc.batchDate.trim().length > 0) {
+    assert(/^\d{8}$/.test(batchDoc.batchDate), `Invalid batchDoc.batchDate "${batchDoc.batchDate}"`);
+    assert.equal(
+      batchDoc.batchDate,
+      createdYmd,
+      `Batch ${expectedBatchId} batchDate (${batchDoc.batchDate}) != createdAt CST date (${createdYmd})`,
+    );
+  }
+  const idMatch = /^batch_(\d{8})(?:_\d+)?$/.exec(expectedBatchId);
+  assert(idMatch !== null, `Invalid settlement batchId format: "${expectedBatchId}"`);
+  assert.equal(
+    idMatch[1],
+    createdYmd,
+    `Batch ID date (${String(idMatch[1])}) != batch createdAt CST date (${createdYmd})`,
+  );
+  return `${createdYmd.slice(0, 6)}${Number(createdYmd.slice(6, 8)) <= 15 ? "上" : "下"}`;
+}
+
 function assertMemoSegments(params: {
   rowMemo: string;
   weaverNo: string;
@@ -157,7 +183,7 @@ function computeWeaverBatchPayableBreakdown(params: {
     const rawCreatedAt = entry.createdAt;
     const delta = sumPayableLineDelta(entry, weaverId);
     if (entry.eventType === "payout" && delta < 0) {
-      if (typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt)) {
+      if (typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt) && rawCreatedAt <= batchCreatedAt) {
         if (rawCreatedAt > lastPayoutAt) lastPayoutAt = rawCreatedAt;
       }
       continue;
@@ -406,6 +432,7 @@ export function assertRedactedBankCsvMatchesBatch(params: {
 
   const users = snap.collections.users ?? [];
   const ledgerEntries = snap.collections.ledgerEntries ?? [];
+  const expectedPeriodLabel = deriveExpectedBatchPeriodLabel(batchDoc, expectedBatchId);
   let totalFen = 0;
 
   for (const it of items) {
@@ -414,7 +441,8 @@ export function assertRedactedBankCsvMatchesBatch(params: {
     const realName = String(it.realName ?? "");
     const amountFen = Number(it.amountFen);
     const pkgIds = Array.isArray(it.packageIds) ? (it.packageIds as string[]) : [];
-    const matches = dataRows.filter((r) => (r[3] ?? "").startsWith(`${weaverNo}-`));
+    const shortCode = weaverNo.trim().toUpperCase();
+    const matches = dataRows.filter((r) => (r[3] ?? "").startsWith(`${shortCode}-`));
     assert.equal(matches.length, 1, `Expected 1 redacted CSV row for ${weaverNo}, got ${matches.length}`);
     const [rowName = "", rowCard = "", rowYuan = "", rowMemo = ""] = matches[0] ?? [];
     const userDoc = users.find((u) => u._id === weaverId);
@@ -436,23 +464,186 @@ export function assertRedactedBankCsvMatchesBatch(params: {
       ledgerEntries,
     });
     assert(breakdown.totalPkgCount > 0, `Redacted CSV batch item ${weaverNo} has 0 linked packages`);
-    const memoParts = rowMemo.split("·");
     const expectedBankName = typeof userDoc.bankName === "string" ? userDoc.bankName.trim() : "";
-    assert.equal(memoParts.length, expectedBankName ? 5 : 4, `Redacted CSV memo segment count mismatch for ${weaverNo}: "${rowMemo}"`);
-    const prefixRe = new RegExp(`^${weaverNo.trim().toUpperCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{6}[上下]$`);
-    assert(prefixRe.test(memoParts[0] ?? ""), `Redacted CSV memo prefix mismatch for ${weaverNo}: "${String(memoParts[0])}"`);
-    assert.equal(memoParts[1], "无限天真委托加工费", `Redacted CSV memo description mismatch for ${weaverNo}`);
-    assert.equal(memoParts[2], expectedBatchId, `Redacted CSV batchId exact mismatch for ${weaverNo}: got "${String(memoParts[2])}"`);
-    assert.equal(memoParts[3], `共${breakdown.totalPkgCount}包`, `Redacted CSV pkgCount mismatch for ${weaverNo}`);
-    if (expectedBankName) {
-      assert.equal(memoParts[4], expectedBankName, `Redacted CSV bankName mismatch for ${weaverNo}`);
-    }
+    assertMemoSegments({
+      rowMemo,
+      weaverNo,
+      expectedPeriodLabel,
+      expectedBatchId,
+      pkgCount: breakdown.totalPkgCount,
+      expectedBankName,
+    });
     totalFen += amountFen;
 
     assert.equal(breakdown.totalPayableFen, amountFen, `Redacted CSV accrued ledger mismatch for ${weaverNo}`);
   }
   assert.equal(totalFen, Number(batchDoc.totalAmountFen), "Redacted CSV total != batch.totalAmountFen");
   return { rowCount: dataRows.length, totalFen };
+}
+
+export function assertRedactedBankReturnReceiptMatchesBatch(params: {
+  bankReceiptDoc: unknown;
+  redactedCsvText: string;
+  batchDoc: Record<string, unknown> | undefined;
+  snap: PersistedDbSnapshot;
+  expectedBatchId: string;
+}): { paidCount: number; paidFen: number; returnedCount: number; returnedFen: number } {
+  const { bankReceiptDoc, redactedCsvText, batchDoc, snap, expectedBatchId } = params;
+  assert(isRecord(bankReceiptDoc), "bank-return-receipt-redacted.json must be an object");
+  assert(isRecord(batchDoc), `Batch ${expectedBatchId} missing from snapshot`);
+  assert.equal(batchDoc._id, expectedBatchId, `Batch _id mismatch: ${String(batchDoc._id)} vs ${expectedBatchId}`);
+  assert.equal(batchDoc.status, "paid", `Expected paid batch ${expectedBatchId}, got ${String(batchDoc.status)}`);
+
+  assertReceiptTimestampOrder({
+    batchCreatedAt: Number(batchDoc.createdAt),
+    reconciledAtUtcMs: Number(bankReceiptDoc.reconciledAtUtcMs),
+    batchPaidAt: Number(batchDoc.paidAt),
+  });
+
+  assert.equal(
+    bankReceiptDoc.batchId,
+    expectedBatchId,
+    `BANK_RECEIPT_BATCH_ID_MISMATCH: ${String(bankReceiptDoc.batchId)} vs ${expectedBatchId}`,
+  );
+  const batchTotalFen = Number(batchDoc.totalAmountFen);
+  assert.equal(
+    Number(bankReceiptDoc.exportedTotalFen),
+    batchTotalFen,
+    `BANK_RECEIPT_EXPORTED_TOTAL_MISMATCH: ${String(bankReceiptDoc.exportedTotalFen)} vs ${batchTotalFen}`,
+  );
+  if (bankReceiptDoc.batchCreatedAtUtcMs !== undefined) {
+    assert.equal(
+      Number(bankReceiptDoc.batchCreatedAtUtcMs),
+      Number(batchDoc.createdAt),
+      `BANK_RECEIPT_CREATED_AT_MISMATCH: ${String(bankReceiptDoc.batchCreatedAtUtcMs)} vs ${String(batchDoc.createdAt)}`,
+    );
+  }
+
+  const items = Array.isArray(batchDoc.items) ? batchDoc.items.filter(isRecord) : [];
+  assert(items.length >= 1, "Batch items cannot be empty");
+  const rawReceipts = bankReceiptDoc.receipts;
+  assert(
+    Array.isArray(rawReceipts) && rawReceipts.length > 0,
+    "BANK_RECEIPT_MISSING: redacted bank return receipt list is empty",
+  );
+  const receipts: ReadonlyArray<Record<string, unknown>> = rawReceipts.filter(isRecord);
+  assert.equal(
+    receipts.length,
+    rawReceipts.length,
+    "BANK_RECEIPT_INVALID_ROW: every receipt entry must be a JSON object",
+  );
+  assert.equal(
+    receipts.length,
+    items.length,
+    `BANK_RECEIPT_COUNT_MISMATCH: expected ${items.length} receipts, got ${receipts.length}`,
+  );
+
+  const csvRows = parseCsvText(redactedCsvText.replace(/^\uFEFF/, ""))
+    .filter((r) => r.some((c) => c.trim() !== ""))
+    .slice(1)
+    .map((r) => r.map((c) => c.trim()));
+  assert.equal(csvRows.length, items.length, `Redacted CSV row count (${csvRows.length}) != batch items (${items.length})`);
+
+  const users = snap.collections.users ?? [];
+  const ledgerEntries = snap.collections.ledgerEntries ?? [];
+  const seenWeavers = new Set<string>();
+  let paidCount = 0;
+  let paidFen = 0;
+  let returnedCount = 0;
+  let returnedFen = 0;
+
+  for (const it of items) {
+    const weaverId = String(it.weaverId ?? "");
+    const weaverNo = String(it.weaverNo ?? "");
+    const realName = String(it.realName ?? "");
+    const itemFen = Number(it.amountFen);
+    assert(weaverId && weaverNo && realName && Number.isSafeInteger(itemFen) && itemFen > 0, `Invalid batch item: ${JSON.stringify(it)}`);
+
+    const recMatches = receipts.filter((r) => r.weaverId === weaverId);
+    assert.equal(recMatches.length, 1, `BANK_RECEIPT_MISSING_ROW: expected 1 receipt for ${weaverId}, got ${recMatches.length}`);
+    assert(!seenWeavers.has(weaverId), `Duplicate bank receipt for ${weaverId}`);
+    seenWeavers.add(weaverId);
+    const rec = recMatches[0]!;
+
+    const shortCode = weaverNo.trim().toUpperCase();
+    const csvMatches = csvRows.filter((r) => (r[3] ?? "").startsWith(`${shortCode}-`));
+    assert.equal(csvMatches.length, 1, `Expected 1 redacted CSV row for ${weaverNo}, got ${csvMatches.length}`);
+    const [csvName = "", csvCard = "", csvYuan = ""] = csvMatches[0] ?? [];
+    const csvFen = Math.round(Number(csvYuan) * 100);
+
+    const userDoc = users.find((u) => u._id === weaverId);
+    assert(userDoc, `User ${weaverId} missing from snapshot`);
+
+    assert.equal(rec.payeeName, realName, `BANK_RECEIPT_PAYEE_MISMATCH: ${String(rec.payeeName)} vs ${realName}`);
+    assert.equal(rec.payeeName, csvName, `BANK_RECEIPT_CSV_PAYEE_MISMATCH: ${String(rec.payeeName)} vs ${csvName}`);
+    assert(
+      typeof rec.cardNoOrMask === "string" && /^\d{6}\*{6}\d{4}$/.test(rec.cardNoOrMask),
+      `BANK_RECEIPT_MASKED_CARD_INVALID for ${weaverId}: "${String(rec.cardNoOrMask)}"`,
+    );
+    assert.equal(rec.cardNoOrMask, csvCard, `BANK_RECEIPT_MASKED_CARD_MISMATCH for ${weaverId}`);
+    assert.equal(rec.cardNoOrMask.slice(-4), String(userDoc.bankCardLast4 ?? ""), `BANK_RECEIPT_CARD_LAST4_MISMATCH for ${weaverId}`);
+    assert.equal(rec.amountFen, itemFen, `BANK_RECEIPT_AMOUNT_MISMATCH: receipt=${String(rec.amountFen)} vs batch=${itemFen}`);
+    assert.equal(rec.amountFen, csvFen, `BANK_RECEIPT_CSV_AMOUNT_MISMATCH: receipt=${String(rec.amountFen)} vs csv=${csvFen}`);
+
+    const payouts = ledgerEntries.filter(
+      (e) =>
+        e._id === `payout:${expectedBatchId}:${weaverId}` ||
+        (e.eventType === "payout" &&
+          e.settlementBatchId === expectedBatchId &&
+          (e.payeeId === weaverId ||
+            (Array.isArray(e.lines) && e.lines.some((l) => isRecord(l) && l.subAccountId === weaverId)))),
+    );
+
+    if (rec.status === "SUCCESS") {
+      assert(
+        typeof rec.bankTxnNo === "string" && rec.bankTxnNo.trim().length >= 6,
+        `BANK_RECEIPT_MISSING_TXN_NO: SUCCESS receipt for ${weaverId} requires bankTxnNo`,
+      );
+      assert.equal(
+        it.status,
+        "paid",
+        `BANK_RECEIPT_STATUS_MISMATCH: receipt SUCCESS but batch item status=${String(it.status)} for ${weaverId}`,
+      );
+      assert.equal(it.paidAt, batchDoc.paidAt, `Batch item paidAt mismatch for ${weaverId}`);
+      assert.equal(payouts.length, 1, `BANK_RECEIPT_PAYOUT_LEDGER_MISSING: expected 1 payout ledger for ${weaverId}, got ${payouts.length}`);
+      const pay = payouts[0]!;
+      assert.equal(pay._id, `payout:${expectedBatchId}:${weaverId}`, `Unexpected payout ledger _id: ${String(pay._id)}`);
+      const lines = Array.isArray(pay.lines) ? pay.lines.filter(isRecord) : [];
+      assert.deepEqual(
+        lines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
+        [
+          ["LIAB_WEAVER_PAYABLE", itemFen, 0, weaverId],
+          ["ASSET_BANK_CASH", 0, itemFen, undefined],
+        ],
+        `BANK_RECEIPT_PAYOUT_LEDGER_LINES_MISMATCH for ${weaverId}`,
+      );
+      paidCount++;
+      paidFen += itemFen;
+    } else if (rec.status === "RETURNED") {
+      assert(
+        typeof rec.returnReason === "string" && rec.returnReason.trim().length > 0,
+        `BANK_RECEIPT_MISSING_RETURN_REASON: RETURNED receipt for ${weaverId} requires returnReason`,
+      );
+      assert.equal(
+        it.status,
+        "failed",
+        `BANK_RECEIPT_STATUS_MISMATCH: receipt RETURNED but batch item status=${String(it.status)} for ${weaverId}`,
+      );
+      assert.equal(payouts.length, 0, `BANK_RECEIPT_RETURNED_HAS_PAYOUT: returned weaver ${weaverId} has ${payouts.length} payout ledger(s)`);
+      returnedCount++;
+      returnedFen += itemFen;
+    } else {
+      assert.fail(`BANK_RECEIPT_UNSUPPORTED_STATUS: ${String(rec.status)}`);
+    }
+  }
+
+  assert(paidCount >= 1, "BANK_RECEIPT_NO_PAID_ROWS: expected >= 1 paid receipt in settled batch");
+  assert.equal(
+    paidFen + returnedFen,
+    batchTotalFen,
+    `BANK_RECEIPT_TOTAL_MISMATCH: paid(${paidFen}) + returned(${returnedFen}) != batch(${batchTotalFen})`,
+  );
+  return { paidCount, paidFen, returnedCount, returnedFen };
 }
 
 export function reconcileBankReturnReceipt(params: {

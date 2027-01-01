@@ -14,6 +14,7 @@ import {
   assertFreightReconciliationDelta,
   assertReceiptTimestampOrder,
   assertRedactedBankCsvMatchesBatch,
+  assertRedactedBankReturnReceiptMatchesBatch,
   reconcileBankReturnReceipt,
 } from "./financeValidators.ts";
 import { makeSolidPng, redactText } from "./redaction.ts";
@@ -591,6 +592,82 @@ export function runAllCounterexampleProbes(fixture: CounterexampleFixtureBundle)
   });
   check("controlRedactedCsvMatchesBatch", "accepted", () => {
     assertRedactedBankCsvMatchesBatch({ redactedCsvText, batchDoc: batchFinal, snap: snapFinal, expectedBatchId: batchId });
+  });
+  check("redactedCsvWrongPeriodLabel", "rejected", () => {
+    const mutatedCsv = replaceAllRequired(redactedCsvText, `-${expectedPeriodLabel}·`, "-200001下·");
+    assertRedactedBankCsvMatchesBatch({ redactedCsvText: mutatedCsv, batchDoc: batchFinal, snap: snapFinal, expectedBatchId: batchId });
+  });
+  const validRedactedReceiptDoc = {
+    batchId,
+    exportedTotalFen: Number(batchFinal.totalAmountFen),
+    batchCreatedAtUtcMs: Number(batchFinal.createdAt),
+    reconciledAtUtcMs:
+      Number(batchFinal.createdAt) +
+      Math.max(1, Math.floor((Number(batchFinal.paidAt) - Number(batchFinal.createdAt)) / 2)),
+    receipts: [
+      {
+        weaverId: seedWeaverId,
+        payeeName: "林织巧",
+        cardNoOrMask: `${seedCardNo.slice(0, 6)}******${seedCardNo.slice(-4)}`,
+        amountFen: 6000,
+        status: "RETURNED" as const,
+        returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET",
+      },
+      {
+        weaverId: uid,
+        payeeName: targetRealName,
+        cardNoOrMask: `${targetCardNo.slice(0, 6)}******${targetCardNo.slice(-4)}`,
+        amountFen: 2800,
+        status: "SUCCESS" as const,
+        bankTxnNo: "CMB202701150001",
+      },
+    ],
+  };
+  check("controlRedactedBankReturnReceipt", "accepted", () => {
+    assertRedactedBankReturnReceiptMatchesBatch({
+      bankReceiptDoc: structuredClone(validRedactedReceiptDoc),
+      redactedCsvText,
+      batchDoc: batchFinal,
+      snap: snapFinal,
+      expectedBatchId: batchId,
+    });
+  });
+  check("redactedBankReceiptEmptyList", "rejected", () => {
+    const mutated = structuredClone(validRedactedReceiptDoc);
+    mutated.receipts = [];
+    assertRedactedBankReturnReceiptMatchesBatch({
+      bankReceiptDoc: mutated,
+      redactedCsvText,
+      batchDoc: batchFinal,
+      snap: snapFinal,
+      expectedBatchId: batchId,
+    });
+  });
+  check("redactedBankReceiptPaidMutatedToReturned1Fen", "rejected", () => {
+    const mutated = structuredClone(validRedactedReceiptDoc);
+    const paidRow = mutated.receipts.find((r) => r.weaverId === uid);
+    if (!paidRow) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing paid receipt row");
+    Object.assign(paidRow, { amountFen: 1, status: "RETURNED", returnReason: "FAKE" });
+    assertRedactedBankReturnReceiptMatchesBatch({
+      bankReceiptDoc: mutated,
+      redactedCsvText,
+      batchDoc: batchFinal,
+      snap: snapFinal,
+      expectedBatchId: batchId,
+    });
+  });
+  check("redactedBankReceiptReturnedMutatedToSuccess", "rejected", () => {
+    const mutated = structuredClone(validRedactedReceiptDoc);
+    const retRow = mutated.receipts.find((r) => r.weaverId === seedWeaverId);
+    if (!retRow) throw new ProbeSetupError("PROBE_SETUP_ERROR: missing returned receipt row");
+    Object.assign(retRow, { status: "SUCCESS", bankTxnNo: "CMBFAKE01" });
+    assertRedactedBankReturnReceiptMatchesBatch({
+      bankReceiptDoc: mutated,
+      redactedCsvText,
+      batchDoc: batchFinal,
+      snap: snapFinal,
+      expectedBatchId: batchId,
+    });
   });
   check("controlFinal", "accepted", () => { execFinalCheck(() => {}); });
   check("wrongPayoutCreditAccount", "rejected", () => {

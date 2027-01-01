@@ -436,17 +436,20 @@ export async function verifyRunArtifacts(params: {
   checksPassed.push("freight_three_way_reconcile");
 
   const batchDoc = (snapFinal.collections.settlementBatches ?? []).find((b) => b._id === batchId);
+  const redactedCsvText = fs.readFileSync(redactedCsvPath, "utf8");
   fin.assertRedactedBankCsvMatchesBatch({
-    redactedCsvText: fs.readFileSync(redactedCsvPath, "utf8"),
+    redactedCsvText,
     batchDoc,
     snap: snapFinal,
     expectedBatchId: batchId,
   });
   const bankNegativeControlsRejected = fin.assertBankNegativeControlsAllRejected(bankControlsDoc);
-  fin.assertReceiptTimestampOrder({
-    batchCreatedAt: Number(batchDoc?.createdAt),
-    reconciledAtUtcMs: Number(bankReceiptDoc.reconciledAtUtcMs),
-    batchPaidAt: Number(batchDoc?.paidAt),
+  fin.assertRedactedBankReturnReceiptMatchesBatch({
+    bankReceiptDoc,
+    redactedCsvText,
+    batchDoc,
+    snap: snapFinal,
+    expectedBatchId: batchId,
   });
   checksPassed.push("bank_csv_controls_and_timestamps");
 
