@@ -26,6 +26,7 @@ import {
 } from "../sim/_lib/cloudSim.ts";
 import type { SimWeaverSpec } from "../sim/_lib/twinFixtures.ts";
 import type { ChaosState } from "../sim/_lib/twinStack.ts";
+import { assertRawSupplierYarnCsvMatchesAddress } from "./p1YarnClaimHelpers.ts";
 import { runP1YarnClaimStep11Settle, runP1YarnClaimWave2PhotoAndQc } from "./p1YarnClaimStages.ts";
 import { makeSolidPng, redactText, writeRedactedJson } from "./redaction.ts";
 import type { MpDriver, VerifiedReconcileWaveResult } from "./runtimeAndDrivers.ts";
@@ -530,12 +531,18 @@ export async function runP1YarnClaimPostQcSteps(ctx: P1YarnClaimPostShipContext)
     fs.rmSync(rawSupTmp1, { force: true });
     fs.rmSync(rawSupTmp2, { force: true });
   }
-  assert(
-    supBuf1.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) &&
-      !supBuf1.subarray(3, 6).equals(Buffer.from([0xef, 0xbb, 0xbf])),
-    "Supplier CSV must carry exactly one UTF-8 BOM",
-  );
-  assert(supBuf1.equals(supBuf2), "Supplier redownloaded CSV bytes differ from first export");
+  const rawSnapAfterExport = readDbSnapshot(cloud.dbFile);
+  const rawAddrDoc = (rawSnapAfterExport.collections.addresses ?? []).find((a) => a._id === sendAddrId && a.ownerUserId === wClaim.userId);
+  assert(rawAddrDoc, `Missing unredacted sendAddrId ${sendAddrId} for ${wClaim.userId} before redaction`);
+  assertRawSupplierYarnCsvMatchesAddress({
+    exportCsvBuf: supBuf1,
+    redownloadCsvBuf: supBuf2,
+    exportBatchId,
+    claimId,
+    addrDoc: rawAddrDoc,
+    weaverNo: wClaim.weaverNo,
+    expectedRawPhone: wClaim.phone,
+  });
   fs.writeFileSync(path.join(outDir, "supplier-yarn-batch-redacted.csv"), redactText(supBuf1.toString("utf8"), allowedOrderIds), "utf8");
 
   const reExport = await ctx.cloudInvoke<{ exportedClaimCount: number }>("admin.exportSupplierYarnCsv", { weekKey });
