@@ -7,8 +7,8 @@
   "failureClass": null,
   "firstBreakpoint": null,
   "lastPassedStep": "11　第14天银行批次核销、工价不受领线影响与账本审计",
-  "recordedAtUtc": "2027-01-01T15:48:39.225Z",
-  "recordedAtCst": "2027-01-01 23:48:39.225",
+  "recordedAtUtc": "2027-01-01T16:58:00.465Z",
+  "recordedAtCst": "2027-01-02 00:58:00.465",
   "gitHead": "f1c0a53199c8a24ebab495c98adfa27d0a6e24b3",
   "shortCommit": "f1c0a531",
   "watchedWorktreeClean": true,
@@ -20,7 +20,7 @@
     "packages/admin/src": "161c9e1e5ec3ebac8596fb49d4f3a0b7f89e6f558800f72c33a329da5160b42b",
     "packages/mp-weaver": "ca714c46d409a3d7be7583e7af12ce5bdcd6b74db81146452a940577d2e862fd"
   },
-  "validatorDigest": "2ab6ed650ffa200bea14ec13d13336dbc77bb27707db34bd2b20240a9997bc9a",
+  "validatorDigest": "26e82eb5194669f14e3ac2bafa997a7ef5300f0da885c5146f6fd94c3b3a2e7c",
   "orderRef": {
     "externalOrderId": "6926125088150181721",
     "orderId": "ord_0myd2vy713d3270ee2c",
@@ -370,5 +370,5 @@
     ]
   },
   "receiptKind": "milestone",
-  "receiptDigest": "d919721d339cd56edf6118c5d01934962f6119c3287d81759f1c01c50310636d"
+  "receiptDigest": "5c0c80979674defa9044c8a74814d0eb79796846865f87a83257a1b7e7b568a1"
 }

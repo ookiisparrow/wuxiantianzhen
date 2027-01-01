@@ -211,6 +211,18 @@ export const SCENARIO_EVIDENCE_CONTRACTS: Readonly<Partial<Record<ScenarioId, Sc
       "14b0-step06-reviewer-wave2-exit-modal.jpg",
     ],
   },
+  "P2-stability-soak": {
+    stepCount: 6,
+    requiredStepEvidence: [
+      ["01-fuzz-500.json", "01-fuzz-500.tap.log"],
+      ["02-soak-72h.json"],
+      ["03-plan-b-30day.json", "plan-b-30day-persisted-db.json"],
+      ["04-wal-crash-recovery.json", "db-snapshot-step04-pre-recovery.json", "db-snapshot-final.json"],
+      ["05-ledger-stock-invariants.json"],
+      ["06-formal-and-cloud-bundle.json", "06-formal-tlc.log"],
+    ],
+    requiredBundleFiles: [...BASE_LOG_BUNDLE_FILES],
+  },
 });
 
 export function getScenarioEvidenceContract(scenarioId: ScenarioId): ScenarioEvidenceContract | null {

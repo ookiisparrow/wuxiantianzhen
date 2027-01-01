@@ -34,6 +34,8 @@ export const VALIDATOR_HASH_FILES = [
   "scripts/acceptance/p1ReturnResaleValidators.ts",
   "scripts/acceptance/p1YarnClaimHelpers.ts",
   "scripts/acceptance/p1YarnClaimValidators.ts",
+  "scripts/acceptance/p2StabilitySoakValidators.ts",
+  "scripts/acceptance/receiptScenarioRules.ts",
   "scripts/acceptance/receipt.ts",
 ] as const;
 
