@@ -343,17 +343,50 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       JSON.stringify({
         ok: true,
         externalOrderId: "6926123287248621582",
-        steps: [{ step: "1　返工", verdict: "通过", evidence: "cloud.log" }],
+        steps: [{ step: "1　二售", verdict: "通过", evidence: "cloud.log" }],
       }),
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P1-03-cancel-restock", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P1-04-return-resale", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP103 = makeMinimalValidReceipt(REPO_ROOT, "P1-03-cancel-restock");
-    assert.throws(() => validateReceiptIntegrity(forgedP103, "forged-p1-03"), /has no dedicated domain validator/);
+    const forgedP104 = makeMinimalValidReceipt(REPO_ROOT, "P1-04-return-resale");
+    assert.throws(() => validateReceiptIntegrity(forgedP104, "forged-p1-04"), /has no dedicated domain validator/);
+
+    const p103MissingPolicyUnsigned = {
+      ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-03-cancel-restock")),
+      orderRef: {
+        externalOrderId: "6926123487248621581",
+        orderId: "ord_syn_01",
+        packageId: "pkg_syn_01",
+        settlementBatchId: "batch_20270114",
+      },
+      policyAssumptions: [],
+      financialSummary: {
+        orderPaidFen: 5800,
+        yarnAccrualFen: 800,
+        freightNetFen: 700,
+        craftFeeFen: 2800,
+        settledPaidFen: 2800,
+        returnedRetainedFen: 6000,
+        ledgerTotalDebitFen: 15100,
+        ledgerTotalCreditFen: 15100,
+        reconcileOk: true,
+      },
+      redactionAudit: {
+        scannedFiles: 1,
+        piiLeakCount: 0,
+        allowedOrderIds: ["6926123487248621581", "6926123487248621582", "6926123487248621583"],
+      },
+    };
+    delete p103MissingPolicyUnsigned.receiptDigest;
+    const p103MissingPolicy = { ...p103MissingPolicyUnsigned, receiptDigest: computeReceiptDigest(p103MissingPolicyUnsigned) };
+    assert.throws(
+      () => validateReceiptIntegrity(p103MissingPolicy, "p103-missing-f4-policy"),
+      /F-4:allowNegativeYarnFloorFen=0\(pending-final-decision\)/,
+    );
   } finally {
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }
