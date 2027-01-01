@@ -50,7 +50,13 @@ function redactSegment(seg: string, allowed: ReadonlySet<string>): string {
     if (full.length >= 16 && full.length <= 19) return `${p6}******${p4}`;
     return full;
   });
+  out = out.replace(/(?<!\d)(\d{4}[- ]\d{2})\d{2}[- ]\d{4}[- ](\d{4})(?:[- ]?\d{1,3})?(?!\d)/g, (full) => {
+    const digits = full.replace(/[- ]/g, "");
+    if (digits.length < 16 || digits.length > 19 || allowed.has(digits)) return full;
+    return `${digits.slice(0, 6)}******${digits.slice(-4)}`;
+  });
   out = out.replace(/(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g, "$1****$2");
+  out = out.replace(/(?<!\d)(1[3-9]\d)[- ]\d{4}[- ](\d{4})(?!\d)/g, "$1****$2");
   return out;
 }
 
@@ -103,10 +109,29 @@ export function scanTextForPiiLeaks(
     hits.push({ file: fileLabel, kind: "unmasked_card", sample: `${token.slice(0, 6)}***${token.slice(-4)}` });
   }
 
-  for (const m of contentWithoutHexDigests.matchAll(/(?<!\d)(1[3-9]\d{9})(?!\d)/g)) {
+  for (const m of contentWithoutHexDigests.matchAll(/(?<!\d)(\d{4}(?:[- ]\d{4}){2}[- ]\d{4,7}|\d{4}(?:[- ]\d{4}){3}[- ]\d{1,3})(?!\d)/g)) {
+    const raw = m[1];
+    if (!raw) continue;
+    const digits = raw.replace(/[- ]/g, "");
+    if (digits.length < 16 || digits.length > 19 || allowed.has(digits)) continue;
+    hits.push({
+      file: fileLabel,
+      kind: KNOWN_RAW_CARDS.has(digits) ? "known_card" : "unmasked_card",
+      sample: `${digits.slice(0, 6)}***${digits.slice(-4)}`,
+    });
+  }
+
+  for (const m of contentWithoutHexDigests.matchAll(/(?<!\d)(1[3-9]\d\d{8})(?!\d)/g)) {
     const phone = m[1];
     if (!phone) continue;
     hits.push({ file: fileLabel, kind: "mobile_phone", sample: `${phone.slice(0, 3)}****${phone.slice(-4)}` });
+  }
+
+  for (const m of contentWithoutHexDigests.matchAll(/(?<!\d)(1[3-9]\d(?:[- ]\d{4}){2})(?!\d)/g)) {
+    const raw = m[1];
+    if (!raw) continue;
+    const digits = raw.replace(/[- ]/g, "");
+    hits.push({ file: fileLabel, kind: "mobile_phone", sample: `${digits.slice(0, 3)}****${digits.slice(-4)}` });
   }
 
   const secretPatterns = [

@@ -12,6 +12,7 @@ import {
 } from "./redaction.ts";
 import { validateP1CancelRestockArtifacts } from "./p1CancelRestockValidators.ts";
 import { validateP1ReturnResaleArtifacts } from "./p1ReturnResaleValidators.ts";
+import { validateP1YarnClaimArtifacts } from "./p1YarnClaimValidators.ts";
 import { validateP1ReassignArtifacts } from "./p1ReassignValidators.ts";
 import { validateP1ReworkArtifacts } from "./p1ReworkValidators.ts";
 import { SCENARIO_REGISTRY, getScenarioSpec, isScenarioId } from "./registry.ts";
@@ -206,6 +207,43 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: P1-04 financialSummary.reconcileOk must be true`);
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
+    } else if (receipt.scenarioId === "P1-05-yarn-claim") {
+      assert(receipt.steps.length >= 10, `${fileLabel}: P1-05-yarn-claim passed receipt requires >= 10 steps`);
+      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P1-05-yarn-claim step must be passed`);
+      assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: P1-05-yarn-claim requires >= 3 allowedOrderIds`);
+      assert(
+        receipt.redactionAudit.allowedOrderIds.includes(receipt.orderRef.externalOrderId),
+        `${fileLabel}: P1-05 orderRef.externalOrderId must belong to allowedOrderIds`,
+      );
+      assert(
+        receipt.policyAssumptions.includes("F-4:allowNegativeYarnFloorFen=0(pending-final-decision)"),
+        `${fileLabel}: P1-05-yarn-claim must declare F-4:allowNegativeYarnFloorFen=0(pending-final-decision) in policyAssumptions`,
+      );
+      assert(receipt.financialSummary !== null, `${fileLabel}: P1-05-yarn-claim passed receipt missing financialSummary`);
+      assert.equal(receipt.financialSummary.orderPaidFen, 29000, `${fileLabel}: P1-05 orderPaidFen must be 29000`);
+      assert.equal(receipt.financialSummary.yarnAccrualFen, 2000, `${fileLabel}: P1-05 yarnAccrualFen must be 2000`);
+      assert.equal(receipt.financialSummary.freightNetFen, 1050, `${fileLabel}: P1-05 freightNetFen must be 1050`);
+      assert.equal(receipt.financialSummary.craftFeeFen, 14000, `${fileLabel}: P1-05 craftFeeFen must be 14000`);
+      assert.equal(receipt.financialSummary.settledPaidFen, 14000, `${fileLabel}: P1-05 settledPaidFen must be 14000`);
+      assert.equal(receipt.financialSummary.returnedRetainedFen, 6000, `${fileLabel}: P1-05 returnedRetainedFen must be 6000`);
+      assert(receipt.financialSummary.ledgerTotalDebitFen >= 29000, `${fileLabel}: P1-05 ledgerTotalDebitFen must be >= 29000`);
+      assert.equal(
+        receipt.financialSummary.ledgerTotalDebitFen,
+        receipt.financialSummary.ledgerTotalCreditFen,
+        `${fileLabel}: P1-05 financialSummary ledger debit != credit`,
+      );
+      assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: P1-05 financialSummary.reconcileOk must be true`);
+      for (const reqCheck of [
+        "p1_05_pre_threshold_2skeins_and_draft",
+        "p1_05_three_way_claim_supplier_csv_and_receive_parity",
+        "p1_05_f4_negative_floor_and_quality_refund_clawback_rejected",
+        "bank_csv_controls_and_timestamps",
+        "double_entry_ledger_and_partial_return",
+      ]) {
+        assert(receipt.validatorProof.checksPassed.includes(reqCheck), `${fileLabel}: P1-05 missing required check "${reqCheck}"`);
+      }
+      assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
+      assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     }
   } else {
     assert(receipt.failureClass !== null, `${fileLabel}: failed receipt must set failureClass`);
@@ -251,7 +289,15 @@ export async function verifyRunArtifacts(params: {
 
   const evidenceDigests: Record<string, { sha256: string; bytes: number }> = {};
   const rawEvidenceHashes = isRecord(summary.evidenceHashes) ? summary.evidenceHashes : null;
+  const topLevelFiles = fs
+    .readdirSync(runDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name !== "summary.json")
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
   if (rawEvidenceHashes) {
+    for (const fileName of topLevelFiles) {
+      assert(Object.hasOwn(rawEvidenceHashes, fileName), `Missing file "${fileName}" from summary.evidenceHashes manifest`);
+    }
     for (const [relFile, expectedHash] of Object.entries(rawEvidenceHashes)) {
       assert(
         relFile.length > 0 && !path.isAbsolute(relFile) && !relFile.split(/[\\/]/).includes(".."),
@@ -265,10 +311,9 @@ export async function verifyRunArtifacts(params: {
       evidenceDigests[relFile] = { sha256: actualHash, bytes: buf.length };
     }
   } else {
-    for (const entry of fs.readdirSync(runDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || entry.name === "summary.json") continue;
-      const buf = fs.readFileSync(path.join(runDir, entry.name));
-      evidenceDigests[entry.name] = { sha256: sha256Hex(buf), bytes: buf.length };
+    for (const fileName of topLevelFiles) {
+      const buf = fs.readFileSync(path.join(runDir, fileName));
+      evidenceDigests[fileName] = { sha256: sha256Hex(buf), bytes: buf.length };
     }
   }
 
@@ -335,6 +380,20 @@ export async function verifyRunArtifacts(params: {
       checksPassed: [...checksPassed, ...p104Res.checksPassed],
       bankNegativeControlsRejected: p104Res.bankNegativeControlsRejected,
       consoleProbesVerified: p104Res.consoleProbesVerified,
+    };
+  }
+  if (outcome === "passed" && scenarioId === "P1-05-yarn-claim") {
+    const p105Res = await validateP1YarnClaimArtifacts({ runDir, summary });
+    return {
+      summary,
+      outcome,
+      evidenceDigests,
+      scannedFiles: redaction.scannedFiles,
+      allowedOrderIds,
+      financialSummary: p105Res.financialSummary,
+      checksPassed: [...checksPassed, ...p105Res.checksPassed],
+      bankNegativeControlsRejected: p105Res.bankNegativeControlsRejected,
+      consoleProbesVerified: p105Res.consoleProbesVerified,
     };
   }
 

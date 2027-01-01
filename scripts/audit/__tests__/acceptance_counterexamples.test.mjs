@@ -161,6 +161,13 @@ test("zero-PII redaction audit blocks unmasked cards, phones including wx_phone_
   const phoneLeaks = scanTextForPiiLeaks('{"phoneCode":"wx_phone_13812001001"}', "phone.json", allowed);
   assert.ok(phoneLeaks.some((l) => l.kind === "mobile_phone"));
 
+  const dashedPhoneLeaks = scanTextForPiiLeaks('{"p1":"138-1900-1002","p2":"138 1900 1002"}', "phone-fmt.json", allowed);
+  assert.equal(dashedPhoneLeaks.filter((l) => l.kind === "mobile_phone").length, 2);
+
+  const dashedCardLeaks = scanTextForPiiLeaks('{"card":"6214-8300-9988-7762","other":"6222-0202-0011-9988"}', "card-fmt.json", allowed);
+  assert.ok(dashedCardLeaks.some((l) => l.kind === "known_card"));
+  assert.ok(dashedCardLeaks.some((l) => l.kind === "unmasked_card"));
+
   const jwtLeaks = scanTextForPiiLeaks('{"auth":"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghij123456"}', "jwt.json", allowed);
   assert.ok(jwtLeaks.some((l) => l.kind === "secret_token"));
 });
@@ -352,12 +359,45 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P1-05-yarn-claim", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP105 = makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim");
-    assert.throws(() => validateReceiptIntegrity(forgedP105, "forged-p1-05"), /has no dedicated domain validator/);
+    const forgedP2 = makeMinimalValidReceipt(REPO_ROOT, "P2-stability-soak");
+    assert.throws(() => validateReceiptIntegrity(forgedP2, "forged-p2"), /has no dedicated domain validator/);
+
+    const p105MissingPolicyUnsigned = {
+      ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim")),
+      orderRef: {
+        externalOrderId: "6926125087248621581",
+        orderId: "ord_syn_01",
+        packageId: "pkg_syn_01",
+        settlementBatchId: "batch_20270114",
+      },
+      policyAssumptions: [],
+      financialSummary: {
+        orderPaidFen: 29000,
+        yarnAccrualFen: 2000,
+        freightNetFen: 1050,
+        craftFeeFen: 14000,
+        settledPaidFen: 14000,
+        returnedRetainedFen: 6000,
+        ledgerTotalDebitFen: 38580,
+        ledgerTotalCreditFen: 38580,
+        reconcileOk: true,
+      },
+      redactionAudit: {
+        scannedFiles: 1,
+        piiLeakCount: 0,
+        allowedOrderIds: ["6926125087248621581", "6926125087248621582", "6926125087248621583"],
+      },
+    };
+    delete p105MissingPolicyUnsigned.receiptDigest;
+    const p105MissingPolicy = { ...p105MissingPolicyUnsigned, receiptDigest: computeReceiptDigest(p105MissingPolicyUnsigned) };
+    assert.throws(
+      () => validateReceiptIntegrity(p105MissingPolicy, "p105-missing-f4-policy"),
+      /F-4:allowNegativeYarnFloorFen=0\(pending-final-decision\)/,
+    );
 
     const p104MissingPolicyUnsigned = {
       ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-04-return-resale")),
