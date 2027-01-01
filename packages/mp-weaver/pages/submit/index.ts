@@ -125,6 +125,7 @@ createWeaverPage({
       const channel: "mp_wechat" | "douyin_online" = fmt ? fmt.channel : this.data.channel;
       const bagCode = fmt?.bagQrCode || String(this.data.bagStickerCode || "").trim();
       const firstTag = fmt?.rejectTagsText ? fmt.rejectTagsText.split("、")[0] : "";
+      const sameTagsAndReason = Boolean(fmt?.rejectTagsText && fmt?.rejectReasonText === fmt?.rejectTagsText);
       const aftersaleState = fmt?.aftersaleState || "";
       const aftersaleFrozen = Boolean((aftersaleState && aftersaleState !== "resolved") || fmt?.earlyRefundPending);
       const aftersaleNoticeText = fmt?.earlyRefundPending ? "这单买家刚退单了，请先回到「干活」页选择处理方式"
@@ -141,9 +142,9 @@ createWeaverPage({
         destArea: fmt && (fmt.buyerProvince || fmt.buyerCity) ? `${fmt.buyerProvince}${fmt.buyerCity}` : this.data.destArea,
         nextOrderTitle: nextMaking?.itemsSnapshot?.[0]?.skuName || "", aftersaleFrozen, aftersaleNoticeText,
         hasRejectHint: Boolean(fmt?.hasRejectionHint),
-        rejectHeadline: firstTag ? `需要调整：${firstTag}` : fmt?.rejectReasonText ? "照片需要调整重拍" : this.data.rejectHeadline,
+        rejectHeadline: sameTagsAndReason ? "照片需要调整重拍" : firstTag ? `需要调整：${firstTag}` : fmt?.rejectReasonText ? "照片需要调整重拍" : this.data.rejectHeadline,
         rejectPartTagsText: fmt?.rejectTagsText || "",
-        rejectReasonText: fmt?.rejectReasonText || (fmt?.rejectTagsText ? `请重点调整：${fmt.rejectTagsText}，调整后重拍上传。` : this.data.rejectReasonText),
+        rejectReasonText: sameTagsAndReason ? `请重点调整：${fmt!.rejectTagsText}，调整后重拍上传。` : fmt?.rejectReasonText || (fmt?.rejectTagsText ? `请重点调整：${fmt.rejectTagsText}，调整后重拍上传。` : this.data.rejectReasonText),
         douyinSealEtaText: computeLocalDouyinPickupEtaText(),
         ...(bagCode && !this.data.bagStickerCode ? { bagStickerCode: bagCode } : {}),
         ...(curPkg
