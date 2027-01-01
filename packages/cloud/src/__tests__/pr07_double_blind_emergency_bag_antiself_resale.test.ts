@@ -17,10 +17,12 @@ import {
   type AddressDoc,
   type BagStickerDoc,
   type ExternalOrderIndexDoc,
+  type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
+  type RefundDoc,
   type ReviewDecisionDoc,
   type ReviewerAccountDoc,
   type ShipmentDoc,
@@ -41,6 +43,7 @@ import {
   handleKuaidi100Webhook,
   handleWxPaySuccessWebhook,
   importDouyinLogisticsCsv,
+  ledgerKeyReturnResaleBalance,
   listPendingReviewsForReviewer,
   listTickets,
   lookupDoudianOrderFulfillmentCard,
@@ -68,6 +71,7 @@ import {
   mkDyRow,
   mkFunnel,
   mkPkg,
+  mkStyle,
   mkRefundRow,
   mkShipment,
   mkSticker,
@@ -541,6 +545,59 @@ test("#43 [P1] Return-station resale dedups resaleOrderId in EXTERNAL_ORDER_INDE
   });
   const survivingMerged = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mergedIdx!.packageId);
   assert.deepEqual(survivingMerged?.externalOrderIds, ["DY_997_2"], "merged package must detach resold order while preserving sibling");
+
+  await putMany(h.db, [
+    [COLLECTIONS.STYLES, mkStyle("TZ-PAPA-01", { name: "天真宝宝·小帕帕" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_d", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_d"], externalOrderIds: ["DY_ORIG_D"],
+      assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_d", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_RET_D" })],
+  ]);
+  await confirmPackageSigned(h.db, { packageId: "pkg_ret_d", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const retD = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_d", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+
+  const imp358 = await commitDouyinImport(h.db, {
+    orderRows: [
+      mkDyRow("DY_WRONG_SKU", { skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****8801" }),
+      mkDyRow("DY_WRONG_QTY", { skuCode: "TZ-SASA-01", qty: 2, paidFen: 11600, maskedPhone: "138****8802" }),
+      mkDyRow("DY_M_PAPA", { parentExternalOrderId: "DY_PM_358", skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****8803" }),
+      mkDyRow("DY_M_SASA2", { parentExternalOrderId: "DY_PM_358", skuCode: "TZ-SASA-01", qty: 2, paidFen: 11600, maskedPhone: "138****8803" }),
+      mkDyRow("DY_M_SASA1", { parentExternalOrderId: "DY_PM_358", skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, maskedPhone: "138****8803" }),
+    ],
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: T0 + 5 * DAY_MS,
+    nowUtcMs: T0 + 2 * DAY_MS + HOUR_MS,
+  });
+  assert.equal(imp358.createdPackages, 3);
+
+  for (const badId of ["DY_WRONG_SKU", "DY_WRONG_QTY", "DY_M_PAPA", "DY_M_SASA2"] as const) {
+    const idxBefore = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", badId));
+    assert.ok(idxBefore, `expected pre-imported index for ${badId}`);
+    await assert.rejects(
+      () => completeReturnStationResale(h.db, {
+        refundId: retD.refund._id, adminUserId: "usr_admin", resaleOrderId: badId, nowUtcMs: T0 + 3 * DAY_MS,
+      }),
+      (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    const idxAfter = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", badId));
+    assert.equal(idxAfter?.indexPurpose, "fulfillment");
+    assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, idxBefore.orderId))?.status, "paid");
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idxBefore.packageId))?.status, "confirming");
+    assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, retD.refund._id))?.returnStationStatus, "received_at_station");
+    assert.equal(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyReturnResaleBalance("pkg_ret_d")), null);
+  }
+
+  const merged358Idx = (await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_M_SASA1")))!;
+  await completeReturnStationResale(h.db, {
+    refundId: retD.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_M_SASA1", nowUtcMs: T0 + 3 * DAY_MS + 2000,
+  });
+  const mergedAfter358 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, merged358Idx.packageId);
+  assert.equal(mergedAfter358?.status, "confirming");
+  assert.deepEqual(mergedAfter358?.externalOrderIds, ["DY_M_PAPA", "DY_M_SASA2"]);
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, merged358Idx.orderId))?.status, "fulfilled");
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, retD.refund._id))?.returnStationStatus, "resold");
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyReturnResaleBalance("pkg_ret_d")));
 });
 
 test("#43 [P1] importDouyinLogisticsCsv and refund/closed-refund CSV ignore returnStationResale indices on cancelled_made packages", async () => {

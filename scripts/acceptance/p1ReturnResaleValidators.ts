@@ -56,6 +56,16 @@ function readJsonObject(filePath: string): Record<string, unknown> {
   return parsed;
 }
 
+function readSinglePackageItemSkuQty(pkg: Record<string, unknown>, label: string): { skuCode: string; qty: number } {
+  const items = Array.isArray(pkg.itemsSnapshot) ? pkg.itemsSnapshot.filter(isRecord) : [];
+  assert.equal(items.length, 1, `${label}: expected single-item itemsSnapshot, got ${items.length}`);
+  const skuCode = String(items[0]?.skuCode ?? "").trim();
+  const qty = Number(items[0]?.qty);
+  assert(skuCode.length > 0, `${label}: missing itemsSnapshot[0].skuCode`);
+  assert(Number.isSafeInteger(qty) && qty > 0, `${label}: invalid itemsSnapshot[0].qty (${String(items[0]?.qty)})`);
+  return { skuCode, qty };
+}
+
 function parseControlBranchRef(raw: unknown): ControlBranchRef {
   assert(isRecord(raw), "Missing P1-04 branch summary \"branches.control\"");
   const externalOrderId = String(raw.externalOrderId ?? "");
@@ -451,10 +461,15 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(retRef08._id, ret.refundId, `step08: refund _id mismatch: ${String(retRef08._id)} vs ${ret.refundId}`);
   assert.equal(retOrd08?.status, "refunded", "step08: original order must be refunded");
   assert.equal(Number(retOrd08?.totalPaidFen), 5800, "step08: original order totalPaidFen must be 5800");
+  assert.equal(retOrd08?.skuCode, "TZ-SASA-01", `step08: original order skuCode mismatch: ${String(retOrd08?.skuCode)}`);
+  assert.equal(Number(retOrd08?.qty), 1, `step08: original order qty mismatch: ${String(retOrd08?.qty)}`);
   if (ctrlPkg08) {
     assert.equal(ctrlPkg08.assignedWeaverId, control.fulfillWeaverId, "step08: control assignedWeaverId mismatch");
   }
   assert.equal(retPkg08?.status, "returned", "step08: package must be returned");
+  const retPkg08Item = readSinglePackageItemSkuQty(retPkg08, "step08 retPkg");
+  assert.equal(retPkg08Item.skuCode, retOrd08?.skuCode, "step08: retPkg skuCode mismatch against original order");
+  assert.equal(retPkg08Item.qty, Number(retOrd08?.qty), "step08: retPkg qty mismatch against original order");
   assert.equal(retPkg08?.assignedWeaverId, ret.fulfillWeaverId, "step08: return package assignedWeaverId mismatch");
   assert.equal(retPkg08?.aftersaleState, "resolved", "step08: package aftersaleState must be resolved");
   assert.equal(retPkg08?.aftersaleReturnTrackingNo, ret.returnTrackingNo, "step08: aftersaleReturnTrackingNo mismatch");
@@ -542,12 +557,17 @@ export function validateP1ReturnResaleArtifacts(params: {
   const origExtIdx = finalIndices.find((i) => i._id === `douyin_online:${ret.externalOrderId}`);
 
   assert(retOrdFinal && retOrdFinal.externalOrderId === ret.externalOrderId && retOrdFinal.status === "refunded" && Number(retOrdFinal.totalPaidFen) === 5800, "link1: original refunded order mismatch");
+  assert.equal(retOrdFinal.skuCode, "TZ-SASA-01", `link1: original refunded order skuCode mismatch: ${String(retOrdFinal.skuCode)}`);
+  assert.equal(Number(retOrdFinal.qty), 1, `link1: original refunded order qty mismatch: ${String(retOrdFinal.qty)}`);
   assert(
     typeof retOrdFinal.createdAt === "number" && Number.isSafeInteger(retOrdFinal.createdAt) && retOrdFinal.createdAt > 0,
     "link1: original refunded order missing valid createdAt",
   );
   assert(externalSignMs > retOrdFinal.createdAt, `link1: externalSignMs (${externalSignMs}) must be > original order createdAt (${retOrdFinal.createdAt})`);
   assert(retPkgFinal && retPkgFinal.status === "returned" && retPkgFinal.aftersaleState === "resolved" && retPkgFinal.settledBatchId === undefined, "link1: original returned package mismatch");
+  const retPkgFinalItem = readSinglePackageItemSkuQty(retPkgFinal, "link1 retPkg");
+  assert.equal(retPkgFinalItem.skuCode, retOrdFinal.skuCode, "link1: original returned package skuCode mismatch");
+  assert.equal(retPkgFinalItem.qty, Number(retOrdFinal.qty), "link1: original returned package qty mismatch");
   assert.equal(retPkgFinal.assignedWeaverId, ret.fulfillWeaverId, "link1: original returned package assignedWeaverId mismatch");
   assert.deepEqual(retPkgFinal.orderIds, [ret.orderId], "link1: original pkg orderIds mismatch");
   assert.deepEqual(retPkgFinal.externalOrderIds, [ret.externalOrderId], "link1: original pkg externalOrderIds mismatch");
@@ -630,6 +650,8 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(ordResale._id, ret.resaleOrderId, "link4: resaleOrderId mismatch");
   assert.equal(ordResale.status, "fulfilled", "link4: resale order status must be fulfilled");
   assert.equal(Number(ordResale.totalPaidFen), 5800, "link4: resale order totalPaidFen must be 5800");
+  assert.equal(ordResale.skuCode, retOrdFinal.skuCode, `link4: resale order skuCode mismatch (${String(ordResale.skuCode)} != ${String(retOrdFinal.skuCode)})`);
+  assert.equal(Number(ordResale.qty), Number(retOrdFinal.qty), `link4: resale order qty mismatch (${String(ordResale.qty)} != ${String(retOrdFinal.qty)})`);
   assert(
     typeof ordResale.createdAt === "number" && Number.isSafeInteger(ordResale.createdAt) && ordResale.createdAt > 0,
     "link4: resale order missing valid createdAt",
@@ -653,6 +675,9 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.deepEqual(pkgResaleCancelled.orderIds, [ret.resaleOrderId], "link4: resale dup package orderIds mismatch");
   assert.deepEqual(pkgResaleCancelled.externalOrderIds, [ret.resaleExternalOrderId], "link4: resale dup package externalOrderIds mismatch");
   assert.equal(pkgResaleCancelled.status, "cancelled_full", `link4: resale dup package must be cancelled_full, got ${String(pkgResaleCancelled.status)}`);
+  const resalePkgItem = readSinglePackageItemSkuQty(pkgResaleCancelled, "link4 resaleDupPkg");
+  assert.equal(resalePkgItem.skuCode, retOrdFinal.skuCode, `link4: resale dup package skuCode mismatch (${resalePkgItem.skuCode} != ${String(retOrdFinal.skuCode)})`);
+  assert.equal(resalePkgItem.qty, Number(retOrdFinal.qty), `link4: resale dup package qty mismatch (${resalePkgItem.qty} != ${Number(retOrdFinal.qty)})`);
   assert.equal(pkgResaleCancelled.assignedWeaverId, undefined, "link4: resale dup package must have no assignedWeaverId");
   assert.equal(pkgResaleCancelled.bagQrCode, undefined, "link4: resale dup package must have no bagQrCode");
   assert.equal(pkgResaleCancelled.settledBatchId, undefined, "link4: resale dup package must have no settledBatchId");

@@ -864,7 +864,7 @@ test("BP10-03 interrogate regressions: all verified adversarial bypasses & false
       dupPkg: pNoExtPair,
       dupOrd: oNoExt2,
       expectedOrderId: oNoExt2._id,
-      externalOrderId: "DY_NE_2",
+      externalOrderId: "DY_NE_2", returnedItems: [mkSnap({ qty: 1, standardMin: 90 })],
       refundId: asRefundId("ref_ir_1"),
       nowUtcMs: T0 + 1000,
       conflictMsg: "detach conflict",

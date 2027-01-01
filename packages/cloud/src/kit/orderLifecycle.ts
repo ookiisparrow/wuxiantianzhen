@@ -519,15 +519,55 @@ export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: Order
   return { split: true as const, survivingPkg, splitPkg, ...(shipmentCancel ? { shipmentCancel } : {}), stockReleasedUnits };
 }
 
+export function summarizeSingleSkuPackageItems(
+  items: readonly PackageItemSnapshot[],
+): { skuCode: PackageItemSnapshot["skuCode"]; qty: number } | null {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  let skuCode: PackageItemSnapshot["skuCode"] | null = null;
+  let totalQty = 0;
+  for (const it of items) {
+    const cleanSku = typeof it.skuCode === "string" ? it.skuCode.trim() : "";
+    if (!cleanSku || !Number.isSafeInteger(it.qty) || it.qty <= 0) return null;
+    if (skuCode === null) skuCode = it.skuCode;
+    else if (skuCode !== it.skuCode) return null;
+    totalQty += it.qty;
+  }
+  return skuCode && totalQty > 0 ? { skuCode, qty: totalQty } : null;
+}
+
+export function assertReturnedItemsMatchResaleOrder(
+  returnedItems: readonly PackageItemSnapshot[],
+  dupOrd: OrderDoc | null,
+  externalOrderId: string,
+): { skuCode: PackageItemSnapshot["skuCode"]; qty: number } {
+  const retItem = summarizeSingleSkuPackageItems(returnedItems);
+  if (!retItem) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货包裹商品明细非单一有效款式，不可直接用重售订单号 ${externalOrderId} 核销`);
+  }
+  if (!dupOrd) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 关联订单记录不存在`);
+  }
+  if (!Number.isSafeInteger(dupOrd.qty) || dupOrd.qty <= 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 订单数量非法 (${dupOrd.qty})`);
+  }
+  if (dupOrd.skuCode !== retItem.skuCode || dupOrd.qty !== retItem.qty) {
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      `重售订单号 ${externalOrderId} 商品或数量（${dupOrd.skuCode}×${dupOrd.qty}）与退回实物（${retItem.skuCode}×${retItem.qty}）不匹配，拒绝核销待派订单`,
+    );
+  }
+  return retItem;
+}
+
 export async function detachOrCancelPreDispatchResaleOrderTx(
   tx: TxDbAdapter,
   opts: {
     dupPkg: OrderPackageDoc; dupOrd: OrderDoc | null; expectedOrderId: OrderId; externalOrderId: string;
-    refundId: RefundId; nowUtcMs: number; conflictMsg: string;
+    returnedItems: readonly PackageItemSnapshot[]; refundId: RefundId; nowUtcMs: number; conflictMsg: string;
   },
 ): Promise<void> {
   assertTxAdapter(tx, "detachOrCancelPreDispatchResaleOrderTx");
-  const { dupPkg, dupOrd, expectedOrderId, externalOrderId, refundId, nowUtcMs, conflictMsg } = opts;
+  const { dupPkg, dupOrd, expectedOrderId, externalOrderId, returnedItems, refundId, nowUtcMs, conflictMsg } = opts;
   if (dupPkg.status !== "confirming" && dupPkg.status !== "waiting_dispatch") {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${externalOrderId} 关联包裹状态 (${dupPkg.status}) 不支持预派单拆出`);
   }
@@ -544,9 +584,14 @@ export async function detachOrCancelPreDispatchResaleOrderTx(
   if (dupOrd.status !== "paid") {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${externalOrderId} 订单状态为 ${dupOrd.status}，拒绝拆出或关闭待派包裹`);
   }
+  const expectedItem = assertReturnedItemsMatchResaleOrder(returnedItems, dupOrd, externalOrderId);
   if (dupPkg.orderIds.length <= 1) {
     if (dupPkg.orderIds.length !== 1 || dupPkg.orderIds[0] !== dupOrd._id) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 单单包裹归属异常`);
+    }
+    const dupSnap = summarizeSingleSkuPackageItems(dupPkg.itemsSnapshot);
+    if (!dupSnap || dupSnap.skuCode !== expectedItem.skuCode || dupSnap.qty !== expectedItem.qty) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 关联包裹商品快照与退回实物不匹配，拒绝关闭待派包裹`);
     }
     await reversePackageInTx(tx, dupPkg, {
       toStatus: "cancelled_full", releaseStock: true, nowUtcMs, conflictMsg,
