@@ -470,7 +470,11 @@ export async function runP1CancelRestockPostQcSteps(ctx: P1CancelRestockPostShip
     const pkgId = ${JSON.stringify(postIntercept.packageId)};
     const retTrack = ${JSON.stringify(RETURN_TRACKING_NO)};
     await page.reload();
-    await page.waitForFunction(() => !document.body.classList.contains("helper-offline") && Boolean(document.querySelector('button[data-tab="cs"]')), undefined, { timeout: 20000 });
+    await page.waitForFunction(() => !document.body.classList.contains("helper-offline") && Boolean(document.querySelector('button[data-tab="settings"]')), undefined, { timeout: 20000 });
+    await page.click('button[data-tab="settings"]');
+    await page.waitForSelector('button[data-settings-sec="more"]', { timeout: 10000 });
+    await page.click('button[data-settings-sec="more"]');
+    await page.waitForSelector('button[data-tab="cs"]', { timeout: 10000 });
     await page.click('button[data-tab="cs"]');
     await page.waitForSelector('button[data-cs-mode="aftersales"]', { timeout: 10000 });
     await page.click('button[data-cs-mode="aftersales"]');
@@ -518,7 +522,7 @@ export async function runP1CancelRestockPostQcSteps(ctx: P1CancelRestockPostShip
     const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
     const page = task.page("p1");
     const tktBtn = ${JSON.stringify(`button[data-resolve="tkt:${postTicketId}"]`)};
-    await page.click('button[data-tab="inbox"]');
+    await page.click('nav.desktop-nav-seg button[data-tab="inbox"]');
     await page.waitForSelector(tktBtn, { timeout: 10000 });
     await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
     await page.click(tktBtn);
