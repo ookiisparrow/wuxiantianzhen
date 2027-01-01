@@ -28,6 +28,10 @@ import {
   redactText,
   scanTextForPiiLeaks,
 } from "../../acceptance/redaction.ts";
+import {
+  assertBundleCrossSnapshotProvenanceAndOwnership,
+  getScenarioEvidenceContract,
+} from "../../acceptance/stepContracts.ts";
 import { computeWatchedTreeState } from "../../acceptance/treeHash.ts";
 import { ADDITIONAL_TEST_CARDS, VALIDATOR_HASH_FILES } from "../../acceptance/types.ts";
 
@@ -35,16 +39,26 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
   const tree = computeWatchedTreeState(repoRoot);
-  const stepCount = scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : 10;
-  const steps = Array.from({ length: stepCount }, (_, idx) => ({
-    stepId: `${idx + 1}　步骤`,
-    verdict: "passed",
-    evidenceFiles: [`0${idx + 1}.json`],
-  }));
-  const evidenceDigests = {
-    "db-snapshot-final.json": { sha256: "a".repeat(64), bytes: 1024 },
-    ...Object.fromEntries(steps.map((s) => [s.evidenceFiles[0], { sha256: "b".repeat(64), bytes: 128 }])),
-  };
+  const contract = getScenarioEvidenceContract(scenarioId);
+  const stepCount = contract ? contract.stepCount : scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : 10;
+  const steps = Array.from({ length: stepCount }, (_, idx) => {
+    const req = contract ? contract.requiredStepEvidence[idx] ?? [] : [];
+    return {
+      stepId: `${idx + 1}　步骤`,
+      verdict: "passed",
+      evidenceFiles: [...req, `0${idx + 1}.json`],
+    };
+  });
+  const allFiles = new Set(["db-snapshot-final.json"]);
+  for (const s of steps) {
+    for (const ef of s.evidenceFiles) allFiles.add(ef);
+  }
+  if (contract) {
+    for (const bf of contract.requiredBundleFiles) allFiles.add(bf);
+  }
+  const evidenceDigests = Object.fromEntries(
+    [...allFiles].map((f) => [f, { sha256: f === "db-snapshot-final.json" ? "a".repeat(64) : "b".repeat(64), bytes: 1024 }]),
+  );
   const unsigned = {
     schemaVersion: 1,
     scenarioId,
@@ -144,6 +158,71 @@ test("receipt anti-forgery rejects tampered digest, missing P0 steps, and forged
   delete p105ShortUnsigned.receiptDigest;
   const p105Short = { ...p105ShortUnsigned, receiptDigest: computeReceiptDigest(p105ShortUnsigned) };
   assert.throws(() => validateReceiptIntegrity(p105Short, "p105-short-steps"), /requires 11 steps/);
+
+  const p105StrippedStep8Unsigned = structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim"));
+  p105StrippedStep8Unsigned.steps[7].evidenceFiles = ["db-snapshot-step08-yarn-received.json"];
+  delete p105StrippedStep8Unsigned.evidenceDigests["16b-step08-mp-in-transit.jpg"];
+  delete p105StrippedStep8Unsigned.evidenceDigests["16c-step08-mp-received.jpg"];
+  delete p105StrippedStep8Unsigned.receiptDigest;
+  const p105StrippedStep8 = { ...p105StrippedStep8Unsigned, receiptDigest: computeReceiptDigest(p105StrippedStep8Unsigned) };
+  assert.throws(
+    () => validateReceiptIntegrity(p105StrippedStep8, "p105-stripped-step8"),
+    /missing required evidence file "16b-step08-mp-in-transit\.jpg"/,
+  );
+
+  const p0StrippedStep8Unsigned = structuredClone(valid);
+  p0StrippedStep8Unsigned.steps[7].evidenceFiles = ["08.json"];
+  delete p0StrippedStep8Unsigned.evidenceDigests["13-step08-waybill-verified.jpg"];
+  delete p0StrippedStep8Unsigned.receiptDigest;
+  const p0StrippedStep8 = { ...p0StrippedStep8Unsigned, receiptDigest: computeReceiptDigest(p0StrippedStep8Unsigned) };
+  assert.throws(
+    () => validateReceiptIntegrity(p0StrippedStep8, "p0-stripped-step8"),
+    /missing required evidence file "13-step08-waybill-verified\.jpg"/,
+  );
+
+  const swapDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-xsnap-swap-"));
+  try {
+    const ext1 = "6926123287248621901";
+    const ext2 = "6926123287248621902";
+    const runId = "xsnap-01";
+    const gitHead = "92e8e7fd";
+    fs.writeFileSync(path.join(swapDir, "00-doctor.json"), JSON.stringify({ runId, gitHead, strictAuth: true, allowedOrderIds: [ext1, ext2] }), "utf8");
+    const makeSnap = (swapped) => ({
+      runId,
+      gitHead,
+      collections: {
+        orders: [
+          { _id: "ord_1", externalOrderId: ext1 },
+          { _id: "ord_2", externalOrderId: ext2 },
+        ],
+        orderPackages: [
+          { _id: "pkg_1", orderIds: [swapped ? "ord_2" : "ord_1"], externalOrderIds: [swapped ? ext2 : ext1], assignedWeaverId: "usr_1" },
+          { _id: "pkg_2", orderIds: [swapped ? "ord_1" : "ord_2"], externalOrderIds: [swapped ? ext1 : ext2], assignedWeaverId: "usr_2" },
+        ],
+        externalOrderIndex: [
+          { _id: `douyin_online:${ext1}`, orderId: "ord_1", packageId: "pkg_1" },
+          { _id: `douyin_online:${ext2}`, orderId: "ord_2", packageId: "pkg_2" },
+        ],
+      },
+    });
+    fs.writeFileSync(path.join(swapDir, "db-snapshot-final.json"), JSON.stringify(makeSnap(false)), "utf8");
+    fs.writeFileSync(path.join(swapDir, "db-snapshot-step10-unsign-control.json"), JSON.stringify(makeSnap(true)), "utf8");
+    const swapSummary = {
+      runId,
+      gitHead,
+      allowedOrderIds: [ext1, ext2],
+      branches: {
+        control: { orderId: "ord_1", packageId: "pkg_1", externalOrderId: ext1, fulfillWeaverId: "usr_1" },
+        rejectBranch: { orderId: "ord_2", packageId: "pkg_2", externalOrderId: ext2, fulfillWeaverId: "usr_2" },
+      },
+    };
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P1-01-reassign", runDir: swapDir, summary: swapSummary }),
+      /db-snapshot-step10-unsign-control\.json:control expected 1 unique package/,
+    );
+  } finally {
+    fs.rmSync(swapDir, { recursive: true, force: true });
+  }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-forged-run-"));
   try {

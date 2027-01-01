@@ -10,7 +10,6 @@ import {
   asFen,
   asLedgerEntryId,
   asUserId,
-  formatCstWeekKey,
   type LedgerEntryDoc,
   type WeaverAccountDoc,
 } from "@wxtz/shared";
@@ -26,7 +25,10 @@ import {
 } from "../sim/_lib/cloudSim.ts";
 import type { SimWeaverSpec } from "../sim/_lib/twinFixtures.ts";
 import type { ChaosState } from "../sim/_lib/twinStack.ts";
-import { assertRawSupplierYarnCsvMatchesAddress } from "./p1YarnClaimHelpers.ts";
+import {
+  assertRawSupplierYarnCsvMatchesAddress,
+  deriveP105Step10WeekKey,
+} from "./p1YarnClaimHelpers.ts";
 import { runP1YarnClaimStep11Settle, runP1YarnClaimWave2PhotoAndQc } from "./p1YarnClaimStages.ts";
 import { makeSolidPng, redactText, writeRedactedJson } from "./redaction.ts";
 import type { MpDriver, VerifiedReconcileWaveResult } from "./runtimeAndDrivers.ts";
@@ -113,6 +115,7 @@ export interface P1YarnClaimPostShipResult {
     claimId: string;
     weekKey: string;
     nextWeekKey: string;
+    step10ProbeAtMs: number;
     exportBatchId: string;
     sendAddrId: string;
     fulfillWeaverId: string;
@@ -673,8 +676,6 @@ export async function runP1YarnClaimPostQcSteps(ctx: P1YarnClaimPostShipContext)
   assert.equal(Number((snapPre7d.collections.weaverAccounts ?? []).find((a) => a.userId === wClaim.userId)?.payableBalanceFen ?? 0), 0);
 
   const d7Adv = await ctx.advanceUnifiedClock(75_000, "cross exact 7-day settleEligibleAt (+15s)");
-  const nextWeekKey = formatCstWeekKey(d7Adv.nowUtcMs);
-  assert.notEqual(nextWeekKey, weekKey, "D+7 must land in a different ISO week");
   await ctx.cloudDevCron("cron.dailySettleAndReconcile");
   await ctx.cloudDevCron("cron.dailySettleAndReconcile");
 
@@ -688,6 +689,10 @@ export async function runP1YarnClaimPostQcSteps(ctx: P1YarnClaimPostShipContext)
   mp.nav("reLaunch", "/pages/income/index", ["--wait", "1"]);
   await mp.waitForData("payableYuan", (v) => v === "112.00", { timeoutMs: 12_000, label: "wClaim payableYuan 112.00" });
   mp.shotMp("17c-step10-mp-claim-payable-112.jpg");
+
+  const step10ProbeAtMs = await ctx.getCloudNowMs();
+  const nextWeekKey = deriveP105Step10WeekKey(step10ProbeAtMs);
+  assert.notEqual(nextWeekKey, weekKey, "D+7 probe must land in a different ISO week");
 
   const nextWeekSkeinRes = await ctx.cloudInvokeRaw("weaver.submitYarnClaim", { sendAddrId, items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }] }, { app: "mp-weaver", openid: wClaim.openid });
   const postClaimNextWeekSkeinOverdrawRejected = String(nextWeekSkeinRes.json.code ?? "");
@@ -766,6 +771,7 @@ export async function runP1YarnClaimPostQcSteps(ctx: P1YarnClaimPostShipContext)
   writeRedactedJson(path.join(outDir, "f4-negative-yarn-controls.json"), {
     policyAssumption: "F-4:allowNegativeYarnFloorFen=0(pending-final-decision)",
     sourceRef: "packages/cloud/src/kit/ledger.ts:133",
+    probeAtUtcMs: step10ProbeAtMs,
     wClaimPoolBeforeClawbackFen: 70,
     controls: {
       preThresholdClaim3Rejected,
@@ -809,6 +815,7 @@ export async function runP1YarnClaimPostQcSteps(ctx: P1YarnClaimPostShipContext)
       claimId,
       weekKey,
       nextWeekKey,
+      step10ProbeAtMs,
       exportBatchId,
       sendAddrId,
       fulfillWeaverId: wClaim.userId,

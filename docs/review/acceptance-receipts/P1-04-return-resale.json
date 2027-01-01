@@ -7,8 +7,8 @@
   "failureClass": null,
   "firstBreakpoint": null,
   "lastPassedStep": "10　第14天银行批次核销、双织女清零与账本审计",
-  "recordedAtUtc": "2027-01-01T14:50:01.195Z",
-  "recordedAtCst": "2027-01-01 22:50:01.195",
+  "recordedAtUtc": "2027-01-01T15:48:38.391Z",
+  "recordedAtCst": "2027-01-01 23:48:38.391",
   "gitHead": "f1c0a53199c8a24ebab495c98adfa27d0a6e24b3",
   "shortCommit": "f1c0a531",
   "watchedWorktreeClean": true,
@@ -20,7 +20,7 @@
     "packages/admin/src": "161c9e1e5ec3ebac8596fb49d4f3a0b7f89e6f558800f72c33a329da5160b42b",
     "packages/mp-weaver": "ca714c46d409a3d7be7583e7af12ce5bdcd6b74db81146452a940577d2e862fd"
   },
-  "validatorDigest": "28e12e53fa7c508dd22ef23073b936cb83c257308d31331a42ff67210ed3dd9c",
+  "validatorDigest": "2ab6ed650ffa200bea14ec13d13336dbc77bb27707db34bd2b20240a9997bc9a",
   "orderRef": {
     "externalOrderId": "6926124088146022875",
     "orderId": "ord_0myd2n02z1467d9ae4e",
@@ -307,6 +307,7 @@
     "checksPassed": [
       "redaction_zero_pii",
       "evidence_sha256_manifest",
+      "step_evidence_and_cross_snapshot_ownership",
       "p1_04_distinct_entities_f3_default_and_blind_qc",
       "p1_04_zero_sign_control_and_d7_return_freeze",
       "p1_04_station_arrival_advance_1400_and_stock_1",
@@ -326,5 +327,5 @@
     ]
   },
   "receiptKind": "milestone",
-  "receiptDigest": "e4a32ba872c1e32f5aa68eef3b710531f93d9e5f26ee442084e2c1ab3e4797d0"
+  "receiptDigest": "14a5244b2a4633ff8d5e48ecdcbe1e68d998d8305befd796e4739e8a17ef29b2"
 }

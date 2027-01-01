@@ -16,6 +16,10 @@ import { validateP1YarnClaimArtifacts } from "./p1YarnClaimValidators.ts";
 import { validateP1ReassignArtifacts } from "./p1ReassignValidators.ts";
 import { validateP1ReworkArtifacts } from "./p1ReworkValidators.ts";
 import { SCENARIO_REGISTRY, getScenarioSpec, isScenarioId } from "./registry.ts";
+import {
+  assertBundleCrossSnapshotProvenanceAndOwnership,
+  assertScenarioStepAndBundleEvidence,
+} from "./stepContracts.ts";
 import { computeCommittedWatchedTreeState, computeWatchedTreeState, diffWatchedPackages } from "./treeHash.ts";
 import {
   WATCHED_PACKAGES,
@@ -88,23 +92,9 @@ function inferFailureClass(summary: Record<string, unknown>, override?: FailureC
   return "product_bug";
 }
 
-function assertExpectedPassedSteps(
-  scenarioId: ScenarioId,
-  steps: ReadonlyArray<ReceiptStepEntry>,
-  evidenceDigests: Record<string, unknown>,
-  label: string,
-): void {
-  const expectedCount = scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : 10;
-  assert.equal(steps.length, expectedCount, `${label}: ${scenarioId} passed receipt requires ${expectedCount} steps, got ${steps.length}`);
-  for (let i = 0; i < expectedCount; i++) {
-    const s = steps[i]!;
-    assert.equal(s.verdict, "passed", `${label}: every ${scenarioId} step must be passed (step ${i + 1})`);
-    assert(s.stepId.startsWith(`${i + 1}　`), `${label}: step ${i + 1} expected prefix "${i + 1}　", got "${s.stepId}"`);
-    for (const ef of s.evidenceFiles) {
-      if (scenarioId === "P0-single-order" && /^(?:front|side)=/.test(ef)) continue;
-      assert(Object.hasOwn(evidenceDigests, ef), `${label}: step "${s.stepId}" references "${ef}" missing from evidenceDigests`);
-    }
-  }
+function parseSummarySteps(summary: Record<string, unknown>): ReceiptStepEntry[] {
+  const rawSteps = Array.isArray(summary.steps) ? summary.steps.filter(isRecord) : [];
+  return rawSteps.map((s) => ({ stepId: String(s.step ?? "unknown"), verdict: mapStepVerdict(s.verdict), evidenceFiles: parseEvidenceFiles(s.evidence) }));
 }
 
 export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): AcceptanceReceipt {
@@ -149,7 +139,7 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
     assert.equal(receipt.failureClass, null, `${fileLabel}: passed receipt must have failureClass=null`);
     assert.equal(receipt.firstBreakpoint, null, `${fileLabel}: passed receipt must have firstBreakpoint=null`);
     assert(Object.keys(receipt.evidenceDigests).length > 0, `${fileLabel}: passed receipt requires non-empty evidenceDigests`);
-    assertExpectedPassedSteps(receipt.scenarioId, receipt.steps, receipt.evidenceDigests, fileLabel);
+    assertScenarioStepAndBundleEvidence({ scenarioId: receipt.scenarioId, steps: receipt.steps, evidenceDigests: receipt.evidenceDigests, label: fileLabel });
     if (receipt.scenarioId === "P0-single-order") {
       assert(receipt.financialSummary !== null, `${fileLabel}: P0 passed receipt missing financialSummary`);
       assert.equal(
@@ -337,9 +327,9 @@ export async function verifyRunArtifacts(params: {
   const checksPassed: string[] = ["redaction_zero_pii", ...(rawEvidenceHashes ? ["evidence_sha256_manifest"] : [])];
   if (outcome === "passed" && scenarioId.startsWith("P1-")) {
     assert(rawEvidenceHashes !== null && Object.keys(rawEvidenceHashes).length > 0, `Missing summary.evidenceHashes manifest for passing ${scenarioId} run`);
-    const rawSteps = Array.isArray(summary.steps) ? summary.steps.filter(isRecord) : [];
-    const parsedSteps: ReceiptStepEntry[] = rawSteps.map((s) => ({ stepId: String(s.step ?? "unknown"), verdict: mapStepVerdict(s.verdict), evidenceFiles: parseEvidenceFiles(s.evidence) }));
-    assertExpectedPassedSteps(scenarioId, parsedSteps, evidenceDigests, "summary.json");
+    assertScenarioStepAndBundleEvidence({ scenarioId, steps: parseSummarySteps(summary), evidenceDigests, label: "summary.json", runDir, rawSummary: summary });
+    assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId, runDir, summary });
+    checksPassed.push("step_evidence_and_cross_snapshot_ownership");
   }
 
   if (outcome === "passed" && scenarioId === "P1-01-reassign") {
@@ -447,6 +437,10 @@ export async function verifyRunArtifacts(params: {
   for (const reqFile of [finalDbPath, step9DbPath, step10DbPath, redactedCsvPath, bankControlsPath, bankReceiptPath, mpConsolePath]) {
     assert(fs.existsSync(reqFile), `Missing required P0 artifact: ${path.basename(reqFile)}`);
   }
+  assert(rawEvidenceHashes !== null && Object.keys(rawEvidenceHashes).length > 0, `Missing summary.evidenceHashes manifest for passing ${scenarioId} run`);
+  assertScenarioStepAndBundleEvidence({ scenarioId, steps: parseSummarySteps(summary), evidenceDigests, label: "summary.json", runDir, rawSummary: summary });
+  assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId, runDir, summary });
+  checksPassed.push("step_evidence_and_cross_snapshot_ownership");
 
   const snapFinal = readJsonObject(finalDbPath) as unknown as PersistedDbSnapshot;
   const snapStep9 = readJsonObject(step9DbPath) as unknown as PersistedDbSnapshot;

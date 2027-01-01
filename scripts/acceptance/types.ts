@@ -25,6 +25,7 @@ export type WatchedPackage = (typeof WATCHED_PACKAGES)[number];
 export const VALIDATOR_HASH_FILES = [
   "scripts/acceptance/types.ts",
   "scripts/acceptance/redaction.ts",
+  "scripts/acceptance/stepContracts.ts",
   "scripts/acceptance/validators.ts",
   "scripts/acceptance/financeValidators.ts",
   "scripts/acceptance/p1ReassignValidators.ts",
