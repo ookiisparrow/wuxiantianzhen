@@ -83,7 +83,11 @@ export function formatWeaverIncomeEntry(
     subText = `已打款 ¥${formatShortYuan(paidFen)} · 剩余 ¥${formatShortYuan(craftFen - paidFen)} ${payoutSuffix}`;
     valClass = "c-brand";
   } else if (e.status === "returned") {
-    const prefix = e.returnPayoutStage === "advance_unpaid" ? "退货到站先付一半" : "退货重售手工费已入账";
+    const prefix = e.returnPayoutStage === "advance_unpaid"
+      ? "退货先付一半"
+      : e.returnPayoutStage === "resale_unpaid"
+        ? "退货重卖手工费"
+        : "退货处理中";
     subText = `${prefix} · ${payoutSuffix}`;
     valClass = "c-brand";
   } else {

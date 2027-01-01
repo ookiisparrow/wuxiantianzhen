@@ -44,56 +44,61 @@ function allocateReturnedPayablePaidFen(
   weaverId: string,
   pkgStatusById: ReadonlyMap<string, OrderPackageDoc["status"]>,
 ): Map<string, number> {
-  const paidPoolByEntity = new Map<string, number>();
-  let unscopedPaidPool = 0;
-  type CreditTranche = { entryId: string; createdAt: number; eventType: string; bizId?: string; amountFen: number; entityKey: string };
+  type CreditTranche = {
+    entryId: string; createdAt: number; eventType: LedgerEntryDoc["eventType"];
+    bizId?: string; totalFen: number; remainingFen: number; entityKey: string;
+  };
+  type DebitEvent = {
+    entryId: string; createdAt: number; rawEntity?: string; entityKey: string; remainingFen: number;
+  };
   const credits: CreditTranche[] = [];
+  const debits: DebitEvent[] = [];
   for (const entry of entries) {
-    const rawEntity = entry.legalEntityId?.trim();
-    const entityKey = rawEntity || "sole_prop";
+    const rawEntity = entry.legalEntityId?.trim() || undefined;
+    const entityKey = rawEntity ?? "sole_prop";
     for (const line of entry.lines) {
       if (line.accountCode !== LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE || line.subAccountId !== weaverId) continue;
       const delta = (line.creditFen as number) - (line.debitFen as number);
       if (delta < 0) {
-        const debitAmt = -delta;
-        if (rawEntity) paidPoolByEntity.set(entityKey, (paidPoolByEntity.get(entityKey) ?? 0) + debitAmt);
-        else unscopedPaidPool += debitAmt;
+        debits.push({ entryId: entry._id, createdAt: entry.createdAt, rawEntity, entityKey, remainingFen: -delta });
       } else if (delta > 0) {
-        credits.push({ entryId: entry._id, createdAt: entry.createdAt, eventType: entry.eventType, bizId: entry.bizId, amountFen: delta, entityKey });
+        credits.push({
+          entryId: entry._id, createdAt: entry.createdAt, eventType: entry.eventType,
+          bizId: entry.bizId, totalFen: delta, remainingFen: delta, entityKey,
+        });
       }
     }
   }
-  const consumePool = (entityKey: string, need: number): number => {
-    let taken = 0;
-    const avail = paidPoolByEntity.get(entityKey) ?? 0;
-    if (avail > 0) {
-      const fromEnt = Math.min(avail, need);
-      paidPoolByEntity.set(entityKey, avail - fromEnt);
-      taken += fromEnt;
+  const byTimeAndId = (a: { createdAt: number; entryId: string }, b: { createdAt: number; entryId: string }) =>
+    a.createdAt - b.createdAt || a.entryId.localeCompare(b.entryId);
+  credits.sort(byTimeAndId);
+  debits.sort(byTimeAndId);
+  const isNormalPkgCredit = (c: CreditTranche): boolean => c.eventType === "pkg_accrue" || c.eventType === "loss_comp";
+  const isPayoutEligibleStatus = (st: OrderPackageDoc["status"] | undefined): boolean =>
+    st !== undefined && (PACKAGE_STATUS_GROUPS.PAYOUT_ELIGIBLE as readonly OrderPackageDoc["status"][]).includes(st);
+  const applyTier = (d: DebitEvent, predicate: (c: CreditTranche) => boolean): void => {
+    if (d.remainingFen <= 0) return;
+    const candidates = credits.filter((c) =>
+      c.remainingFen > 0 && c.createdAt <= d.createdAt && (!d.rawEntity || c.entityKey === d.entityKey) && predicate(c),
+    );
+    if (!d.rawEntity) {
+      candidates.sort((a, b) => (a.entityKey === "sole_prop" ? 0 : 1) - (b.entityKey === "sole_prop" ? 0 : 1) || byTimeAndId(a, b));
     }
-    const rem = need - taken;
-    if (rem > 0 && unscopedPaidPool > 0) {
-      const fromUnscoped = Math.min(unscopedPaidPool, rem);
-      unscopedPaidPool -= fromUnscoped;
-      taken += fromUnscoped;
+    for (const c of candidates) {
+      if (d.remainingFen <= 0) break;
+      const take = Math.min(d.remainingFen, c.remainingFen);
+      c.remainingFen -= take;
+      d.remainingFen -= take;
     }
-    return taken;
   };
-  const remainingCredits: CreditTranche[] = [];
-  for (const c of credits) {
-    const isNormalAccrue = c.eventType === "accrue" || c.eventType === "loss_comp";
-    const pkgSt = c.bizId ? pkgStatusById.get(c.bizId) : undefined;
-    if (isNormalAccrue && pkgSt === "settled") {
-      consumePool(c.entityKey, c.amountFen);
-      continue;
-    }
-    if (isNormalAccrue && (pkgSt === "settled_ready" || pkgSt === "lost_compensated")) continue;
-    remainingCredits.push(c);
+  for (const d of debits) {
+    applyTier(d, (c) => isNormalPkgCredit(c) && (c.bizId ? pkgStatusById.get(c.bizId) : undefined) === "settled");
+    applyTier(d, (c) => !(isNormalPkgCredit(c) && isPayoutEligibleStatus(c.bizId ? pkgStatusById.get(c.bizId) : undefined)));
+    applyTier(d, () => true);
   }
-  remainingCredits.sort((a, b) => a.createdAt - b.createdAt || a.entryId.localeCompare(b.entryId));
   const paidByReturnPkg = new Map<string, number>();
-  for (const c of remainingCredits) {
-    const paid = consumePool(c.entityKey, c.amountFen);
+  for (const c of credits) {
+    const paid = c.totalFen - c.remainingFen;
     if (paid > 0 && c.bizId && (c.eventType === "return_advance" || c.eventType === "return_resale_balance")) {
       paidByReturnPkg.set(c.bizId, (paidByReturnPkg.get(c.bizId) ?? 0) + paid);
     }
@@ -233,7 +238,7 @@ export async function loadWeaverDashboardData(
     const latestAt = Math.max(advEntry?.createdAt ?? 0, balEntry?.createdAt ?? 0);
     const paid = Math.min(total, paidByReturnPkg.get(pid) ?? 0);
     const rf = refundByPkgId.get(pid);
-    const stage: WeaverReturnPayoutStage = paid >= total
+    const stage: WeaverReturnPayoutStage = total > 0 && paid >= total
       ? "settled"
       : paid > 0
         ? "partial_paid"

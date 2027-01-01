@@ -229,11 +229,11 @@ test("mp-weaver format: formatPackageForV10 computes multi-item sums, deduped sw
 test("mp-weaver format: formatWeaverIncomeEntry distinguishes returned advance, resale unpaid, partial paid, bounced, and settled states", () => {
   const advBound = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 1400, paidCraftFeeFen: 0, returnPayoutStage: "advance_unpaid", status: "returned" }, true);
   assert.equal(advBound.craftYuanShort, "14");
-  assert.equal(advBound.subText, "退货到站先付一半 · 等待下个打款日自动打款");
+  assert.equal(advBound.subText, "退货先付一半 · 等待下个打款日自动打款");
   assert.equal(advBound.valClass, "c-brand");
 
   const advUnbound = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 1400, paidCraftFeeFen: 0, returnPayoutStage: "advance_unpaid", status: "returned" }, false);
-  assert.equal(advUnbound.subText, "退货到站先付一半 · 绑卡后一并打款");
+  assert.equal(advUnbound.subText, "退货先付一半 · 绑卡后一并打款");
 
   const advPaid = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 1400, paidCraftFeeFen: 1400, returnPayoutStage: "settled", status: "returned" }, true);
   assert.equal(advPaid.craftYuanShort, "14");
@@ -247,8 +247,12 @@ test("mp-weaver format: formatWeaverIncomeEntry distinguishes returned advance, 
 
   const resaleUnpaidOrBounced = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 2800, paidCraftFeeFen: 0, returnPayoutStage: "resale_unpaid", status: "returned" }, true);
   assert.equal(resaleUnpaidOrBounced.craftYuanShort, "28");
-  assert.equal(resaleUnpaidOrBounced.subText, "退货重售手工费已入账 · 等待下个打款日自动打款");
+  assert.equal(resaleUnpaidOrBounced.subText, "退货重卖手工费 · 等待下个打款日自动打款");
   assert.equal(resaleUnpaidOrBounced.valClass, "c-brand");
+
+  const unknownReturnStage = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r2", title: "小萨萨", qty: 1, craftFeeFen: 1400, status: "returned" }, true);
+  assert.equal(unknownReturnStage.subText, "退货处理中 · 等待下个打款日自动打款");
+  assert.equal(unknownReturnStage.valClass, "c-brand");
 
   const fullPaid = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 2800, paidCraftFeeFen: 2800, returnPayoutStage: "settled", status: "returned" }, true);
   assert.equal(fullPaid.craftYuanShort, "28");
