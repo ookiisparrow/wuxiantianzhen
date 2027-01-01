@@ -96,15 +96,19 @@ function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
   return { ...unsigned, receiptDigest: computeReceiptDigest(unsigned) };
 }
 
-test("all 49 acceptance validator counterexample probes pass on synthetic in-memory fixture", () => {
+test("all 54 acceptance validator counterexample probes pass on synthetic in-memory fixture", () => {
   const fixture = buildSyntheticAcceptanceFixture();
   const report = runAllCounterexampleProbes(fixture);
   assert.equal(report.ok, true);
   assert.equal(report.source, "synthetic-in-memory");
-  assert.equal(report.totalProbes, 49);
-  assert.equal(report.negativeRejected, 39);
-  assert.equal(report.positiveAccepted, 10);
+  assert.equal(report.totalProbes, 54);
+  assert.equal(report.negativeRejected, 43);
+  assert.equal(report.positiveAccepted, 11);
   assert.equal(report.negativeRejected + report.positiveAccepted, report.totalProbes);
+  assert.equal(report.probes.redactedCsvWrongPeriodLabel?.actual, "rejected");
+  assert.equal(report.probes.redactedBankReceiptEmptyList?.actual, "rejected");
+  assert.equal(report.probes.redactedBankReceiptPaidMutatedToReturned1Fen?.actual, "rejected");
+  assert.equal(report.probes.redactedBankReceiptReturnedMutatedToSuccess?.actual, "rejected");
   assert.equal(report.probes.balancedFreightDelta1Fen?.actual, "rejected");
   assert.equal(report.probes.swappedTwoPayeeCardsInCsv?.actual, "rejected");
   assert.equal(report.probes.wrongTargetCardSameLast4InCsv?.actual, "rejected");
@@ -348,12 +352,45 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P1-04-return-resale", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P1-05-yarn-claim", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP104 = makeMinimalValidReceipt(REPO_ROOT, "P1-04-return-resale");
-    assert.throws(() => validateReceiptIntegrity(forgedP104, "forged-p1-04"), /has no dedicated domain validator/);
+    const forgedP105 = makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim");
+    assert.throws(() => validateReceiptIntegrity(forgedP105, "forged-p1-05"), /has no dedicated domain validator/);
+
+    const p104MissingPolicyUnsigned = {
+      ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-04-return-resale")),
+      orderRef: {
+        externalOrderId: "6926124087248621581",
+        orderId: "ord_syn_01",
+        packageId: "pkg_syn_01",
+        settlementBatchId: "batch_20270114",
+      },
+      policyAssumptions: [],
+      financialSummary: {
+        orderPaidFen: 11600,
+        yarnAccrualFen: 800,
+        freightNetFen: 700,
+        craftFeeFen: 5600,
+        settledPaidFen: 5600,
+        returnedRetainedFen: 6000,
+        ledgerTotalDebitFen: 18700,
+        ledgerTotalCreditFen: 18700,
+        reconcileOk: true,
+      },
+      redactionAudit: {
+        scannedFiles: 1,
+        piiLeakCount: 0,
+        allowedOrderIds: ["6926124087248621581", "6926124087248621582", "6926124087248621583"],
+      },
+    };
+    delete p104MissingPolicyUnsigned.receiptDigest;
+    const p104MissingPolicy = { ...p104MissingPolicyUnsigned, receiptDigest: computeReceiptDigest(p104MissingPolicyUnsigned) };
+    assert.throws(
+      () => validateReceiptIntegrity(p104MissingPolicy, "p104-missing-f3-policy"),
+      /F-3:douyinReturnAdvanceBp=5000\(pending-final-decision\)/,
+    );
 
     const p103MissingPolicyUnsigned = {
       ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-03-cancel-restock")),
@@ -562,7 +599,16 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
           sameDayOtherBatchInMemo: "rejected: ok",
         },
       }), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({ reconciledAtUtcMs: reconciledAt }), "utf8");
+      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({
+        batchId,
+        exportedTotalFen: 14400,
+        batchCreatedAtUtcMs: batchCreatedAt,
+        reconciledAtUtcMs: reconciledAt,
+        receipts: [
+          { weaverId: "usr_w_live_01", payeeName: "林织巧", cardNoOrMask: "621483******8821", amountFen: 6000, status: "RETURNED", returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET" },
+          ...specs.map((s, idx) => ({ weaverId: s.w, payeeName: s.name, cardNoOrMask: `621483******${s.cardLast4}`, amountFen: 2800, status: "SUCCESS", bankTxnNo: `CMB202701140${idx + 1}` })),
+        ],
+      }), "utf8");
       fs.writeFileSync(path.join(tmpRun, "mp-console.log"), "[P101_PROBE_1]\n[P101_PROBE_2]\n", "utf8");
       fs.writeFileSync(path.join(tmpRun, "08a-step05-reviewer-card.jpg"), Buffer.concat([makeSolidPng(20, 20, [10, 20, 30]), Buffer.alloc(600, 1)]));
       fs.writeFileSync(path.join(tmpRun, "08b-step05-preview-front.jpg"), Buffer.concat([makeSolidPng(22, 22, [40, 50, 60]), Buffer.alloc(600, 2)]));

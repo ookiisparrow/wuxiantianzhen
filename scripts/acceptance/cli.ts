@@ -251,6 +251,16 @@ async function runScenario(args: string[]): Promise<void> {
     });
     return;
   }
+  if (scenarioRaw === "P1-04-return-resale") {
+    const mod = await import("./p1ReturnResaleRunner.ts");
+    await mod.runP1ReturnResaleAcceptance({
+      runId,
+      outDir,
+      recordReceipt: !parsed.values["no-record"],
+      commitReceipt: Boolean(parsed.values["commit-receipt"]),
+    });
+    return;
+  }
   throw new Error(`No dedicated runner implemented yet for scenario "${scenarioRaw}"`);
 }
 

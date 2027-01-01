@@ -30,6 +30,7 @@ export const VALIDATOR_HASH_FILES = [
   "scripts/acceptance/p1ReassignValidators.ts",
   "scripts/acceptance/p1ReworkValidators.ts",
   "scripts/acceptance/p1CancelRestockValidators.ts",
+  "scripts/acceptance/p1ReturnResaleValidators.ts",
   "scripts/acceptance/receipt.ts",
 ] as const;
 

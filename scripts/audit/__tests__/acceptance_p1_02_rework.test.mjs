@@ -257,7 +257,16 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
           sameDayOtherBatchInMemo: "rejected: ok",
         },
       }), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({ reconciledAtUtcMs: reconciledAt }), "utf8");
+      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({
+        batchId,
+        exportedTotalFen: 14400,
+        batchCreatedAtUtcMs: batchCreatedAt,
+        reconciledAtUtcMs: reconciledAt,
+        receipts: [
+          { weaverId: "usr_w_live_01", payeeName: "林织巧", cardNoOrMask: "621483******8821", amountFen: 6000, status: "RETURNED", returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET" },
+          ...specs.map((s, idx) => ({ weaverId: s.w, payeeName: s.name, cardNoOrMask: `621483******${s.cardLast4}`, amountFen: 2800, status: "SUCCESS", bankTxnNo: `CMB202701140${idx + 1}` })),
+        ],
+      }), "utf8");
       fs.writeFileSync(path.join(tmpRun, "mp-console.log"), "[P102_PROBE_1]\n[P102_PROBE_2]\n", "utf8");
       fs.writeFileSync(path.join(tmpRun, "08a-step03-reviewer-card.jpg"), Buffer.concat([makeSolidPng(20, 20, [10, 20, 30]), Buffer.alloc(600, 1)]));
       fs.writeFileSync(path.join(tmpRun, "08b-step03-preview-front.jpg"), Buffer.concat([makeSolidPng(22, 22, [40, 50, 60]), Buffer.alloc(600, 2)]));

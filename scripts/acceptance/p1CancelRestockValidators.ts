@@ -6,8 +6,8 @@ import {
   assertBankNegativeControlsAllRejected,
   assertFinalReconcileResponse,
   assertFreightReconciliationDelta,
-  assertReceiptTimestampOrder,
   assertRedactedBankCsvMatchesBatch,
+  assertRedactedBankReturnReceiptMatchesBatch,
 } from "./financeValidators.ts";
 import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
 import {
@@ -550,17 +550,20 @@ export function validateP1CancelRestockArtifacts(params: {
   );
   checksPassed.push("unmocked_preview_and_modal");
 
+  const redactedCsvText = fs.readFileSync(redactedCsvPath, "utf8");
   assertRedactedBankCsvMatchesBatch({
-    redactedCsvText: fs.readFileSync(redactedCsvPath, "utf8"),
+    redactedCsvText,
     batchDoc,
     snap: snapFinal,
     expectedBatchId: batchId,
   });
   const bankNegativeControlsRejected = assertBankNegativeControlsAllRejected(bankControlsDoc);
-  assertReceiptTimestampOrder({
-    batchCreatedAt: Number(batchDoc.createdAt),
-    reconciledAtUtcMs: Number(bankReceiptDoc.reconciledAtUtcMs),
-    batchPaidAt: Number(batchDoc.paidAt),
+  assertRedactedBankReturnReceiptMatchesBatch({
+    bankReceiptDoc,
+    redactedCsvText,
+    batchDoc,
+    snap: snapFinal,
+    expectedBatchId: batchId,
   });
   checksPassed.push("bank_csv_controls_and_timestamps");
 
