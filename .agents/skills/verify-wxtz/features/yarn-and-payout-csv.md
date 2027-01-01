@@ -23,5 +23,6 @@ Exports supplier-ready weekly yarn CSVs (marking claims `dispatched`), generates
 ## Gotchas
 
 - Always arm `page.waitForEvent("download")` before clicking `#btnExportYarnCsv` or `#btnExportBankPayout` and call `saveAs()` before ending the script.
+- Every CSV emitted by `downloadTextFile` (supplier yarn export/redownload and bank payout export/redownload) must start with a single UTF-8 BOM (`EF BB BF`, never double `EF BB BF EF BB BF`), and initial export bytes must match redownload bytes identically.
 - Re-exporting the same `weekKey` via `admin.exportSupplierYarnCsv` returns `exportedClaimCount: 0` (use `#btnRedownloadYarnCsv` / `admin.redownloadSupplierYarnCsv` with `exportBatchId` for historical re-download).
 - Top-nav no longer exposes a `finance` tab; navigate via `.desktop-nav-seg button[data-tab="settings"]` then `button[data-settings-sec="money"]`.

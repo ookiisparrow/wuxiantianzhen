@@ -504,7 +504,7 @@ export function handleExportBankPayout() {
     }
     const unbound = Array.isArray(r?.skippedUnboundWeavers) ? r.skippedUnboundWeavers.length : 0;
     const suffix = unbound > 0 ? `（另有 ${unbound} 人未绑卡暂留余额）` : "";
-    downloadTextFile(`bank_payout_${r.batchId}.csv`, String(r.csvContent || "").replace(/^\uFEFF/, ""));
+    downloadTextFile(`bank_payout_${r.batchId}.csv`, String(r.csvContent || ""));
     addLog(`生成 14 天工资打款表：${r.batchId}（${r.payeeCount} 人 · ¥${fenToYuan(r.totalAmountFen || 0)}）${suffix}`);
     showToast(`已生成批次 ${r.batchId}（${r.payeeCount} 人 · ¥${fenToYuan(r.totalAmountFen || 0)}）${suffix}`);
     await refreshOverview();
