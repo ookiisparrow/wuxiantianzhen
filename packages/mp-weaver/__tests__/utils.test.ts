@@ -23,6 +23,7 @@ const formatMod = await loadUtil<{
   formatPackageForV10: (p: Record<string, unknown>) => Record<string, unknown>;
   formatPauseUntilLabel: (pauseUntil?: number, nowMs?: number) => string;
   formatShortYuan: (fen: number) => string;
+  formatWeaverIncomeEntry: (e: Record<string, unknown>, hasBankCard: boolean) => Record<string, unknown>;
   resolveYarnSwatch: (code: string, fallbackName?: string) => { code: string; name: string; hex: string };
   safeDecodeQueryParam: (raw: unknown) => string;
   shortBagTail: (code: string) => string;
@@ -223,6 +224,44 @@ test("mp-weaver format: formatPackageForV10 computes multi-item sums, deduped sw
   assert.equal(normalReview.statusText, "照片查看中");
   assert.equal(manualCheckReview.photoManualCheck, true);
   assert.equal(manualCheckReview.statusText, "人工核对中");
+});
+
+test("mp-weaver format: formatWeaverIncomeEntry distinguishes returned advance, resale unpaid, partial paid, bounced, and settled states", () => {
+  const advBound = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 1400, paidCraftFeeFen: 0, returnPayoutStage: "advance_unpaid", status: "returned" }, true);
+  assert.equal(advBound.craftYuanShort, "14");
+  assert.equal(advBound.subText, "退货到站先付一半 · 等待下个打款日自动打款");
+  assert.equal(advBound.valClass, "c-brand");
+
+  const advUnbound = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 1400, paidCraftFeeFen: 0, returnPayoutStage: "advance_unpaid", status: "returned" }, false);
+  assert.equal(advUnbound.subText, "退货到站先付一半 · 绑卡后一并打款");
+
+  const advPaid = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 1400, paidCraftFeeFen: 1400, returnPayoutStage: "settled", status: "returned" }, true);
+  assert.equal(advPaid.craftYuanShort, "14");
+  assert.equal(advPaid.subText, "已打款到你的收款储蓄卡");
+  assert.equal(advPaid.valClass, "c-ok");
+
+  const partialPaid = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 2800, paidCraftFeeFen: 1400, returnPayoutStage: "partial_paid", status: "returned" }, true);
+  assert.equal(partialPaid.craftYuanShort, "28");
+  assert.equal(partialPaid.subText, "已打款 ¥14 · 剩余 ¥14 等待下个打款日自动打款");
+  assert.equal(partialPaid.valClass, "c-brand");
+
+  const resaleUnpaidOrBounced = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 2800, paidCraftFeeFen: 0, returnPayoutStage: "resale_unpaid", status: "returned" }, true);
+  assert.equal(resaleUnpaidOrBounced.craftYuanShort, "28");
+  assert.equal(resaleUnpaidOrBounced.subText, "退货重售手工费已入账 · 等待下个打款日自动打款");
+  assert.equal(resaleUnpaidOrBounced.valClass, "c-brand");
+
+  const fullPaid = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_r1", title: "小萨萨", qty: 1, craftFeeFen: 2800, paidCraftFeeFen: 2800, returnPayoutStage: "settled", status: "returned" }, true);
+  assert.equal(fullPaid.craftYuanShort, "28");
+  assert.equal(fullPaid.subText, "已打款到你的收款储蓄卡");
+  assert.equal(fullPaid.valClass, "c-ok");
+
+  const normalSigned = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_n1", title: "小萨萨", qty: 1, craftFeeFen: 2800, status: "signed" }, true);
+  assert.equal(normalSigned.subText, "买家已签收 · 满 7 天计入待打款");
+  assert.equal(normalSigned.valClass, "c-muted");
+
+  const normalSettled = formatMod.formatWeaverIncomeEntry({ packageId: "pkg_n2", title: "小萨萨", qty: 1, craftFeeFen: 2800, status: "settled" }, true);
+  assert.equal(normalSettled.subText, "已打款到你的收款储蓄卡");
+  assert.equal(normalSettled.valClass, "c-ok");
 });
 
 test("mp-weaver format: syncWeaverTabBadges caps counts at 99+ and removes badges when zero", () => {

@@ -1,5 +1,5 @@
 import { AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, asPhotoReviewId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
-import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RegionCode, ShipmentDoc, ShippingMode, UserDoc, UserId, WeaverDashboardFunnelView, WeaverIncomeEntryView, WeaverStarterKitView, YarnCatalogDoc, YarnClaimDoc, YarnClaimId } from "@wxtz/shared";
+import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RefundDoc, RegionCode, ShipmentDoc, ShippingMode, UserDoc, UserId, WeaverDashboardFunnelView, WeaverIncomeEntryView, WeaverReturnPayoutStage, WeaverStarterKitView, YarnCatalogDoc, YarnClaimDoc, YarnClaimId } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress, saveUserAddressNormalized } from "../kit/address.ts";
 import { getDefaultSampleWarehouseAddress, getTypedConfig, type KnownSystemConfigMap, type WarehouseAddressValue } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds } from "../kit/db.ts";
@@ -38,6 +38,67 @@ function sumLedgerPayableCredit(entry: LedgerEntryDoc | undefined, weaverId: str
     }
   }
   return total > 0 && Number.isSafeInteger(total) ? total : 0;
+}
+function allocateReturnedPayablePaidFen(
+  entries: Iterable<LedgerEntryDoc>,
+  weaverId: string,
+  pkgStatusById: ReadonlyMap<string, OrderPackageDoc["status"]>,
+): Map<string, number> {
+  const paidPoolByEntity = new Map<string, number>();
+  let unscopedPaidPool = 0;
+  type CreditTranche = { entryId: string; createdAt: number; eventType: string; bizId?: string; amountFen: number; entityKey: string };
+  const credits: CreditTranche[] = [];
+  for (const entry of entries) {
+    const rawEntity = entry.legalEntityId?.trim();
+    const entityKey = rawEntity || "sole_prop";
+    for (const line of entry.lines) {
+      if (line.accountCode !== LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE || line.subAccountId !== weaverId) continue;
+      const delta = (line.creditFen as number) - (line.debitFen as number);
+      if (delta < 0) {
+        const debitAmt = -delta;
+        if (rawEntity) paidPoolByEntity.set(entityKey, (paidPoolByEntity.get(entityKey) ?? 0) + debitAmt);
+        else unscopedPaidPool += debitAmt;
+      } else if (delta > 0) {
+        credits.push({ entryId: entry._id, createdAt: entry.createdAt, eventType: entry.eventType, bizId: entry.bizId, amountFen: delta, entityKey });
+      }
+    }
+  }
+  const consumePool = (entityKey: string, need: number): number => {
+    let taken = 0;
+    const avail = paidPoolByEntity.get(entityKey) ?? 0;
+    if (avail > 0) {
+      const fromEnt = Math.min(avail, need);
+      paidPoolByEntity.set(entityKey, avail - fromEnt);
+      taken += fromEnt;
+    }
+    const rem = need - taken;
+    if (rem > 0 && unscopedPaidPool > 0) {
+      const fromUnscoped = Math.min(unscopedPaidPool, rem);
+      unscopedPaidPool -= fromUnscoped;
+      taken += fromUnscoped;
+    }
+    return taken;
+  };
+  const remainingCredits: CreditTranche[] = [];
+  for (const c of credits) {
+    const isNormalAccrue = c.eventType === "accrue" || c.eventType === "loss_comp";
+    const pkgSt = c.bizId ? pkgStatusById.get(c.bizId) : undefined;
+    if (isNormalAccrue && pkgSt === "settled") {
+      consumePool(c.entityKey, c.amountFen);
+      continue;
+    }
+    if (isNormalAccrue && (pkgSt === "settled_ready" || pkgSt === "lost_compensated")) continue;
+    remainingCredits.push(c);
+  }
+  remainingCredits.sort((a, b) => a.createdAt - b.createdAt || a.entryId.localeCompare(b.entryId));
+  const paidByReturnPkg = new Map<string, number>();
+  for (const c of remainingCredits) {
+    const paid = consumePool(c.entityKey, c.amountFen);
+    if (paid > 0 && c.bizId && (c.eventType === "return_advance" || c.eventType === "return_resale_balance")) {
+      paidByReturnPkg.set(c.bizId, (paidByReturnPkg.get(c.bizId) ?? 0) + paid);
+    }
+  }
+  return paidByReturnPkg;
 }
 async function readInt<K extends keyof KnownSystemConfigMap>(db: Db, section: K, field: keyof KnownSystemConfigMap[K] & string, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) {
   const raw: unknown = (await getTypedConfig(db, section))[field];
@@ -140,10 +201,25 @@ export async function loadWeaverDashboardData(
     };
   });
   const returnedPkgIds = allIncomePkgs.filter((p) => p.status === "returned").map((p) => p._id);
-  const returnLedgerMap = returnedPkgIds.length > 0
-    ? await getManyByIds<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, returnedPkgIds.flatMap((pid) => [ledgerKeyReturnAdvance(pid), ledgerKeyReturnResaleBalance(pid)]))
-    : new Map<string, LedgerEntryDoc>();
-  const returnedCraftByPkgId = new Map<string, { totalFen: Fen; monthFen: Fen; latestAt: number }>();
+  const [returnLedgerMap, payeeLedgers, subLedgers, returnRefunds] = returnedPkgIds.length > 0
+    ? await Promise.all([
+        getManyByIds<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, returnedPkgIds.flatMap((pid) => [ledgerKeyReturnAdvance(pid), ledgerKeyReturnResaleBalance(pid)])),
+        findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "payeeId", [u._id]),
+        findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "subAccountIds", [u._id]),
+        findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "packageId", returnedPkgIds),
+      ])
+    : [new Map<string, LedgerEntryDoc>(), [] as LedgerEntryDoc[], [] as LedgerEntryDoc[], [] as RefundDoc[]];
+  const dedupWeaverLedgers = new Map<string, LedgerEntryDoc>();
+  for (const e of [...returnLedgerMap.values(), ...payeeLedgers, ...subLedgers]) dedupWeaverLedgers.set(e._id, e);
+  const pkgStatusById = new Map<string, OrderPackageDoc["status"]>(allIncomePkgs.map((p) => [p._id, p.status]));
+  const paidByReturnPkg = returnedPkgIds.length > 0
+    ? allocateReturnedPayablePaidFen(dedupWeaverLedgers.values(), u._id, pkgStatusById)
+    : new Map<string, number>();
+  const refundByPkgId = new Map<string, RefundDoc>();
+  for (const rf of returnRefunds) {
+    if (rf.trigger === "buyer_return_7d" && !refundByPkgId.has(rf.packageId)) refundByPkgId.set(rf.packageId, rf);
+  }
+  const returnedCraftByPkgId = new Map<string, { totalFen: Fen; paidFen: Fen; stage: WeaverReturnPayoutStage; monthFen: Fen; latestAt: number }>();
   for (const pid of returnedPkgIds) {
     const advEntry = returnLedgerMap.get(ledgerKeyReturnAdvance(pid));
     const balEntry = returnLedgerMap.get(ledgerKeyReturnResaleBalance(pid));
@@ -155,7 +231,16 @@ export async function loadWeaverDashboardData(
     if (advEntry && advFen > 0 && advEntry.createdAt >= monthStart && advEntry.createdAt < nextMonthStart) monthTotal += advFen;
     if (balEntry && balFen > 0 && balEntry.createdAt >= monthStart && balEntry.createdAt < nextMonthStart) monthTotal += balFen;
     const latestAt = Math.max(advEntry?.createdAt ?? 0, balEntry?.createdAt ?? 0);
-    returnedCraftByPkgId.set(pid, { totalFen: asFen(total), monthFen: asFen(monthTotal), latestAt });
+    const paid = Math.min(total, paidByReturnPkg.get(pid) ?? 0);
+    const rf = refundByPkgId.get(pid);
+    const stage: WeaverReturnPayoutStage = paid >= total
+      ? "settled"
+      : paid > 0
+        ? "partial_paid"
+        : balFen > 0 || rf?.returnStationStatus === "resold"
+          ? "resale_unpaid"
+          : "advance_unpaid";
+    returnedCraftByPkgId.set(pid, { totalFen: asFen(total), paidFen: asFen(paid), stage, monthFen: asFen(monthTotal), latestAt });
   }
   const signedPkgs = allIncomePkgs.filter((p) => p.status === "signed");
   let monthEarnedFen: Fen = ZERO_FEN;
@@ -176,16 +261,20 @@ export async function loadWeaverDashboardData(
       return bTs - aTs;
     })
     .slice(0, 12)
-    .map((p) => ({
-      packageId: p._id,
-      title: p.itemsSnapshot[0]?.skuName || p.itemsSnapshot[0]?.skuCode || "手工挂件",
-      qty: p.itemsSnapshot.reduce((s, it) => s + it.qty, 0),
-      craftFeeFen: p.status === "returned" ? (returnedCraftByPkgId.get(p._id)?.totalFen ?? ZERO_FEN) : sumPackageCraftFen(p),
-      status: p.status,
-      signedAt: p.signedAt,
-      settleEligibleAt: p.settleEligibleAt,
-      updatedAt: p.updatedAt,
-    }));
+    .map((p) => {
+      const retInfo = p.status === "returned" ? returnedCraftByPkgId.get(p._id) : undefined;
+      return {
+        packageId: p._id,
+        title: p.itemsSnapshot[0]?.skuName || p.itemsSnapshot[0]?.skuCode || "手工挂件",
+        qty: p.itemsSnapshot.reduce((s, it) => s + it.qty, 0),
+        craftFeeFen: retInfo ? retInfo.totalFen : sumPackageCraftFen(p),
+        ...(retInfo ? { paidCraftFeeFen: retInfo.paidFen, returnPayoutStage: retInfo.stage } : {}),
+        status: p.status,
+        signedAt: p.signedAt,
+        settleEligibleAt: p.settleEligibleAt,
+        updatedAt: p.updatedAt,
+      };
+    });
   const portfolioRejected = Boolean(portfolioRev?.status === "rejected" || funnel?.portfolioRejected), portfolioRejectReason = portfolioRev?.rejectReason ?? funnel?.portfolioRejectReason, trialReviewStatus = trialRev?.status ?? null, trialRejected = trialReviewStatus === "rejected";
   return {
     defaultAddress: defaultAddress ?? null,

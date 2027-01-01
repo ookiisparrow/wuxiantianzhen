@@ -56,6 +56,50 @@ export function formatDueDateText(dueAt?: number, isReadyStockReuse?: boolean): 
 
 export const formatShortYuan = (fen: number): string => { const n = Number.isFinite(fen) ? fen : 0; return n % 100 === 0 ? String(Math.round(n / 100)) : fenToYuanText(n); };
 
+export type FormattedIncomeEntry = { packageId: string; title: string; qty: number; craftYuanShort: string; subText: string; valClass: string };
+
+export function formatWeaverIncomeEntry(
+  e: { packageId: string; title?: string; qty?: number; craftFeeFen?: number; paidCraftFeeFen?: number; returnPayoutStage?: string; status: string },
+  hasBankCard: boolean,
+): FormattedIncomeEntry {
+  const craftFen = Math.max(0, Number(e.craftFeeFen || 0));
+  const paidFen = Math.max(0, Math.min(craftFen, Number(e.paidCraftFeeFen || 0)));
+  const payoutSuffix = hasBankCard ? "等待下个打款日自动打款" : "绑卡后一并打款";
+  let subText: string;
+  let valClass: string;
+  if (e.status === "signed") {
+    subText = "买家已签收 · 满 7 天计入待打款";
+    valClass = "c-muted";
+  } else if (
+    e.status === "settled" ||
+    (e.status === "returned" && (e.returnPayoutStage === "settled" || (craftFen > 0 && paidFen >= craftFen)))
+  ) {
+    subText = "已打款到你的收款储蓄卡";
+    valClass = "c-ok";
+  } else if (
+    e.status === "returned" &&
+    (e.returnPayoutStage === "partial_paid" || (paidFen > 0 && paidFen < craftFen))
+  ) {
+    subText = `已打款 ¥${formatShortYuan(paidFen)} · 剩余 ¥${formatShortYuan(craftFen - paidFen)} ${payoutSuffix}`;
+    valClass = "c-brand";
+  } else if (e.status === "returned") {
+    const prefix = e.returnPayoutStage === "advance_unpaid" ? "退货到站先付一半" : "退货重售手工费已入账";
+    subText = `${prefix} · ${payoutSuffix}`;
+    valClass = "c-brand";
+  } else {
+    subText = `已满 7 天 · ${payoutSuffix}`;
+    valClass = "c-brand";
+  }
+  return {
+    packageId: e.packageId,
+    title: e.title || "手工挂件",
+    qty: Number(e.qty || 1),
+    craftYuanShort: formatShortYuan(craftFen),
+    subText,
+    valClass,
+  };
+}
+
 export function formatPauseUntilLabel(pauseUntil?: number, nowMs = Date.now()): string {
   if (!pauseUntil || !Number.isFinite(pauseUntil) || pauseUntil <= nowMs) return "手动恢复前暂停";
   const t = toCstDate(pauseUntil), tm = toCstDate(nowMs + DAY_MS);

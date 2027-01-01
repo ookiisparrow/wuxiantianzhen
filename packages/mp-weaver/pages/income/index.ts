@@ -1,13 +1,11 @@
 import { fetchWeaverDashboard, fenToYuanText, readErrorMessage } from "../../utils/cloud";
-import { formatShortYuan, shouldShowLoadError, syncWeaverTabBadges } from "../../utils/format";
+import { formatWeaverIncomeEntry, shouldShowLoadError, syncWeaverTabBadges, type FormattedIncomeEntry } from "../../utils/format";
 import { createWeaverPage, nextReqSeq } from "../../utils/pageKit";
-
-type IncomeEntryView = { packageId: string; title: string; qty: number; craftYuanShort: string; subText: string; valClass: string };
 
 createWeaverPage({
   data: {
     loading: false, payableYuan: "0.00", pendingConfirmYuan: "0.00", monthEarnedYuan: "0.00",
-    hasBankCard: false, hasAddress: false, realName: "", bankName: "", cardTail: "", entries: [] as IncomeEntryView[], loadError: "",
+    hasBankCard: false, hasAddress: false, realName: "", bankName: "", cardTail: "", entries: [] as FormattedIncomeEntry[], loadError: "",
   },
   onShow() { void this.loadIncome({ useCache: true }); },
 
@@ -18,15 +16,8 @@ createWeaverPage({
       const data = await fetchWeaverDashboard({ useCache: opts.useCache, silent: true });
       if (isStale()) return;
       const user = data.user, acc = data.account;
-      const entries: IncomeEntryView[] = (data.incomeEntries || []).map((e) => {
-        const isSigned = e.status === "signed", isSettled = e.status === "settled";
-        return {
-          packageId: e.packageId, title: e.title || "手工挂件", qty: Number(e.qty || 1),
-          craftYuanShort: formatShortYuan(Number(e.craftFeeFen || 0)),
-          subText: isSigned ? "买家已签收 · 满 7 天计入待打款" : isSettled ? "已打款到你的收款储蓄卡" : user?.hasBankCard ? "已满 7 天 · 等待下个打款日自动打款" : "已满 7 天 · 绑卡后一并打款",
-          valClass: isSigned ? "c-muted" : isSettled ? "c-ok" : "c-brand",
-        };
-      });
+      const hasBankCard = Boolean(user?.hasBankCard);
+      const entries: FormattedIncomeEntry[] = (data.incomeEntries || []).map((e) => formatWeaverIncomeEntry(e, hasBankCard));
       syncWeaverTabBadges((data.packages || []).filter((p) => p.status === "offered").length, Number(data.yarnSummary?.redeemableSkeins || 0));
       const tailMatch = String(user?.bankCardMasked || "").match(/(\d{4})$/);
       this.setData({
