@@ -502,7 +502,8 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
     const evidenceFiles = fs.readdirSync(outDir).filter((f) => f !== "summary.json").sort();
     const evidenceHashes = Object.fromEntries(evidenceFiles.map((f) => [f, sha256Hex(fs.readFileSync(path.join(outDir, f)))]));
 
-    writeRedactedJson(path.join(outDir, "summary.json"), {
+    const summaryPath = path.join(outDir, "summary.json");
+    const summaryPayload = {
       ok: true,
       verdict: "单笔正常订单全程通过",
       gitHead: liveTree.gitHead,
@@ -541,11 +542,15 @@ export async function runSingleOrderAcceptance(opts: SingleOrderRunOptions): Pro
       screenshots,
       evidenceHashes,
       steps: stepRecords,
-    }, extOrderId);
+    };
+    writeRedactedJson(summaryPath, summaryPayload, extOrderId);
 
     if (!skipCounterexamples) {
+      const probePath = path.join(outDir, "v2-counterexample-checks.json");
       const probeReport = runAllCounterexampleProbes(loadRunDirAcceptanceFixture(outDir));
-      writeRedactedJson(path.join(outDir, "v2-counterexample-checks.json"), probeReport, extOrderId);
+      writeRedactedJson(probePath, probeReport, extOrderId);
+      summaryPayload.evidenceHashes["v2-counterexample-checks.json"] = sha256Hex(fs.readFileSync(probePath));
+      writeRedactedJson(summaryPath, summaryPayload, extOrderId);
     }
     if (recordReceipt) {
       await recordRunFromDirectory({

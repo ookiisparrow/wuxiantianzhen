@@ -28,7 +28,7 @@ function runGit(repoRoot: string, args: readonly string[]): string {
 
 export function readGitHead(repoRoot: string): { gitHead: string; shortCommit: string } {
   const gitHead = runGit(repoRoot, ["rev-parse", "HEAD"]).trim().toLowerCase();
-  const shortCommit = gitHead.slice(0, 7);
+  const shortCommit = runGit(repoRoot, ["rev-parse", "--short", gitHead]).trim().toLowerCase();
   return { gitHead, shortCommit };
 }
 
@@ -39,7 +39,7 @@ export function resolveGitCommit(repoRoot: string, commitRef: string): { gitHead
   }
   try {
     const gitHead = runGit(repoRoot, ["rev-parse", "--verify", `${trimmed}^{commit}`]).trim().toLowerCase();
-    return { gitHead, shortCommit: gitHead.slice(0, 7) };
+    return { gitHead, shortCommit: runGit(repoRoot, ["rev-parse", "--short", gitHead]).trim().toLowerCase() };
   } catch (err) {
     throw new Error(
       `ARTIFACT_UNKNOWN_COMMIT: cannot resolve run commit "${trimmed}" in git history (${err instanceof Error ? err.message : String(err)})`,
