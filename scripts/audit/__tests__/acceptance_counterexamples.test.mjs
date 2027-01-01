@@ -348,12 +348,45 @@ test("unvalidated P1-P3 scenarios reject passing artifacts and forged passing re
       "utf8",
     );
     await assert.rejects(
-      () => verifyRunArtifacts({ scenarioId: "P1-04-return-resale", runDir: tmpRun }),
+      () => verifyRunArtifacts({ scenarioId: "P1-05-yarn-claim", runDir: tmpRun }),
       /SCENARIO_VALIDATOR_UNIMPLEMENTED/,
     );
 
-    const forgedP104 = makeMinimalValidReceipt(REPO_ROOT, "P1-04-return-resale");
-    assert.throws(() => validateReceiptIntegrity(forgedP104, "forged-p1-04"), /has no dedicated domain validator/);
+    const forgedP105 = makeMinimalValidReceipt(REPO_ROOT, "P1-05-yarn-claim");
+    assert.throws(() => validateReceiptIntegrity(forgedP105, "forged-p1-05"), /has no dedicated domain validator/);
+
+    const p104MissingPolicyUnsigned = {
+      ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-04-return-resale")),
+      orderRef: {
+        externalOrderId: "6926124087248621581",
+        orderId: "ord_syn_01",
+        packageId: "pkg_syn_01",
+        settlementBatchId: "batch_20270114",
+      },
+      policyAssumptions: [],
+      financialSummary: {
+        orderPaidFen: 11600,
+        yarnAccrualFen: 800,
+        freightNetFen: 700,
+        craftFeeFen: 5600,
+        settledPaidFen: 5600,
+        returnedRetainedFen: 6000,
+        ledgerTotalDebitFen: 18700,
+        ledgerTotalCreditFen: 18700,
+        reconcileOk: true,
+      },
+      redactionAudit: {
+        scannedFiles: 1,
+        piiLeakCount: 0,
+        allowedOrderIds: ["6926124087248621581", "6926124087248621582", "6926124087248621583"],
+      },
+    };
+    delete p104MissingPolicyUnsigned.receiptDigest;
+    const p104MissingPolicy = { ...p104MissingPolicyUnsigned, receiptDigest: computeReceiptDigest(p104MissingPolicyUnsigned) };
+    assert.throws(
+      () => validateReceiptIntegrity(p104MissingPolicy, "p104-missing-f3-policy"),
+      /F-3:douyinReturnAdvanceBp=5000\(pending-final-decision\)/,
+    );
 
     const p103MissingPolicyUnsigned = {
       ...structuredClone(makeMinimalValidReceipt(REPO_ROOT, "P1-03-cancel-restock")),

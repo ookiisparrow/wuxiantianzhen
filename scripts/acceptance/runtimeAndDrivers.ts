@@ -315,6 +315,13 @@ export function createMpDriver(opts: { outDir: string; cuaSession: string; scree
     });
     const parsed = JSON.parse(out) as unknown;
     if (!isRecord(parsed)) throw new Error(`Unexpected cua-driver ${tool} output: ${out.slice(0, 400)}`);
+    if (
+      tool === "get_window_state" &&
+      parsed.degraded === true &&
+      String(parsed.degraded_reason ?? "").includes("screen_locked")
+    ) {
+      throw new Error(`ENV_BLOCKED_SCREEN_LOCKED: ${String(parsed.degraded_reason)}`);
+    }
     return parsed;
   };
 

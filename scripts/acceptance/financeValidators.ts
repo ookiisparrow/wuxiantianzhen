@@ -97,6 +97,143 @@ function assertMemoSegments(params: {
   }
 }
 
+function sumPayableLineDelta(entry: Record<string, unknown>, weaverId: string): number {
+  const lines = Array.isArray(entry.lines) ? (entry.lines as Array<Record<string, unknown>>) : [];
+  let sum = 0;
+  for (const l of lines) {
+    if (l.accountCode === "LIAB_WEAVER_PAYABLE" && l.subAccountId === weaverId) {
+      sum += Number(l.creditFen ?? 0) - Number(l.debitFen ?? 0);
+    }
+  }
+  return sum;
+}
+
+function matchesScopeEntity(docEntityId: unknown, scopeEntity: string | undefined): boolean {
+  const scope = scopeEntity?.trim();
+  if (!scope) return true;
+  const val = typeof docEntityId === "string" && docEntityId.trim() ? docEntityId.trim() : undefined;
+  return scope === "sole_prop" ? val === "sole_prop" || val === undefined : val === scope;
+}
+
+function computeWeaverBatchPayableBreakdown(params: {
+  weaverId: string;
+  pkgIds: readonly string[];
+  amountFen: number;
+  batchCreatedAt?: number;
+  batchLegalEntityId?: string;
+  batchId: string;
+  ledgerEntries: ReadonlyArray<Record<string, unknown>>;
+}): {
+  accruedPkgSumFen: number;
+  returnStationSumFen: number;
+  returnStationPkgCount: number;
+  totalPkgCount: number;
+  totalPayableFen: number;
+} {
+  const { weaverId, pkgIds, amountFen, batchCreatedAt, batchLegalEntityId, batchId, ledgerEntries } = params;
+  const uniquePkgIds = [...new Set(pkgIds)];
+  assert.equal(uniquePkgIds.length, pkgIds.length, `Duplicate packageIds detected in settlement batch item for ${weaverId}`);
+  assert(
+    batchCreatedAt !== undefined && Number.isSafeInteger(batchCreatedAt) && batchCreatedAt > 0,
+    `Settlement batch ${batchId} requires valid positive numeric createdAt for payout breakdown`,
+  );
+
+  let accruedPkgSumFen = 0;
+  for (const pid of uniquePkgIds) {
+    const accrueEntry =
+      ledgerEntries.find((e) => e._id === `accrue:${pid}`) ??
+      ledgerEntries.find((e) => e._id === `loss_comp:${pid}`);
+    assert(accrueEntry, `Missing accrue:${pid} ledger entry for batch item ${weaverId}`);
+    const net = sumPayableLineDelta(accrueEntry, weaverId);
+    assert(net > 0, `Invalid non-positive net payable (${net}) on ${String(accrueEntry._id)} for ${weaverId}`);
+    accruedPkgSumFen += net;
+  }
+
+  let lastPayoutAt = -1;
+  const retEntries: Array<{ pkgId: string; amountFen: number; createdAt: number }> = [];
+  for (const entry of ledgerEntries) {
+    if (!matchesScopeEntity(entry.legalEntityId, batchLegalEntityId)) continue;
+    if (entry.settlementBatchId === batchId) continue;
+    const rawCreatedAt = entry.createdAt;
+    const delta = sumPayableLineDelta(entry, weaverId);
+    if (entry.eventType === "payout" && delta < 0) {
+      if (typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt)) {
+        if (rawCreatedAt > lastPayoutAt) lastPayoutAt = rawCreatedAt;
+      }
+      continue;
+    }
+    if (
+      (entry.eventType === "return_advance" || entry.eventType === "return_resale_balance") &&
+      delta > 0 &&
+      typeof entry.bizId === "string" &&
+      entry.bizId.length > 0
+    ) {
+      assert(
+        typeof rawCreatedAt === "number" && Number.isSafeInteger(rawCreatedAt) && rawCreatedAt > 0,
+        `Ledger entry ${String(entry._id)} requires valid positive numeric createdAt`,
+      );
+      if (rawCreatedAt > batchCreatedAt) continue;
+      retEntries.push({ pkgId: entry.bizId, amountFen: delta, createdAt: rawCreatedAt });
+    }
+  }
+
+  const countedSet = new Set<string>(uniquePkgIds);
+  let remaining = Math.max(0, amountFen - accruedPkgSumFen);
+  let returnStationPkgCount = 0;
+  let returnStationSumFen = 0;
+  const takeEntries = (
+    entries: ReadonlyArray<{ pkgId: string; amountFen: number; createdAt: number }>,
+    newestFirst: boolean,
+  ) => {
+    const byPkg = new Map<string, { amountFen: number; sortAt: number }>();
+    for (const e of entries) {
+      if (countedSet.has(e.pkgId)) continue;
+      const prev = byPkg.get(e.pkgId);
+      byPkg.set(e.pkgId, {
+        amountFen: (prev?.amountFen ?? 0) + e.amountFen,
+        sortAt: prev ? (newestFirst ? Math.max(prev.sortAt, e.createdAt) : Math.min(prev.sortAt, e.createdAt)) : e.createdAt,
+      });
+    }
+    const ordered = [...byPkg.entries()].sort(
+      (a, b) => (newestFirst ? b[1].sortAt - a[1].sortAt : a[1].sortAt - b[1].sortAt) || a[0].localeCompare(b[0]),
+    );
+    for (const [pkgId, info] of ordered) {
+      if (info.amountFen <= remaining) {
+        countedSet.add(pkgId);
+        remaining -= info.amountFen;
+        returnStationPkgCount++;
+        returnStationSumFen += info.amountFen;
+      }
+    }
+  };
+  if (remaining > 0) {
+    takeEntries(retEntries.filter((e) => e.createdAt > lastPayoutAt), false);
+    if (remaining > 0 && lastPayoutAt >= 0) {
+      const priorPayable = ledgerEntries
+        .filter(
+          (e) =>
+            matchesScopeEntity(e.legalEntityId, batchLegalEntityId) &&
+            e.settlementBatchId !== batchId &&
+            typeof e.createdAt === "number" &&
+            e.createdAt <= batchCreatedAt,
+        )
+        .reduce((s, e) => s + sumPayableLineDelta(e, weaverId), 0);
+      assert(
+        priorPayable >= amountFen,
+        `Unpaid ledger balance (${priorPayable}) < batch item amount (${amountFen}) for ${weaverId}`,
+      );
+      takeEntries(retEntries.filter((e) => e.createdAt <= lastPayoutAt), true);
+    }
+  }
+  return {
+    accruedPkgSumFen,
+    returnStationSumFen,
+    returnStationPkgCount,
+    totalPkgCount: uniquePkgIds.length + returnStationPkgCount,
+    totalPayableFen: accruedPkgSumFen + returnStationSumFen,
+  };
+}
+
 export function assertExportedBankCsvAndRedownload(params: {
   rawCsvBuf: Buffer;
   redownloadCsvContent: string;
@@ -159,13 +296,25 @@ export function assertExportedBankCsvAndRedownload(params: {
   const candidateSecret = params.bankCryptoSecret ?? (snapRunId ? `wxtz-${snapRunId}-bank-key-2026-min32chars` : undefined);
   let matchedTarget = false;
 
+  const batchCreatedAtTop = typeof batchDoc.createdAt === "number" ? Number(batchDoc.createdAt) : undefined;
+  const batchLegalEntityIdTop = typeof batchDoc.legalEntityId === "string" ? batchDoc.legalEntityId : undefined;
+
   for (const it of items) {
     const weaverId = String(it.weaverId ?? "");
     const weaverNo = String(it.weaverNo ?? "");
     const realName = String(it.realName ?? "");
     const amountFen = Number(it.amountFen);
     const pkgIds = Array.isArray(it.packageIds) ? (it.packageIds as string[]) : [];
-    assert(weaverId && weaverNo && realName && Number.isSafeInteger(amountFen) && amountFen > 0 && pkgIds.length > 0, `Invalid settlement batch item: ${JSON.stringify(it)}`);
+    const breakdown = computeWeaverBatchPayableBreakdown({
+      weaverId,
+      pkgIds,
+      amountFen,
+      batchCreatedAt: batchCreatedAtTop,
+      batchLegalEntityId: batchLegalEntityIdTop,
+      batchId: expectedBatchId,
+      ledgerEntries,
+    });
+    assert(weaverId && weaverNo && realName && Number.isSafeInteger(amountFen) && amountFen > 0 && breakdown.totalPkgCount > 0, `Invalid settlement batch item: ${JSON.stringify(it)}`);
 
     const matchingRows = dataRows.filter((r) => (r[3] ?? "").startsWith(`${weaverNo}-`));
     assert.equal(matchingRows.length, 1, `Expected unique CSV row for ${weaverNo}, got ${matchingRows.length}`);
@@ -212,20 +361,11 @@ export function assertExportedBankCsvAndRedownload(params: {
       weaverNo,
       expectedPeriodLabel,
       expectedBatchId,
-      pkgCount: pkgIds.length,
+      pkgCount: breakdown.totalPkgCount,
       expectedBankName: typeof userDoc.bankName === "string" ? userDoc.bankName.trim() : "",
     });
 
-    let accruedSumFen = 0;
-    for (const pid of pkgIds) {
-      const accrueEntry = ledgerEntries.find((e) => e._id === `accrue:${pid}`);
-      assert(accrueEntry, `Missing accrue:${pid} ledger entry for batch item ${weaverNo}`);
-      const lines = Array.isArray(accrueEntry.lines) ? (accrueEntry.lines as Array<Record<string, unknown>>) : [];
-      accruedSumFen += lines
-        .filter((l) => l.accountCode === "LIAB_WEAVER_PAYABLE" && l.subAccountId === weaverId)
-        .reduce((s, l) => s + Number(l.creditFen ?? 0), 0);
-    }
-    assert.equal(accruedSumFen, amountFen, `Accrued ledger sum (${accruedSumFen}) != batch item amount (${amountFen}) for ${weaverNo}`);
+    assert.equal(breakdown.totalPayableFen, amountFen, `Accrued ledger sum (${breakdown.totalPayableFen}) != batch item amount (${amountFen}) for ${weaverNo}`);
   }
   assert(matchedTarget, `Target weaver ${targetWeaver.userId} missing from batch ${expectedBatchId}`);
   return { dataRows, rawCsvSha256: sha256Hex(rawCsvBuf), batchTotalFen };
@@ -239,14 +379,30 @@ export function assertRedactedBankCsvMatchesBatch(params: {
 }): { rowCount: number; totalFen: number } {
   const { redactedCsvText, batchDoc, snap, expectedBatchId } = params;
   assert(isRecord(batchDoc), `Batch ${expectedBatchId} missing from snapshot`);
+  assert.notEqual(batchDoc.status, "voided", `Batch ${expectedBatchId} must not be voided`);
   const items = Array.isArray(batchDoc.items) ? (batchDoc.items as Array<Record<string, unknown>>) : [];
   assert(items.length >= 1, "Batch items cannot be empty");
+  if (batchDoc.payeeCount !== undefined) {
+    assert.equal(items.length, Number(batchDoc.payeeCount), `Batch payeeCount (${String(batchDoc.payeeCount)}) != items.length (${items.length})`);
+  }
 
   const csvRows = parseCsvText(redactedCsvText.replace(/^\uFEFF/, "")).filter((r) => r.some((c) => c.trim() !== ""));
   assert(csvRows.length >= 2, "Redacted CSV missing data rows");
   assert.deepEqual(csvRows[0], ["收款户名", "收款银行账号", "金额(元)", "备注(附订单台账批次)"]);
   const dataRows = csvRows.slice(1).map((r) => r.map((c) => c.trim()));
   assert.equal(dataRows.length, items.length, `Redacted CSV row count (${dataRows.length}) != batch items (${items.length})`);
+
+  const seenCards = new Set<string>();
+  const seenMemos = new Set<string>();
+  for (const r of dataRows) {
+    assert.equal(r.length, 4, `Expected 4 columns per redacted CSV row, got ${JSON.stringify(r)}`);
+    const cardCell = r[1] ?? "";
+    const memoCell = r[3] ?? "";
+    assert(!seenCards.has(cardCell), `Duplicate masked bank card detected in redacted CSV: ${cardCell}`);
+    assert(!seenMemos.has(memoCell), `Duplicate memo detected in redacted CSV: ${memoCell}`);
+    seenCards.add(cardCell);
+    seenMemos.add(memoCell);
+  }
 
   const users = snap.collections.users ?? [];
   const ledgerEntries = snap.collections.ledgerEntries ?? [];
@@ -268,21 +424,32 @@ export function assertRedactedBankCsvMatchesBatch(params: {
     assert.equal(rowCard.slice(-4), String(userDoc.bankCardLast4 ?? ""), `Redacted CSV card last4 mismatch for ${weaverNo}`);
     assert.equal(rowYuan, (amountFen / 100).toFixed(2), `Redacted CSV yuan mismatch for ${weaverNo}`);
 
+    const batchCreatedAt = typeof batchDoc.createdAt === "number" ? Number(batchDoc.createdAt) : undefined;
+    const batchLegalEntityId = typeof batchDoc.legalEntityId === "string" ? batchDoc.legalEntityId : undefined;
+    const breakdown = computeWeaverBatchPayableBreakdown({
+      weaverId,
+      pkgIds,
+      amountFen,
+      batchCreatedAt,
+      batchLegalEntityId,
+      batchId: expectedBatchId,
+      ledgerEntries,
+    });
+    assert(breakdown.totalPkgCount > 0, `Redacted CSV batch item ${weaverNo} has 0 linked packages`);
     const memoParts = rowMemo.split("·");
+    const expectedBankName = typeof userDoc.bankName === "string" ? userDoc.bankName.trim() : "";
+    assert.equal(memoParts.length, expectedBankName ? 5 : 4, `Redacted CSV memo segment count mismatch for ${weaverNo}: "${rowMemo}"`);
+    const prefixRe = new RegExp(`^${weaverNo.trim().toUpperCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{6}[上下]$`);
+    assert(prefixRe.test(memoParts[0] ?? ""), `Redacted CSV memo prefix mismatch for ${weaverNo}: "${String(memoParts[0])}"`);
+    assert.equal(memoParts[1], "无限天真委托加工费", `Redacted CSV memo description mismatch for ${weaverNo}`);
     assert.equal(memoParts[2], expectedBatchId, `Redacted CSV batchId exact mismatch for ${weaverNo}: got "${String(memoParts[2])}"`);
-    assert.equal(memoParts[3], `共${pkgIds.length}包`, `Redacted CSV pkgCount mismatch for ${weaverNo}`);
+    assert.equal(memoParts[3], `共${breakdown.totalPkgCount}包`, `Redacted CSV pkgCount mismatch for ${weaverNo}`);
+    if (expectedBankName) {
+      assert.equal(memoParts[4], expectedBankName, `Redacted CSV bankName mismatch for ${weaverNo}`);
+    }
     totalFen += amountFen;
 
-    let accruedSumFen = 0;
-    for (const pid of pkgIds) {
-      const accrueEntry = ledgerEntries.find((e) => e._id === `accrue:${pid}`);
-      assert(accrueEntry, `Missing accrue:${pid} ledger entry`);
-      const lines = Array.isArray(accrueEntry.lines) ? (accrueEntry.lines as Array<Record<string, unknown>>) : [];
-      accruedSumFen += lines
-        .filter((l) => l.accountCode === "LIAB_WEAVER_PAYABLE" && l.subAccountId === weaverId)
-        .reduce((s, l) => s + Number(l.creditFen ?? 0), 0);
-    }
-    assert.equal(accruedSumFen, amountFen, `Redacted CSV accrued ledger mismatch for ${weaverNo}`);
+    assert.equal(breakdown.totalPayableFen, amountFen, `Redacted CSV accrued ledger mismatch for ${weaverNo}`);
   }
   assert.equal(totalFen, Number(batchDoc.totalAmountFen), "Redacted CSV total != batch.totalAmountFen");
   return { rowCount: dataRows.length, totalFen };

@@ -11,6 +11,7 @@ import {
   sha256Hex,
 } from "./redaction.ts";
 import { validateP1CancelRestockArtifacts } from "./p1CancelRestockValidators.ts";
+import { validateP1ReturnResaleArtifacts } from "./p1ReturnResaleValidators.ts";
 import { validateP1ReassignArtifacts } from "./p1ReassignValidators.ts";
 import { validateP1ReworkArtifacts } from "./p1ReworkValidators.ts";
 import { SCENARIO_REGISTRY, getScenarioSpec, isScenarioId } from "./registry.ts";
@@ -182,6 +183,29 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
       assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: P1-03 financialSummary.reconcileOk must be true`);
       assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
       assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
+    } else if (receipt.scenarioId === "P1-04-return-resale") {
+      assert(receipt.steps.length >= 10, `${fileLabel}: P1-04-return-resale passed receipt requires >= 10 steps`);
+      assert(receipt.steps.every((s) => s.verdict === "passed"), `${fileLabel}: every P1-04-return-resale step must be passed`);
+      assert(receipt.redactionAudit.allowedOrderIds.length >= 3, `${fileLabel}: P1-04-return-resale requires >= 3 allowedOrderIds`);
+      assert(
+        receipt.policyAssumptions.includes("F-3:douyinReturnAdvanceBp=5000(pending-final-decision)"),
+        `${fileLabel}: P1-04-return-resale must declare F-3:douyinReturnAdvanceBp=5000(pending-final-decision) in policyAssumptions`,
+      );
+      assert(receipt.financialSummary !== null, `${fileLabel}: P1-04-return-resale passed receipt missing financialSummary`);
+      assert.equal(receipt.financialSummary.orderPaidFen, 11600, `${fileLabel}: P1-04 orderPaidFen must be 11600`);
+      assert.equal(receipt.financialSummary.yarnAccrualFen, 800, `${fileLabel}: P1-04 yarnAccrualFen must be 800`);
+      assert.equal(receipt.financialSummary.freightNetFen, 700, `${fileLabel}: P1-04 freightNetFen must be 700`);
+      assert.equal(receipt.financialSummary.craftFeeFen, 5600, `${fileLabel}: P1-04 craftFeeFen must be 5600`);
+      assert.equal(receipt.financialSummary.settledPaidFen, 5600, `${fileLabel}: P1-04 settledPaidFen must be 5600`);
+      assert.equal(receipt.financialSummary.returnedRetainedFen, 6000, `${fileLabel}: P1-04 returnedRetainedFen must be 6000`);
+      assert.equal(
+        receipt.financialSummary.ledgerTotalDebitFen,
+        receipt.financialSummary.ledgerTotalCreditFen,
+        `${fileLabel}: P1-04 financialSummary ledger debit != credit`,
+      );
+      assert.equal(receipt.financialSummary.reconcileOk, true, `${fileLabel}: P1-04 financialSummary.reconcileOk must be true`);
+      assert(receipt.validatorProof.bankNegativeControlsRejected >= 5, `${fileLabel}: expected >=5 bank negative controls rejected`);
+      assert(receipt.validatorProof.consoleProbesVerified.length >= 2, `${fileLabel}: expected >=2 verified MP console probes`);
     }
   } else {
     assert(receipt.failureClass !== null, `${fileLabel}: failed receipt must set failureClass`);
@@ -297,6 +321,20 @@ export async function verifyRunArtifacts(params: {
       checksPassed: [...checksPassed, ...p103Res.checksPassed],
       bankNegativeControlsRejected: p103Res.bankNegativeControlsRejected,
       consoleProbesVerified: p103Res.consoleProbesVerified,
+    };
+  }
+  if (outcome === "passed" && scenarioId === "P1-04-return-resale") {
+    const p104Res = validateP1ReturnResaleArtifacts({ runDir, summary });
+    return {
+      summary,
+      outcome,
+      evidenceDigests,
+      scannedFiles: redaction.scannedFiles,
+      allowedOrderIds,
+      financialSummary: p104Res.financialSummary,
+      checksPassed: [...checksPassed, ...p104Res.checksPassed],
+      bankNegativeControlsRejected: p104Res.bankNegativeControlsRejected,
+      consoleProbesVerified: p104Res.consoleProbesVerified,
     };
   }
 
