@@ -402,11 +402,29 @@ export async function runP1ReturnResaleStep10Settle(ctx: P1ReturnResalePostShipC
   `, 60_000);
   screenshots.push("18-step10-admin-settle-modal.png", "19-step10-admin-settled.png");
 
-  for (const w of [wControl, wReturn]) {
+  for (const [w, targetPkgId] of [
+    [wControl, control.packageId],
+    [wReturn, retBranch.packageId],
+  ] as const) {
     await ctx.waitMpCacheExpiry();
     mp.wireWeaver(w.openid, cloudOrigin, true);
     mp.nav("reLaunch", "/pages/income/index", ["--wait", "1"]);
-    await mp.waitForData("payableYuan", (v) => v === "0.00", { timeoutMs: 12_000, label: `${w.userId} payableYuan === 0.00` });
+    await mp.waitForData(
+      "",
+      (d) => {
+        if (!isRecord(d) || d.loading !== false || d.payableYuan !== "0.00" || d.hasBankCard !== true) return false;
+        if (d.realName !== w.realName) return false;
+        const entries = Array.isArray(d.entries) ? d.entries.filter(isRecord) : [];
+        const hit = entries.find((e) => e.packageId === targetPkgId);
+        return Boolean(
+          hit &&
+            hit.craftYuanShort === "28" &&
+            hit.subText === "已打款到你的收款储蓄卡" &&
+            hit.valClass === "c-ok",
+        );
+      },
+      { timeoutMs: 12_000, label: `${w.userId} paid entry ${targetPkgId} settled` },
+    );
   }
   mp.shotMp("20-step10-mp-paid-zero.jpg");
 

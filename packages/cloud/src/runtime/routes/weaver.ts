@@ -136,7 +136,7 @@ export const routes = defineRoutes({
       user: sanitizeWeaverUserForDashboard(u), defaultAddress: defaultAddress ?? null,
       funnel: projectDashFunnel(raw.funnel),
       account: pick(raw.account, "payableBalanceFen pendingConfirmFen monthEarnedFen"),
-      incomeEntries: pickList(raw.incomeEntries, "packageId title qty craftFeeFen status signedAt settleEligibleAt updatedAt"),
+      incomeEntries: pickList(raw.incomeEntries, "packageId title qty craftFeeFen paidCraftFeeFen returnPayoutStage status signedAt settleEligibleAt updatedAt"),
       starterKit: pickOrNull(raw.starterKit, "status trackingNo carrier shippedAt receivedAt"),
       yarnSummary: { redeemableSkeins: raw.yarnSummary.redeemableSkeins, minShipSkeins: raw.yarnSummary.minShipSkeins, savedYarnDraft: pickNumRecord(raw.yarnSummary.savedYarnDraft) },
       baseYarns: raw.baseYarns.map(projectYarn), packages: raw.packages.map(projectDashPkg), yarnClaims: raw.yarnClaims.map(projectYarnClaim),

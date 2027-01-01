@@ -127,8 +127,11 @@ export interface WeaverDashboardFunnelView {
   cooldownUntil?: number; canReapply: boolean;
 }
 
+export type WeaverReturnPayoutStage = "advance_unpaid" | "resale_unpaid" | "partial_paid" | "settled";
+
 export interface WeaverIncomeEntryView {
   packageId: string; title: string; qty: number; craftFeeFen: Fen; status: OrderPackageStatus;
+  paidCraftFeeFen?: Fen; returnPayoutStage?: WeaverReturnPayoutStage;
   signedAt?: number; settleEligibleAt?: number; updatedAt: number;
 }
 
