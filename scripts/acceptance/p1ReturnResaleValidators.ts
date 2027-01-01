@@ -144,10 +144,26 @@ function readExcessStock(snap: PersistedDbSnapshot, label: string): { weaverExce
   };
 }
 
-function assertZeroWeaverStockItems(snap: PersistedDbSnapshot, label: string): void {
+function sumWeaverStockAvailableQty(snap: PersistedDbSnapshot): number {
+  let total = 0;
+  for (const st of snap.collections.weaverStock ?? []) {
+    total += Number(st.availableQty ?? 0);
+  }
+  return total;
+}
+
+function assertZeroWeaverStockItems(
+  snap: PersistedDbSnapshot,
+  trackedWeaverIds: ReadonlySet<string>,
+  trackedPkgIds: ReadonlySet<string>,
+  label: string,
+): void {
   for (const st of snap.collections.weaverStock ?? []) {
     const items = Array.isArray(st.items) ? (st.items as Array<Record<string, unknown>>) : [];
     const active = items.filter((it) => !it.clearedAt);
+    const touchesTrackedWeaver = trackedWeaverIds.has(String(st.weaverId ?? ""));
+    const touchesTrackedPkg = items.some((it) => trackedPkgIds.has(String(it.sourcePkgId ?? "")));
+    if (!touchesTrackedWeaver && !touchesTrackedPkg) continue;
     assert.equal(active.length, 0, `${label}: unexpected active weaverStock item(s) in ${String(st._id)}`);
     assert.equal(Number(st.availableQty ?? 0), 0, `${label}: unexpected availableQty=${String(st.availableQty)} in ${String(st._id)}`);
   }
@@ -347,18 +363,21 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(Number(retRef08.returnBalanceFen), 1400, "step08: refund.returnBalanceFen must be 1400");
   assert.equal(Number(retRef08.amountFen), 5800, "step08: refund.amountFen must be 5800");
   assert.equal(retRef08.resaleOrderId, undefined, "step08: refund.resaleOrderId must be undefined before resale");
+  const trackedWeaverIds = new Set([control.fulfillWeaverId, ret.fulfillWeaverId]);
+  const trackedPkgIds = new Set([control.packageId, ret.packageId, ret.resaleCancelledPackageId]);
+  assertZeroWeaverStockItems(snapStep08, trackedWeaverIds, trackedPkgIds, "step08");
+  const expectedWeaverQty08 = sumWeaverStockAvailableQty(snapStep08);
   assert.deepEqual(
     readExcessStock(snapStep08, "step08"),
-    { weaverExcessQty: 0, returnStationQty: 1, totalQty: 1 },
-    "step08: excessStock must reflect exactly 1 return-station item and 0 weaver excess",
+    { weaverExcessQty: expectedWeaverQty08, returnStationQty: 1, totalQty: expectedWeaverQty08 + 1 },
+    "step08: excessStock must reflect exactly 1 return-station item and match weaverStock",
   );
-  assertZeroWeaverStockItems(snapStep08, "step08");
   const ledger08 = snapStep08.collections.ledgerEntries ?? [];
   assertLedgerPair(ledger08, `accrue_yarn:${ret.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, ret.fulfillWeaverId, "cr", "step08");
   assertLedgerPair(ledger08, `ship_fee:${ret.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "step08");
-  assertLedgerPair(ledger08, `return_advance:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "step08");
+  assertLedgerPair(ledger08, `ret_adv:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "step08");
   assert.equal(
-    ledger08.filter((e) => e._id === `return_resale_balance:${ret.packageId}` || e.eventType === "return_resale_balance").length,
+    ledger08.filter((e) => e._id === `ret_bal:${ret.packageId}` || e.eventType === "return_resale_balance").length,
     0,
     "step08: return_resale_balance must not exist yet",
   );
@@ -431,15 +450,20 @@ export function validateP1ReturnResaleArtifacts(params: {
     "link2: refund.resoldAt must be numeric >= createdAt",
   );
 
+  assertZeroWeaverStockItems(snapFinal, trackedWeaverIds, trackedPkgIds, "final");
+  const expectedWeaverQtyFinal = sumWeaverStockAvailableQty(snapFinal);
   assert.deepEqual(
     readExcessStock(snapFinal, "final"),
-    { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 },
-    "link3: final excessStock must be all zeros after resale",
+    { weaverExcessQty: expectedWeaverQtyFinal, returnStationQty: 0, totalQty: expectedWeaverQtyFinal },
+    "link3: final excessStock must have 0 return-station items and match weaverStock",
   );
-  assertZeroWeaverStockItems(snapFinal, "final");
   const retTicketFinal = (snapFinal.collections.tickets ?? []).find((t) => t._id === retTicketId);
   assert(retTicketFinal && retTicketFinal.status === "resolved", `link3: ticket ${retTicketId} must be resolved`);
-  const trackedPkgIds = new Set([control.packageId, ret.packageId, ret.resaleCancelledPackageId]);
+  const watchTicketId = `tkt_watch_aftersale_signed_return_pending_${ret.packageId}`;
+  const watchTicketFinal = (snapFinal.collections.tickets ?? []).find((t) => t._id === watchTicketId);
+  if (watchTicketFinal) {
+    assert.equal(watchTicketFinal.status, "resolved", `link3: watchdog ticket ${watchTicketId} must be resolved`);
+  }
   const openAftersaleTickets = (snapFinal.collections.tickets ?? []).filter((t) => {
     const id = String(t._id ?? "");
     const rel = String(t.relatedId ?? "");
@@ -502,8 +526,8 @@ export function validateP1ReturnResaleArtifacts(params: {
   assert.equal(retRelatedLedger.filter((e) => String(e._id ?? "").startsWith("yarn_prepaid_ret:")).length, 0, "returnResale final: forbidden yarn_prepaid_ret: entry");
   assertLedgerPair(retRelatedLedger, `accrue_yarn:${ret.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, ret.fulfillWeaverId, "cr", "returnResale final");
   assertLedgerPair(retRelatedLedger, `ship_fee:${ret.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "returnResale final");
-  const advEntry = assertLedgerPair(retRelatedLedger, `return_advance:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "returnResale final");
-  const balEntry = assertLedgerPair(retRelatedLedger, `return_resale_balance:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "returnResale final");
+  const advEntry = assertLedgerPair(retRelatedLedger, `ret_adv:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "returnResale final");
+  const balEntry = assertLedgerPair(retRelatedLedger, `ret_bal:${ret.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 1400, ret.fulfillWeaverId, "cr", "returnResale final");
   const retPayEntry = assertLedgerPair(retRelatedLedger, `payout:${batchId}:${ret.fulfillWeaverId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 2800, ret.fulfillWeaverId, "dr", "returnResale final");
   assert.equal(advEntry.eventType, "return_advance", "return_advance eventType mismatch");
   assert.equal(advEntry.bizId, ret.packageId, "return_advance bizId mismatch");

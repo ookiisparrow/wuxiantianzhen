@@ -160,14 +160,14 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
             ],
           },
           {
-            _id: "return_advance:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", createdAt: stationMs,
+            _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", createdAt: stationMs,
             lines: [
               { accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 },
               { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" },
             ],
           },
           {
-            _id: "return_resale_balance:pkg_r", eventType: "return_resale_balance", bizId: "pkg_r", payeeId: "usr_r", createdAt: resaleMs,
+            _id: "ret_bal:pkg_r", eventType: "return_resale_balance", bizId: "pkg_r", payeeId: "usr_r", createdAt: resaleMs,
             lines: [
               { accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 },
               { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" },
@@ -232,7 +232,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
         ledgerEntries: [
           { _id: "accrue_yarn:pkg_r", eventType: "yarn_accrue_ship", bizId: "pkg_r", lines: [{ accountCode: "EXP_MATERIAL_COST", debitFen: 400, creditFen: 0 }, { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 400, subAccountId: "usr_r" }] },
           { _id: "ship_fee:pkg_r", eventType: "ship_fee", bizId: "pkg_r", lines: [{ accountCode: "EXP_SHIPPING_PLATFORM", debitFen: 350, creditFen: 0 }, { accountCode: "ASSET_DOUYIN_AR", debitFen: 0, creditFen: 350 }] },
-          { _id: "return_advance:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] },
+          { _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] },
         ],
       },
     });
@@ -327,12 +327,14 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["non-default F-3 douyinReturnAdvanceBp=6000", { db: (db) => { db.collections.config.push({ _id: "settlementPolicy", value: { douyinReturnAdvanceBp: 6000 } }); } }, /F-3 default violation/],
       ["wrong 50% advance 1500/1300", { db: (db) => { db.collections.refunds[0].returnAdvanceFen = 1500; db.collections.refunds[0].returnBalanceFen = 1300; } }, /returnAdvanceFen must be 1400/],
       ["extra accrue:pkg_r on returned package", { db: (db) => { db.collections.ledgerEntries.push({ _id: "accrue:pkg_r", eventType: "pkg_accrue", bizId: "pkg_r", createdAt: d7Ms, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_r" }] }); } }, /expected exactly 5 ledger entries/],
-      ["missing return_resale_balance:pkg_r while resold", { db: (db) => { db.collections.ledgerEntries = db.collections.ledgerEntries.filter((e) => e._id !== "return_resale_balance:pkg_r"); } }, /expected exactly 5 ledger entries/],
+      ["missing ret_bal:pkg_r while resold", { db: (db) => { db.collections.ledgerEntries = db.collections.ledgerEntries.filter((e) => e._id !== "ret_bal:pkg_r"); } }, /expected exactly 5 ledger entries/],
       ["double yarn_accrue_ship on returned package", { db: (db) => { db.collections.ledgerEntries.push({ _id: "accrue_yarn:pkg_r:dup", eventType: "yarn_accrue_ship", bizId: "pkg_r", createdAt: pickedUpMs + 1, lines: [{ accountCode: "EXP_MATERIAL_COST", debitFen: 400, creditFen: 0 }, { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 400, subAccountId: "usr_r" }] }); } }, /expected exactly 5 ledger entries/],
       ["returned package restocked into weaverStock", { db: (db) => { db.collections.weaverStock.push({ _id: "stock_usr_r_TZ-SASA-01", weaverId: "usr_r", skuCode: "TZ-SASA-01", availableQty: 1, items: [{ sourcePkgId: "pkg_r" }] }); } }, /unexpected active weaverStock/],
       ["step07 D+7 freeze broken (settled_ready)", { s07: (s) => { s.collections.orderPackages[1].status = "settled_ready"; } }, /must stay signed while frozen/],
       ["step08 excessStock.returnStationQty != 1", { s08: (s) => { s.collections.config[0].value.excessStock.returnStationQty = 0; } }, /excessStock must reflect exactly 1/],
-      ["final excessStock.returnStationQty != 0", { db: (db) => { db.collections.config[0].value.excessStock.returnStationQty = 1; } }, /final excessStock must be all zeros/],
+      ["final excessStock.returnStationQty != 0", { db: (db) => { db.collections.config[0].value.excessStock.returnStationQty = 1; } }, /final excessStock must have 0 return-station items/],
+      ["step08 excessStock.weaverExcessQty mismatch", { s08: (s) => { s.collections.weaverStock.push({ _id: "stock_seed_1", weaverId: "usr_seed", skuCode: "TZ-SASA-01", availableQty: 3, items: [{ sourcePkgId: "pkg_seed" }] }); } }, /excessStock must reflect exactly 1 return-station item and match weaverStock/],
+      ["open watchdog ticket in final", { db: (db) => { db.collections.tickets.push({ _id: "tkt_watch_aftersale_signed_return_pending_pkg_r", relatedId: "pkg_r", status: "open" }); } }, /watchdog ticket tkt_watch_aftersale_signed_return_pending_pkg_r must be resolved/],
       ["broken link1/2 refund.orderId mismatch", { db: (db) => { db.collections.refunds[0].orderId = "ord_c"; } }, /refund\.orderId mismatch/],
       ["broken link2/4 refund.resaleOrderId equals original", { db: (db) => { db.collections.refunds[0].resaleOrderId = extRet; } }, /refund\.resaleOrderId must equal resaleExternalOrderId/],
       ["broken link4a missing resale_dedup indexPurpose", { db: (db) => { db.collections.externalOrderIndex[2].indexPurpose = "fulfillment"; } }, /indexPurpose must be resale_dedup/],
@@ -353,8 +355,8 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["resale dup pkg carrying bagQrCode", { db: (db) => { db.collections.orderPackages[3].bagQrCode = "BAG-FAKE"; } }, /must have no bagQrCode/],
       ["returnTrackingNo equals outbound trackingNo", { db: (db) => { db.collections.orderPackages[2].aftersaleReturnTrackingNo = "YD302"; }, s07: (s) => { s.collections.orderPackages[1].aftersaleReturnTrackingNo = "YD302"; }, s08: (s) => { s.collections.orderPackages[0].aftersaleReturnTrackingNo = "YD302"; }, sum: (s) => { s.branches.returnResaleBranch.returnTrackingNo = "YD302"; } }, /returnTrackingNo distinct/],
       ["redacted CSV wrong memo period and description", { csv: (c) => c.replace(`ZJ26802-202701上·无限天真委托加工费·${batchId}·共1包`, `ZJ26802-WRONG·伪造描述·${batchId}·共1包`) }, /memo prefix mismatch/],
-      ["step07 frozen package with premature return_advance", { s07: (s) => { s.collections.ledgerEntries.push({ _id: "return_advance:pkg_r", eventType: "return_advance", bizId: "pkg_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] }); } }, /0 craft\/return accrual entries/],
-      ["step08 premature alt return_resale_balance", { s08: (s) => { s.collections.ledgerEntries.push({ _id: "return_resale_balance:pkg_r:alt", eventType: "return_resale_balance", bizId: "pkg_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] }); } }, /return_resale_balance must not exist yet/],
+      ["step07 frozen package with premature ret_adv", { s07: (s) => { s.collections.ledgerEntries.push({ _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] }); } }, /0 craft\/return accrual entries/],
+      ["step08 premature alt ret_bal", { s08: (s) => { s.collections.ledgerEntries.push({ _id: "ret_bal:pkg_r:alt", eventType: "return_resale_balance", bizId: "pkg_r", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] }); } }, /return_resale_balance must not exist yet/],
       ["payout ledger wrong settlementBatchId", { db: (db) => { const p = db.collections.ledgerEntries.find((e) => e._id === `payout:${batchId}:usr_r`); if (p) p.settlementBatchId = "batch_WRONG"; } }, /settlementBatchId mismatch/],
       ["resoldAt after batch paidAt", { db: (db) => { db.collections.refunds[0].resoldAt = batchPaidAt + 86_400_000; } }, /resoldAt must be <= batch\.paidAt/],
       ["final refund metadata mutated", { db: (db) => { db.collections.refunds[0].status = "rejected"; } }, /refund\.status mismatch/],
@@ -366,6 +368,20 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       if (mut.sum) mut.sum(sum);
       assert.throws(() => validateP1ReturnResaleArtifacts({ runDir: tmpRun, summary: sum }), pattern, `Expected mutation "${label}" to fail`);
     }
+
+    writeFixture({
+      s08: (s) => {
+        s.collections.weaverStock.push({ _id: "stock_seed_1", weaverId: "usr_w_live_01", skuCode: "TZ-SASA-01", availableQty: 3, items: [{ sourcePkgId: "pkg_ready_seed_01" }] });
+        s.collections.config[0].value.excessStock = { weaverExcessQty: 3, returnStationQty: 1, totalQty: 4 };
+      },
+      db: (db) => {
+        db.collections.weaverStock.push({ _id: "stock_seed_1", weaverId: "usr_w_live_01", skuCode: "TZ-SASA-01", availableQty: 3, items: [{ sourcePkgId: "pkg_ready_seed_01" }] });
+        db.collections.config[0].value.excessStock = { weaverExcessQty: 3, returnStationQty: 0, totalQty: 3 };
+        db.collections.tickets.push({ _id: "tkt_watch_aftersale_signed_return_pending_pkg_r", relatedId: "pkg_r", status: "resolved" });
+      },
+    });
+    const seedOkRes = validateP1ReturnResaleArtifacts({ runDir: tmpRun, summary: makeBaseSummary() });
+    assert.equal(seedOkRes.financialSummary.settledPaidFen, 5600);
   } finally {
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }

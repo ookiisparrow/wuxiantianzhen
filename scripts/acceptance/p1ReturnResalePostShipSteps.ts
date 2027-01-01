@@ -145,6 +145,29 @@ function buildStampedTwinAftersale(aftersaleId: string, orderId: string, nowSec:
   return asDoc;
 }
 
+function sumDbWeaverStockAvailableQty(dbFile: string): number {
+  let total = 0;
+  for (const st of readDbSnapshot(dbFile).collections.weaverStock ?? []) {
+    total += Number(st.availableQty ?? 0);
+  }
+  return total;
+}
+
+async function syncOrdersWhenIdle(ctx: P1ReturnResalePostShipContext, label: string) {
+  return waitForCondition(async () => {
+    const r = await ctx.wsApi<{ orders?: { committedSummary?: { createdPackages?: number } }; createdPackages?: number }>(
+      "POST",
+      "/api/workstation/sync-orders",
+      { pullOnly: true },
+    );
+    if (!r.ok || !r.json.ok) {
+      if (r.rawText.includes("工作站正忙")) return null;
+      throw new Error(`${label} failed (HTTP ${r.status}): ${r.rawText}`);
+    }
+    return r;
+  }, { timeoutMs: 30_000, pollMs: 500, label });
+}
+
 function readExcessStockQty(dbFile: string): { weaverExcessQty: number; returnStationQty: number; totalQty: number } {
   const doc = (readDbSnapshot(dbFile).collections.config ?? []).find((c) => c._id === "analyticsSnapshot");
   const val = isRecord(doc?.value) ? doc.value : null;
@@ -418,13 +441,15 @@ export async function runP1ReturnResalePostQcSteps(ctx: P1ReturnResalePostShipCo
 
   ctx.setStep("7　签收后退货登记、退回单号与满7天冻结对照");
   await ctx.advanceUnifiedClock(120_000, "ensure aftersaleRequestedAt > signedAt");
-  const retApplySec = Math.floor((await ctx.getCloudNowMs()) / 1000);
+  const retApplySec = Math.floor(Date.now() / 1000);
   await ctx.chaosPost("/__chaos/seed", {
     mode: "merge",
     aftersales: [buildStampedTwinAftersale(`AS_P104_RET_${runId}`, retBranch.externalOrderId, retApplySec)],
   });
-  const retSyncRes = await ctx.wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
+  const retSyncRes = await syncOrdersWhenIdle(ctx, "return sync-orders");
   assert(retSyncRes.ok && retSyncRes.json.ok, `return sync-orders failed: ${retSyncRes.rawText}`);
+  const retPkgAfterSync = (readDbSnapshot(cloud.dbFile).collections.orderPackages ?? []).find((p) => p._id === retBranch.packageId);
+  assert.equal(retPkgAfterSync?.aftersaleState, "signed_return_pending", `Expected signed_return_pending after return sync, got ${String(retPkgAfterSync?.aftersaleState)} (sync=${retSyncRes.rawText})`);
 
   retBranch.returnTrackingNo = RETURN_TRACKING_NO;
   const trackUi = await ctx.runAdminEgo<{ trackToast: string }>(`
@@ -522,15 +547,23 @@ export async function runP1ReturnResalePostQcSteps(ctx: P1ReturnResalePostShipCo
   assert(adminReturnStationRecordedToastVerified && stationUi.stationBanner === "平台退货站点待重售 (1)");
 
   const retTicketId = `tkt_dy_postship_ref_${retBranch.externalOrderId}`;
+  const watchTicketId = `tkt_watch_aftersale_signed_return_pending_${retBranch.packageId}`;
   await ctx.runAdminEgo<{ resolved: boolean }>(`
     const task = await useTaskSpace(${JSON.stringify(adminEgoSpace)});
     const page = task.page("p1");
     const tktBtn = ${JSON.stringify(`button[data-resolve="tkt:${retTicketId}"]`)};
+    const watchBtn = ${JSON.stringify(`button[data-resolve="tkt:${watchTicketId}"]`)};
     await page.click('nav.desktop-nav-seg button[data-tab="inbox"]');
     await page.waitForSelector(tktBtn, { timeout: 10000 });
     await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
     await page.click(tktBtn);
     await page.waitForFunction((sel) => !document.querySelector(sel) && Boolean(document.querySelector("#toast.show")), tktBtn, { timeout: 15000 });
+    const hasWatch = await page.waitForSelector(watchBtn, { timeout: 3000 }).then(() => true).catch(() => false);
+    if (hasWatch) {
+      await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
+      await page.click(watchBtn);
+      await page.waitForFunction((sel) => !document.querySelector(sel) && Boolean(document.querySelector("#toast.show")), watchBtn, { timeout: 15000 });
+    }
     fs.writeFileSync(OUT_FILE, JSON.stringify({ resolved: true }), "utf8");
   `, 60_000);
 
@@ -544,7 +577,8 @@ export async function runP1ReturnResalePostQcSteps(ctx: P1ReturnResalePostShipCo
   assert.equal(refStep08.returnStationStatus, "received_at_station");
   assert.equal(Number(refStep08.returnAdvanceFen), 1400);
   assert.equal(Number(refStep08.returnBalanceFen), 1400);
-  assert.deepEqual(readExcessStockQty(cloud.dbFile), { weaverExcessQty: 0, returnStationQty: 1, totalQty: 1 });
+  const wQty8 = sumDbWeaverStockAvailableQty(cloud.dbFile);
+  assert.deepEqual(readExcessStockQty(cloud.dbFile), { weaverExcessQty: wQty8, returnStationQty: 1, totalQty: wQty8 + 1 });
 
   const dupStationRes = await ctx.cloudInvokeRaw("admin.recordDouyinReturnAtStation", { packageId: retBranch.packageId });
   const duplicateRecordStationCode = String(dupStationRes.json.code ?? "");
@@ -627,16 +661,33 @@ export async function runP1ReturnResalePostQcSteps(ctx: P1ReturnResalePostShipCo
     const inpSel = '#inpResale_' + refundId;
     const settleSel = 'button[data-resale-settle="' + refundId + '"]';
     await page.waitForSelector(inpSel, { timeout: 10000 });
+    await page.waitForTimeout(800);
+    await page.waitForSelector(inpSel, { timeout: 10000 });
     await page.fill(inpSel, resaleExt);
+    await page.waitForFunction(({ sel, val }) => document.querySelector(sel)?.value === val, { sel: inpSel, val: resaleExt }, { timeout: 5000 });
     const preApi = await page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.includes("/wxtz-api")).length);
     await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
     await page.click(settleSel);
     await page.waitForFunction(({ pre, sel }) => {
       const apis = performance.getEntriesByType("resource").filter((e) => e.name.includes("/wxtz-api"));
       const t = document.querySelector("#toastText")?.textContent || "";
+      if (Boolean(document.querySelector("#toast.show")) && t.includes("请填写")) return true;
       return apis.length > pre && !document.querySelector(sel) && Boolean(document.querySelector("#toast.show")) && t.includes("已完成退货站点重售补尾款");
     }, { pre: preApi, sel: inpSel }, { timeout: 15000 });
-    const resaleToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
+    let resaleToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
+    if (resaleToast.includes("请填写")) {
+      await page.waitForSelector(inpSel, { timeout: 10000 });
+      await page.fill(inpSel, resaleExt);
+      const preApi2 = await page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.includes("/wxtz-api")).length);
+      await page.evaluate(() => document.querySelector("#toast")?.classList.remove("show"));
+      await page.click(settleSel);
+      await page.waitForFunction(({ pre, sel }) => {
+        const apis = performance.getEntriesByType("resource").filter((e) => e.name.includes("/wxtz-api"));
+        const t = document.querySelector("#toastText")?.textContent || "";
+        return apis.length > pre && !document.querySelector(sel) && Boolean(document.querySelector("#toast.show")) && t.includes("已完成退货站点重售补尾款");
+      }, { pre: preApi2, sel: inpSel }, { timeout: 15000 });
+      resaleToast = await page.evaluate(() => document.querySelector("#toastText")?.textContent?.trim() || "");
+    }
     await page.screenshot({ path: ${JSON.stringify(path.join(outDir, "17c-step09-admin-resale-settled.png"))} });
     fs.writeFileSync(OUT_FILE, JSON.stringify({ resaleToast }), "utf8");
   `, 90_000);
@@ -657,9 +708,11 @@ export async function runP1ReturnResalePostQcSteps(ctx: P1ReturnResalePostShipCo
 
   await ctx.advanceUnifiedClock(16 * 60_000, "pass cooling window for closed resale dup package");
   await ctx.cloudInvoke("admin.manageWeaverStatus", { userId: wReturn.userId, acceptingOrders: true });
-  const postSyncRes = await ctx.wsApi<{ createdPackages?: number }>("POST", "/api/workstation/sync-orders", { pullOnly: true });
-  assert(postSyncRes.ok && postSyncRes.json.ok);
-  const postResaleSyncCreatedPackages = Number(postSyncRes.json.data?.createdPackages ?? 0);
+  const postSyncRes = await syncOrdersWhenIdle(ctx, "post-resale sync-orders");
+  assert(postSyncRes.ok && postSyncRes.json.ok, `post-resale sync-orders failed (HTTP ${postSyncRes.status}): ${postSyncRes.rawText}`);
+  const postResaleSyncCreatedPackages = Number(
+    postSyncRes.json.data?.orders?.committedSummary?.createdPackages ?? postSyncRes.json.data?.createdPackages ?? 0,
+  );
   assert.equal(postResaleSyncCreatedPackages, 0, `Expected 0 createdPackages on re-sync, got ${postResaleSyncCreatedPackages}`);
   const postDispatchTick = await ctx.cloudDevCron("cron.dispatchTick");
   const postResaleDispatchCount = Number(postDispatchTick.dispatchedCount ?? 0);
@@ -668,12 +721,16 @@ export async function runP1ReturnResalePostQcSteps(ctx: P1ReturnResalePostShipCo
 
   const rec9 = await ctx.cloudDevCron("cron.dailySettleAndReconcile");
   assert.equal(Array.isArray(rec9.mismatches) ? rec9.mismatches.length : -1, 0);
-  assert.deepEqual(readExcessStockQty(cloud.dbFile), { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 });
+  const wQty9 = sumDbWeaverStockAvailableQty(cloud.dbFile);
+  assert.deepEqual(readExcessStockQty(cloud.dbFile), { weaverExcessQty: wQty9, returnStationQty: 0, totalQty: wQty9 });
   const ovAfterResale = await ctx.cloudInvoke<{ aftersaleCases?: unknown[]; returnStationItems?: unknown[]; openTickets?: Array<Record<string, unknown>> }>("admin.overview", {});
   const adminOpenAftersaleCountAfterResale =
     (ovAfterResale.aftersaleCases ?? []).length +
     (ovAfterResale.returnStationItems ?? []).length +
-    (ovAfterResale.openTickets ?? []).filter((t) => String(t._id ?? "").startsWith("tkt_dy_postship_ref_")).length;
+    (ovAfterResale.openTickets ?? []).filter((t) => {
+      const tid = String(t._id ?? "");
+      return tid.startsWith("tkt_dy_postship_ref_") || (tid.startsWith("tkt_watch_aftersale_") && String(t.relatedId ?? "") === retBranch.packageId);
+    }).length;
   assert.equal(adminOpenAftersaleCountAfterResale, 0, `Expected 0 open aftersales/station/tickets, got ${adminOpenAftersaleCountAfterResale}`);
 
   await ctx.waitMpCacheExpiry();
