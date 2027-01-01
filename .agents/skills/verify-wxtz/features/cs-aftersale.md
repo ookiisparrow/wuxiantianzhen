@@ -22,4 +22,4 @@ Verifies the secondary `cs` workspace (`data-tab="cs"`): weaver/buyer ticket rep
 
 - `cs` is a secondary view (not in the 3-tab primary top-nav); reach it through action links, `#cfgHealthCard`, or URL param `?t=cs` (`switchTab` is an ESM export, not on `window`; `csViewMode` always initializes to `"tickets"`).
 - Baseline seed has `0` after-sale cases and `0` refunds (`tkt_seed_01` is already `resolved`; use `tkt_seed_02` for reply tests).
-- Return-station resale completion (`admin.completeReturnStationResale`) and courier claim recovery (`admin.recordCourierClaimRecovery`) execute in `settings` -> `data-settings-sec="money"`.
+- Return-station resale completion (`admin.completeReturnStationResale`) and courier claim recovery (`admin.recordCourierClaimRecovery`) execute in `settings` -> `data-settings-sec="money"`. When `resaleOrderId` matches an existing imported Douyin order (single or merged pre-dispatch package), `completeReturnStationResale` enforces exact SKU and quantity parity against the returned physical goods inside the transaction and fails closed with `VALIDATION_ERROR` on mismatch without closing the pending order or posting balance craft fees.

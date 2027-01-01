@@ -39,15 +39,15 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
           },
         ],
         orders: [
-          { _id: "ord_c", externalOrderId: extCtrl, totalPaidFen: 5800, status: "fulfilled", createdAt: baseMs, paidAt: baseMs },
-          { _id: "ord_r", externalOrderId: extRet, totalPaidFen: 5800, status: "refunded", createdAt: baseMs, paidAt: baseMs },
-          { _id: "ord_rs", externalOrderId: extResale, totalPaidFen: 5800, status: "fulfilled", createdAt: resaleMs - 10_000, paidAt: resaleMs - 10_000 },
+          { _id: "ord_c", externalOrderId: extCtrl, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "fulfilled", createdAt: baseMs, paidAt: baseMs },
+          { _id: "ord_r", externalOrderId: extRet, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "refunded", createdAt: baseMs, paidAt: baseMs },
+          { _id: "ord_rs", externalOrderId: extResale, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "fulfilled", createdAt: resaleMs - 10_000, paidAt: resaleMs - 10_000 },
         ],
         orderPackages: [
           { _id: "pkg_seed", status: "settled_ready", assignedWeaverId: "usr_w_live_01" },
-          { _id: "pkg_c", orderIds: ["ord_c"], externalOrderIds: [extCtrl], status: "settled", assignedWeaverId: "usr_c", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, settledBatchId: batchId },
-          { _id: "pkg_r", orderIds: ["ord_r"], externalOrderIds: [extRet], status: "returned", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001", assignedWeaverId: "usr_r", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000 },
-          { _id: "pkg_rs", orderIds: ["ord_rs"], externalOrderIds: [extResale], status: "cancelled_full", aftersaleState: "resolved", aftersaleNote: `该订单 ${extResale} 已由平台退货站点重售履约（退货单 ref_ord_r_1）` },
+          { _id: "pkg_c", orderIds: ["ord_c"], externalOrderIds: [extCtrl], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "settled", assignedWeaverId: "usr_c", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, settledBatchId: batchId },
+          { _id: "pkg_r", orderIds: ["ord_r"], externalOrderIds: [extRet], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "returned", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001", assignedWeaverId: "usr_r", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000 },
+          { _id: "pkg_rs", orderIds: ["ord_rs"], externalOrderIds: [extResale], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "cancelled_full", aftersaleState: "resolved", aftersaleNote: `该订单 ${extResale} 已由平台退货站点重售履约（退货单 ref_ord_r_1）` },
         ],
         externalOrderIndex: [
           { _id: `douyin_online:${extCtrl}`, orderId: "ord_c", packageId: "pkg_c", indexPurpose: "fulfillment" },
@@ -223,8 +223,8 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
     const makeBaseStep08 = () => ({
       collections: {
         config: [{ _id: "analyticsSnapshot", value: { excessStock: { weaverExcessQty: 0, returnStationQty: 1, totalQty: 1 } } }],
-        orders: [{ _id: "ord_r", status: "refunded", totalPaidFen: 5800 }],
-        orderPackages: [{ _id: "pkg_r", status: "returned", assignedWeaverId: "usr_r", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001" }],
+        orders: [{ _id: "ord_r", skuCode: "TZ-SASA-01", qty: 1, status: "refunded", totalPaidFen: 5800 }],
+        orderPackages: [{ _id: "pkg_r", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "returned", assignedWeaverId: "usr_r", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001" }],
         refunds: [{
           _id: "ref_ord_r_1", orderId: "ord_r", packageId: "pkg_r", channel: "douyin_online", trigger: "buyer_return_7d",
           weaverCraftPolicy: "keep_paid", status: "succeeded", amountFen: 5800, returnStationStatus: "received_at_station",
@@ -400,6 +400,10 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["twin extra online booking for resale order", { chaos: (c) => { c.submittedOnlinePosts.push({ ts: baseMs + 900, carrierCode: "yunda", orderIds: [extResale], trackingNos: ["YT_EXTRA_RESALE"] }); } }, /expected exactly 2 submittedOnlinePosts/],
       ["twin missing outbound booking for return order", { chaos: (c) => { c.submittedOnlinePosts = c.submittedOnlinePosts.slice(0, 1); } }, /expected exactly 2 submittedOnlinePosts/],
       ["twin non-empty cancelledTrackingNos", { chaos: (c) => { c.cancelledTrackingNos = ["YD302"]; } }, /expected 0 cancelledTrackingNos/],
+      ["resale order and cancelled package wrong SKU TZ-PAPA-01", { db: (db) => { db.collections.orders[2].skuCode = "TZ-PAPA-01"; db.collections.orderPackages[3].itemsSnapshot[0].skuCode = "TZ-PAPA-01"; } }, /resale order skuCode mismatch/],
+      ["resale order and cancelled package wrong qty 2", { db: (db) => { db.collections.orders[2].qty = 2; db.collections.orderPackages[3].itemsSnapshot[0].qty = 2; } }, /resale order qty mismatch/],
+      ["resale cancelled package snapshot wrong SKU only", { db: (db) => { db.collections.orderPackages[3].itemsSnapshot[0].skuCode = "TZ-PAPA-01"; } }, /resale dup package skuCode mismatch/],
+      ["resale cancelled package snapshot wrong qty only", { db: (db) => { db.collections.orderPackages[3].itemsSnapshot[0].qty = 2; } }, /resale dup package qty mismatch/],
     ];
 
     for (const [label, mut, pattern] of mutations) {

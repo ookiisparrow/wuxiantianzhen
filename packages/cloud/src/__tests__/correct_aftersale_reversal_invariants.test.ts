@@ -193,12 +193,13 @@ test("#76: completeReturnStationResale pre-dispatch detachment, aftersale normal
   const w = mkWeaver("usr_w_76", { weaverNo: "ZJ26761", pool: "live", doudianAddrSyncState: "synced" });
   await h.db.put(COLLECTIONS.USERS, w);
 
-  async function seedReturnedStationRefund(tag: string) {
+  async function seedReturnedStationRefund(tag: string, itemsSnapshot?: OrderPackageDoc["itemsSnapshot"]) {
     const pid = `pkg_76_ret_${tag}`;
     await putMany(h.db, [
       [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
         channel: "douyin_online", poolTarget: "live", orderIds: [`ord_76_r_${tag}`], externalOrderIds: [`DY_76_ORIG_${tag}`],
         assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+        ...(itemsSnapshot ? { itemsSnapshot } : {}),
       })],
       [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "in_transit", trackingNo: `ZT_76_${tag}` })],
     ]);
@@ -295,13 +296,13 @@ test("#76: completeReturnStationResale pre-dispatch detachment, aftersale normal
   });
 
   await t.test("multi-SKU detachment releases order-level reservedStockDocId and clears stale package stock pointers", async () => {
-    const retStk1 = await seedReturnedStationRefund("stk1");
-    const retStk2 = await seedReturnedStationRefund("stk2");
     const stkAId = weaverStockId(w._id, "TZ-SASA-01");
     const stkBId = weaverStockId(w._id, "TZ-SASA-02");
     const itemA = { ...mkPkg("ts1").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1, saleType: "ready_stock" as const };
     const itemB = { ...mkPkg("ts2").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-02"), qty: 1, saleType: "ready_stock" as const };
     const itemC = { ...mkPkg("ts3").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1, saleType: "made_to_order" as const };
+    const retStk1 = await seedReturnedStationRefund("stk1", [itemB]);
+    const retStk2 = await seedReturnedStationRefund("stk2", [itemA]);
 
     const ordA = mkOrder("ord_76_sa", { channel: "douyin_online", externalOrderId: "DY_76_SA", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5800), reservedStockDocId: stkAId });
     const ordB = mkOrder("ord_76_sb", { channel: "douyin_online", externalOrderId: "DY_76_SB", skuCode: "TZ-SASA-02", qty: 1, status: "paid", totalPaidFen: asFen(5800), reservedStockDocId: stkBId });
