@@ -5,6 +5,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DAY_MS, MINUTE_MS, type ExternalOrderIndexDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { WorkstationTaskQueue } from "@wxtz/workstation";
+import { isRecord } from "../../acceptance/types.ts";
+import { readJsonObject } from "../../acceptance/validators.ts";
 import { readDbSnapshot } from "./cloudSim.ts";
 
 export interface P2PlanBApi {
@@ -20,11 +22,31 @@ export interface P2TrackedShipment {
   signedAtMs?: number;
 }
 
+export interface P2DailyThroughputEntry {
+  day: number;
+  newDouyinOrders: number;
+}
+
 export interface P2ThresholdMetrics {
   wave20SyncReconcile: {
+    billReconcileMode: "mixed_baseline_signed";
     wavesRun: number;
     rowsPerWave: number;
     ordersCommitted: number;
+    samplesMs: number[];
+    p50Ms: number;
+    p95Ms: number;
+    maxMs: number;
+  };
+  wave20FreshOrderReconcile: {
+    wavesRun: number;
+    rowsPerWave: number;
+    ordersCommitted: number;
+    logisticsSignedCount: number;
+    billsUpdatedCount: number;
+    notFoundTrackingCount: number;
+    allShippingCost350Fen: boolean;
+    billKeyPrefix: string;
     samplesMs: number[];
     p50Ms: number;
     p95Ms: number;
@@ -66,14 +88,20 @@ export async function runPlanBP2Thresholds(params: {
   api: P2PlanBApi;
   dbFilePath: string;
   baseDayMs: number;
+  freshDeadlineAnchorMs: number;
   skuCodes: readonly string[];
   signedTrackers: readonly P2TrackedShipment[];
   weightSurchargeTrackers: readonly P2TrackedShipment[];
   cancelledFullExtId: string;
   cancelledMadeExtId: string;
   calcPercentile: (sorted: readonly number[], p: number) => number;
+  advanceWavePackagesToReadyToShip: (extIds: readonly string[], nowMs: number) => Promise<void>;
 }): Promise<P2ThresholdMetrics> {
-  const { api, dbFilePath, baseDayMs, skuCodes, signedTrackers, weightSurchargeTrackers, cancelledFullExtId, cancelledMadeExtId, calcPercentile } = params;
+  const {
+    api, dbFilePath, baseDayMs, freshDeadlineAnchorMs, skuCodes, signedTrackers,
+    weightSurchargeTrackers, cancelledFullExtId, cancelledMadeExtId, calcPercentile,
+    advanceWavePackagesToReadyToShip,
+  } = params;
   await api.ensureAdminSession(baseDayMs);
 
   const waveRows = 20;
@@ -138,6 +166,103 @@ export async function runPlanBP2Thresholds(params: {
   const p95Ms = calcPercentile(sortedSamples, 95);
   const maxMs = Number((sortedSamples[sortedSamples.length - 1] ?? 0).toFixed(2));
   assert.ok(p95Ms <= 5000, `wave20SyncReconcile P95 ${p95Ms}ms exceeds 5000ms threshold`);
+
+  const freshSamplesMs: number[] = [];
+  let freshLogisticsSignedCount = 0;
+  let freshBillsUpdatedCount = 0;
+  let freshNotFoundTrackingCount = 0;
+  let allFreshCost350 = true;
+  const freshBillKeyPrefix = "BILL_FRESH_W";
+  const allFreshChecks: Array<{ trackingNo: string; expectedBillKey: string; wave: number }> = [];
+  for (let w = 0; w < wavesRun; w++) {
+    const freshWaveMs = baseDayMs + 100 * MINUTE_MS + w * 2 * MINUTE_MS;
+    const freshRows = Array.from({ length: waveRows }, (_, i) => {
+      const extId = makeP2OrderId(`fresh_w${w}`, w * 100 + i + 1);
+      addedExtIds.push(extId);
+      return {
+        externalOrderId: extId,
+        skuCode: skuCodes[(w * 3 + i) % skuCodes.length]!,
+        qty: 1,
+        paidFen: 5200,
+        province: "浙江省",
+        city: "杭州市",
+        maskedName: `新*波${w}_${i}`,
+        maskedPhone: `134****${String(1000 + w * 100 + i)}`,
+        promisedShipDeadlineAt: freshDeadlineAnchorMs + w * 1000,
+      };
+    });
+    const freshCommit = await api.admin<{ createdPackages: number; mergedOrders: number }>(
+      "admin.commitDouyinCsv",
+      {
+        orderRows: freshRows,
+        confirmZeroRefundsToday: true,
+        doudianShopId: "D1",
+        dispatchableAtMs: freshWaveMs - (120 + (wavesRun - w)) * DAY_MS,
+      },
+      freshWaveMs,
+    );
+    assert.equal(freshCommit.createdPackages, waveRows, `fresh wave ${w}: expected ${waveRows} distinct packages`);
+    assert.equal(freshCommit.mergedOrders, 0, `fresh wave ${w}: expected 0 merged orders`);
+    await advanceWavePackagesToReadyToShip(freshRows.map((r) => r.externalOrderId), freshWaveMs);
+
+    const waveTracks = freshRows.map((r, i) => ({
+      externalOrderId: r.externalOrderId,
+      trackingNo: `ZT7998W${String(w).padStart(2, "0")}${String(i).padStart(6, "0")}`,
+    }));
+    const tFresh0 = performance.now();
+    const logRes = await api.admin<{ signedUpdated: number; notFoundIds: string[] }>(
+      "admin.importDouyinLogistics",
+      {
+        rows: waveTracks.map((t) => ({
+          externalOrderId: t.externalOrderId,
+          trackingNo: t.trackingNo,
+          carrierCode: "zhongtong",
+          pickedUpAtMs: freshWaveMs + 1000,
+          signedAtMs: freshWaveMs + 2000,
+        })),
+      },
+      freshWaveMs + 3000,
+    );
+    assert.equal(logRes.signedUpdated, waveRows, `fresh wave ${w}: expected signedUpdated=${waveRows}, got ${logRes.signedUpdated}`);
+    assert.equal(logRes.notFoundIds.length, 0, `fresh wave ${w}: unexpected notFoundIds=${logRes.notFoundIds.join(",")}`);
+    freshLogisticsSignedCount += logRes.signedUpdated;
+
+    const billRes = await api.admin<{ updatedCount: number; notFoundTrackingNos: string[] }>(
+      "admin.reconcileDouyinShippingBills",
+      {
+        bills: waveTracks.map((t) => ({
+          trackingNo: t.trackingNo,
+          totalCostFen: 350,
+          billKey: `${freshBillKeyPrefix}${w}_${t.trackingNo}`,
+        })),
+      },
+      freshWaveMs + 4000,
+    );
+    freshSamplesMs.push(Number((performance.now() - tFresh0).toFixed(2)));
+    assert.equal(billRes.updatedCount, waveRows, `fresh wave ${w}: expected bills updatedCount=${waveRows}, got ${billRes.updatedCount}`);
+    assert.equal(billRes.notFoundTrackingNos.length, 0, `fresh wave ${w}: unexpected notFoundTrackingNos`);
+    freshBillsUpdatedCount += billRes.updatedCount;
+    freshNotFoundTrackingCount += billRes.notFoundTrackingNos.length;
+    for (const t of waveTracks) {
+      allFreshChecks.push({ trackingNo: t.trackingNo, expectedBillKey: `${freshBillKeyPrefix}${w}_${t.trackingNo}`, wave: w });
+    }
+  }
+  const waveShipMap = new Map<string | undefined, ShipmentDoc>(
+    ((readDbSnapshot(dbFilePath).collections.shipments ?? []) as unknown as ShipmentDoc[]).map((sh) => [sh.trackingNo, sh]),
+  );
+  for (const item of allFreshChecks) {
+    const sh = waveShipMap.get(item.trackingNo);
+    const okCost = Boolean(
+      sh && sh.status === "signed" && sh.shippingCostFen === 350 && sh.reconciledBillKeys?.includes(item.expectedBillKey),
+    );
+    if (!okCost) allFreshCost350 = false;
+    assert.ok(okCost, `fresh wave ${item.wave}: shipment ${item.trackingNo} failed signed/350fen/billKey check`);
+  }
+  const sortedFreshSamples = [...freshSamplesMs].sort((a, b) => a - b);
+  const freshP50Ms = calcPercentile(sortedFreshSamples, 50);
+  const freshP95Ms = calcPercentile(sortedFreshSamples, 95);
+  const freshMaxMs = Number((sortedFreshSamples[sortedFreshSamples.length - 1] ?? 0).toFixed(2));
+  assert.ok(freshP95Ms <= 5000, `wave20FreshOrderReconcile P95 ${freshP95Ms}ms exceeds 5000ms threshold`);
 
   const spikeStartMs = baseDayMs + 30 * MINUTE_MS;
   const spikeWindowMs = 240_000;
@@ -246,7 +371,7 @@ export async function runPlanBP2Thresholds(params: {
   assert.equal(spikeUniqueCount, 30, "livestreamSpike5Min missing indexed orders");
   assert.equal(backlogSet.size, 100);
 
-  const refundExtIds = waveCreatedExtIds.slice(0, 70);
+  const refundExtIds = waveCreatedExtIds.slice(0, 113);
   await api.admin("admin.commitDouyinCsv", {
     orderRows: [],
     refundRows: refundExtIds.map((externalOrderId) => ({ externalOrderId, refundStatus: "refunded", stage: "confirmed", reason: "P2波次对照预退款" })),
@@ -377,6 +502,7 @@ export async function runPlanBP2Thresholds(params: {
 
   return {
     wave20SyncReconcile: {
+      billReconcileMode: "mixed_baseline_signed",
       wavesRun,
       rowsPerWave: waveRows,
       ordersCommitted: wavesRun * waveRows,
@@ -384,6 +510,20 @@ export async function runPlanBP2Thresholds(params: {
       p50Ms,
       p95Ms,
       maxMs,
+    },
+    wave20FreshOrderReconcile: {
+      wavesRun,
+      rowsPerWave: waveRows,
+      ordersCommitted: wavesRun * waveRows,
+      logisticsSignedCount: freshLogisticsSignedCount,
+      billsUpdatedCount: freshBillsUpdatedCount,
+      notFoundTrackingCount: freshNotFoundTrackingCount,
+      allShippingCost350Fen: allFreshCost350,
+      billKeyPrefix: freshBillKeyPrefix,
+      samplesMs: freshSamplesMs,
+      p50Ms: freshP50Ms,
+      p95Ms: freshP95Ms,
+      maxMs: freshMaxMs,
     },
     livestreamSpike5Min: {
       spikeOrders: 30,
@@ -410,7 +550,11 @@ export async function runPlanBP2Thresholds(params: {
   };
 }
 
-export function saveSanitizedPlanBDb(dbFilePath: string, outPath: string): void {
+export function saveSanitizedPlanBDb(
+  dbFilePath: string,
+  outPath: string,
+  provenance?: { runId: string; gitHead: string },
+): void {
   const raw = readDbSnapshot(dbFilePath);
   const orderIdMap = new Map<string, string>();
   const mapExt = (val: string): string => {
@@ -445,7 +589,165 @@ export function saveSanitizedPlanBDb(dbFilePath: string, outPath: string): void 
     }
     return v;
   };
-  const sanitized = scrubValue(raw);
+  const sanitized = scrubValue(raw) as Record<string, unknown>;
+  const payload = provenance
+    ? { runId: provenance.runId, gitHead: provenance.gitHead, ...sanitized }
+    : sanitized;
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, `${JSON.stringify(sanitized)}\n`, "utf8");
+  fs.writeFileSync(outPath, `${JSON.stringify(payload)}\n`, "utf8");
+}
+
+function assertPlanBProvenance(doc: Record<string, unknown>, expectedRunId: string, expectedGitHead: string, label: string): void {
+  assert(typeof expectedRunId === "string" && expectedRunId.trim().length > 0, `${label}: invalid expected runId`);
+  assert.equal(doc.runId, expectedRunId, `${label}: runId mismatch`);
+  const act = typeof doc.gitHead === "string" ? doc.gitHead.trim().toLowerCase() : "";
+  const exp = expectedGitHead.trim().toLowerCase();
+  assert(/^[0-9a-f]{7,40}$/.test(exp), `${label}: invalid expected gitHead "${exp}"`);
+  assert(/^[0-9a-f]{7,40}$/.test(act), `${label}: invalid or missing gitHead "${act}"`);
+  assert(act.startsWith(exp) || exp.startsWith(act), `${label}: gitHead "${act}" does not match "${exp}"`);
+}
+
+function assertWaveLatencyBlock(
+  wave: Record<string, unknown>,
+  label: string,
+  minWaves: number,
+  calcPercentile: (sorted: readonly number[], p: number) => number,
+): number {
+  assert.equal(Number(wave.rowsPerWave), 20, `${label}.rowsPerWave must be 20`);
+  const wavesRun = Number(wave.wavesRun);
+  assert(Number.isSafeInteger(wavesRun) && wavesRun >= minWaves, `${label}.wavesRun must be >= ${minWaves}, got ${String(wave.wavesRun)}`);
+  const rawSamples = Array.isArray(wave.samplesMs) ? wave.samplesMs.map(Number) : [];
+  assert(rawSamples.length >= minWaves && rawSamples.every((n) => Number.isFinite(n) && n > 0), `${label}.samplesMs must contain >= ${minWaves} positive numbers`);
+  assert.equal(rawSamples.length, wavesRun, `${label}.samplesMs length (${rawSamples.length}) != wavesRun (${wavesRun})`);
+  assert.equal(wavesRun * 20, Number(wave.ordersCommitted), `${label} ordersCommitted (${String(wave.ordersCommitted)}) != wavesRun*20 (${wavesRun * 20})`);
+  const recomputedP95 = calcPercentile([...rawSamples].sort((a, b) => a - b), 95);
+  assert(recomputedP95 > 0 && recomputedP95 <= 5000, `${label} P95 ${recomputedP95}ms exceeds 5000ms threshold`);
+  assert(Math.abs(recomputedP95 - Number(wave.p95Ms)) <= 0.1, `${label} reported p95Ms (${String(wave.p95Ms)}) != recomputed (${recomputedP95})`);
+  return wavesRun * 20;
+}
+
+export function assertPlanB30DayReportAndDb(params: {
+  planB: Record<string, unknown>;
+  planBDbPath: string;
+  expectedRunId: string;
+  expectedGitHead: string;
+  calcPercentile: (sorted: readonly number[], p: number) => number;
+}): { totalDouyinOrders: number } {
+  const { planB, planBDbPath, expectedRunId, expectedGitHead, calcPercentile } = params;
+  assert.equal(planB.ok, true, "03-plan-b-30day.json ok must be true");
+  assertPlanBProvenance(planB, expectedRunId, expectedGitHead, "03-plan-b-30day.json");
+
+  const scale = isRecord(planB.scale) ? planB.scale : {};
+  const totalDouyinOrders = Number(scale.totalDouyinOrders);
+  assert(Number(scale.weaversSeeded) >= 30, "03-plan-b-30day.json weaversSeeded must be >= 30");
+  assert(Number(scale.phase1Orders) >= 1000, "03-plan-b-30day.json phase1Orders must be >= 1000");
+  assert(Number.isSafeInteger(totalDouyinOrders) && totalDouyinOrders >= 8000, "03-plan-b-30day.json totalDouyinOrders must be >= 8000");
+
+  const daily = Array.isArray(planB.dailyThroughput) ? planB.dailyThroughput : null;
+  assert(daily !== null && daily.length === 30, `03-plan-b-30day.json dailyThroughput must have 30 entries, got ${daily?.length ?? 0}`);
+  const seenDays = new Set<number>();
+  let dailySum = 0;
+  for (const rawEntry of daily) {
+    assert(isRecord(rawEntry), "03-plan-b-30day.json dailyThroughput entry must be an object");
+    const day = Number(rawEntry.day);
+    assert(Number.isSafeInteger(day) && day >= 1 && day <= 30 && !seenDays.has(day), `03-plan-b-30day.json invalid or duplicate dailyThroughput day: ${String(rawEntry.day)}`);
+    seenDays.add(day);
+    const cnt = Number(rawEntry.newDouyinOrders);
+    assert(Number.isSafeInteger(cnt) && cnt >= 100, `03-plan-b-30day.json day ${day} newDouyinOrders must be >= 100, got ${String(rawEntry.newDouyinOrders)}`);
+    dailySum += cnt;
+  }
+  const seedDouyinOrders = scale.seedDouyinOrders !== undefined ? Number(scale.seedDouyinOrders) : 0;
+  assert(Number.isSafeInteger(seedDouyinOrders) && seedDouyinOrders >= 0, "03-plan-b-30day.json scale.seedDouyinOrders must be non-negative integer");
+  assert.equal(dailySum + seedDouyinOrders, totalDouyinOrders, `03-plan-b-30day.json dailyThroughput sum (${dailySum}) + seed (${seedDouyinOrders}) != totalDouyinOrders (${totalDouyinOrders})`);
+
+  if (isRecord(planB.refundStorm) && planB.refundStorm.refundRatePct !== undefined) {
+    const rate = Number(planB.refundStorm.refundRatePct);
+    assert(Number.isFinite(rate) && rate >= 17.5 && rate <= 20.0, `03-plan-b-30day.json refundStorm.refundRatePct (${rate}) out of [17.5, 20.0]`);
+  }
+
+  const integrity = isRecord(planB.integrity) ? planB.integrity : null;
+  assert(integrity, "03-plan-b-30day.json missing integrity object");
+  assert(typeof integrity.anomaliesCount === "number" && integrity.anomaliesCount === 0, `03-plan-b-30day.json integrity.anomaliesCount must be 0, got ${String(integrity.anomaliesCount)}`);
+
+  const p2T = isRecord(planB.p2Thresholds) ? planB.p2Thresholds : null;
+  assert(p2T, "03-plan-b-30day.json missing p2Thresholds");
+  const wave = isRecord(p2T.wave20SyncReconcile) ? p2T.wave20SyncReconcile : null;
+  assert(wave, "03-plan-b-30day.json missing wave20SyncReconcile");
+  assert.equal(wave.billReconcileMode, "mixed_baseline_signed", `wave20SyncReconcile.billReconcileMode must be "mixed_baseline_signed", got ${String(wave.billReconcileMode)}`);
+  assertWaveLatencyBlock(wave, "wave20SyncReconcile", 10, calcPercentile);
+
+  const freshWave = isRecord(p2T.wave20FreshOrderReconcile) ? p2T.wave20FreshOrderReconcile : null;
+  assert(freshWave, "03-plan-b-30day.json missing wave20FreshOrderReconcile");
+  const freshExpected = assertWaveLatencyBlock(freshWave, "wave20FreshOrderReconcile", 12, calcPercentile);
+  assert.equal(Number(freshWave.logisticsSignedCount), freshExpected, `wave20FreshOrderReconcile.logisticsSignedCount must be ${freshExpected}, got ${String(freshWave.logisticsSignedCount)}`);
+  assert.equal(Number(freshWave.billsUpdatedCount), freshExpected, `wave20FreshOrderReconcile.billsUpdatedCount must be ${freshExpected}, got ${String(freshWave.billsUpdatedCount)}`);
+  assert.equal(Number(freshWave.notFoundTrackingCount), 0, `wave20FreshOrderReconcile.notFoundTrackingCount must be 0, got ${String(freshWave.notFoundTrackingCount)}`);
+  assert.equal(freshWave.allShippingCost350Fen, true, "wave20FreshOrderReconcile.allShippingCost350Fen must be true");
+  assert.equal(freshWave.billKeyPrefix, "BILL_FRESH_W", `wave20FreshOrderReconcile.billKeyPrefix must be "BILL_FRESH_W", got ${String(freshWave.billKeyPrefix)}`);
+
+  const spike = isRecord(p2T.livestreamSpike5Min) ? p2T.livestreamSpike5Min : null;
+  assert(spike, "03-plan-b-30day.json missing livestreamSpike5Min");
+  assert(Number(spike.spikeOrders) >= 30, "livestreamSpike5Min.spikeOrders must be >= 30");
+  assert(Number(spike.windowSpanMs) > 0 && Number(spike.windowSpanMs) <= 300_000, "livestreamSpike5Min.windowSpanMs must be <= 300000ms");
+  assert.equal(Number(spike.droppedOrders), 0, "livestreamSpike5Min.droppedOrders must be 0");
+  assert.equal(Number(spike.duplicateOrders), 0, "livestreamSpike5Min.duplicateOrders must be 0");
+
+  const drain = isRecord(p2T.backlog100Drain) ? p2T.backlog100Drain : null;
+  assert(drain, "03-plan-b-30day.json missing backlog100Drain");
+  assert.equal(Number(drain.backlogOrders), 100, "backlog100Drain.backlogOrders must be 100");
+  assert(Number(drain.drainWallMs) > 0 && Number(drain.drainWallMs) <= 60_000, `backlog100Drain.drainWallMs ${String(drain.drainWallMs)}ms exceeds 60000ms threshold`);
+  assert.equal(Number(drain.promotedToWaitingOrBeyond), 100, "backlog100Drain.promotedToWaitingOrBeyond must be 100");
+  assert.equal(Number(drain.remainingQueued), 0, "backlog100Drain.remainingQueued must be 0");
+  assert.equal(Number(drain.deadLetterCount), 0, "backlog100Drain.deadLetterCount must be 0");
+
+  const ooo = isRecord(p2T.outOfOrderReplay) ? p2T.outOfOrderReplay : null;
+  assert(ooo, "03-plan-b-30day.json missing outOfOrderReplay");
+  const probesCount = Number(ooo.probesCount);
+  assert(Number.isSafeInteger(probesCount) && probesCount >= 6, "outOfOrderReplay.probesCount must be >= 6");
+  assert.equal(Number(ooo.wrongStateCount), 0, `outOfOrderReplay.wrongStateCount must be 0, got ${String(ooo.wrongStateCount)}`);
+  const oooProbes = Array.isArray(ooo.probes) ? ooo.probes : [];
+  assert.equal(oooProbes.length, probesCount, `outOfOrderReplay.probes length (${oooProbes.length}) != probesCount (${probesCount})`);
+  const seenProbeNames = new Set<string>();
+  for (const p of oooProbes) {
+    assert(isRecord(p) && typeof p.name === "string" && p.name.trim().length > 0 && p.ok === true, "outOfOrderReplay.probes must all have non-empty name and ok===true");
+    assert(!seenProbeNames.has(p.name), `outOfOrderReplay.probes contains duplicate probe name "${p.name}"`);
+    seenProbeNames.add(p.name);
+  }
+
+  const dbDoc = readJsonObject(planBDbPath);
+  assertPlanBProvenance(dbDoc, expectedRunId, expectedGitHead, "plan-b-30day-persisted-db.json");
+  const cols = isRecord(dbDoc.collections) ? dbDoc.collections : null;
+  assert(cols, "plan-b-30day-persisted-db.json missing collections object");
+  const weaverStock = Array.isArray(cols.weaverStock) ? cols.weaverStock : [];
+  const refunds = Array.isArray(cols.refunds) ? cols.refunds : [];
+  assert(weaverStock.length > 0, "plan-b-30day-persisted-db.json weaverStock must be non-empty");
+  assert(refunds.length > 0, "plan-b-30day-persisted-db.json refunds must be non-empty");
+
+  const orders = Array.isArray(cols.orders) ? cols.orders.filter(isRecord) : [];
+  const orderPackages = Array.isArray(cols.orderPackages) ? cols.orderPackages.filter(isRecord) : [];
+  const shipments = Array.isArray(cols.shipments) ? cols.shipments.filter(isRecord) : [];
+  const referencedOrderIds = new Set<string>();
+  for (const pkg of orderPackages) {
+    const oids = Array.isArray(pkg.orderIds) ? pkg.orderIds.map(String) : [];
+    for (const oid of oids) referencedOrderIds.add(oid);
+  }
+  const unreferencedOrders = orders.filter(
+    (o) => (o.channel === "douyin_online" || o.status !== "unpaid") && !referencedOrderIds.has(String(o._id ?? "")),
+  );
+  assert.equal(unreferencedOrders.length, 0, `plan-b-30day-persisted-db.json has ${unreferencedOrders.length} unreferenced order(s) without orderPackages link`);
+
+  const freshShipments = shipments.filter(
+    (sh) => Array.isArray(sh.reconciledBillKeys) && sh.reconciledBillKeys.some((k) => String(k).startsWith("BILL_FRESH_W")),
+  );
+  assert.equal(freshShipments.length, freshExpected, `plan-b-30day-persisted-db.json expected ${freshExpected} BILL_FRESH_W reconciled shipments, got ${freshShipments.length}`);
+  const seenFreshTracks = new Set<string>();
+  for (const sh of freshShipments) {
+    const trk = String(sh.trackingNo ?? "").trim();
+    assert(trk.length > 0 && !seenFreshTracks.has(trk), `plan-b-30day-persisted-db.json duplicate or missing BILL_FRESH_W trackingNo "${trk}"`);
+    seenFreshTracks.add(trk);
+    assert.equal(sh.status, "signed", `plan-b-30day-persisted-db.json BILL_FRESH_W shipment ${trk} must be signed`);
+    assert.equal(Number(sh.shippingCostFen), 350, `plan-b-30day-persisted-db.json BILL_FRESH_W shipment ${trk} shippingCostFen must be 350`);
+  }
+
+  return { totalDouyinOrders };
 }

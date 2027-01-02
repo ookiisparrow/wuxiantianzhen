@@ -202,18 +202,25 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     const planBDbPath = path.join(outDir, "plan-b-30day-persisted-db.json");
     const planBRes = execSubprocess(
       process.execPath,
-      ["scripts/sim/run-plan-b-30day.ts", "--out", planBJsonPath, "--save-redacted-db", planBDbPath],
+      [
+        "scripts/sim/run-plan-b-30day.ts",
+        "--out", planBJsonPath,
+        "--save-redacted-db", planBDbPath,
+        "--run-id", runId,
+        "--git-head", liveTree.gitHead,
+      ],
       { ...process.env, WXTZ_PLAN_B_PORT: String(planBPort) },
-      600_000,
+      1_200_000,
     );
     assert.equal(planBRes.status, 0, `run-plan-b-30day.ts exited ${planBRes.status}: ${planBRes.stderr.slice(-800)}`);
     const planBJson = JSON.parse(fs.readFileSync(planBJsonPath, "utf8")) as Record<string, unknown>;
     assert.equal(planBJson.ok, true, "plan-b ok must be true");
     const p2T = isRecord(planBJson.p2Thresholds) ? planBJson.p2Thresholds : {};
     const wave = isRecord(p2T.wave20SyncReconcile) ? p2T.wave20SyncReconcile : {};
+    const freshWave = isRecord(p2T.wave20FreshOrderReconcile) ? p2T.wave20FreshOrderReconcile : {};
     const drain = isRecord(p2T.backlog100Drain) ? p2T.backlog100Drain : {};
     const ooo = isRecord(p2T.outOfOrderReplay) ? p2T.outOfOrderReplay : {};
-    markPassed("3　30天压测与尖峰", "运行 run-plan-b-30day.ts（150 织女 + 直播尖峰 + 100 积压排空 + 乱序重放）", "P95<=5000ms、排空<=60s、错态=0", `p95=${String(wave.p95Ms)}ms drain=${String(drain.drainWallMs)}ms wrongState=${String(ooo.wrongStateCount)}`, "plan-b-30day", "03-plan-b-30day.json, plan-b-30day-persisted-db.json");
+    markPassed("3　30天压测与尖峰", "运行 run-plan-b-30day.ts（150 织女 + 30天每日>=100单 + 直播尖峰 + 同波新单对账 + 100 积压排空 + 乱序重放）", "P95<=5000ms、排空<=60s、错态=0", `p95=${String(wave.p95Ms)}ms freshP95=${String(freshWave.p95Ms)}ms drain=${String(drain.drainWallMs)}ms wrongState=${String(ooo.wrongStateCount)}`, "plan-b-30day", "03-plan-b-30day.json, plan-b-30day-persisted-db.json");
 
     currentStepLabel = "4　断电重启与并发核销";
     console.log("[P2 4/6] Running real SIGKILL WAL crash recovery & concurrent payout stage...");

@@ -4,6 +4,7 @@
  * Runs against an isolated real HTTP `scripts/dev-server.ts` on 127.0.0.1:3898.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -131,11 +132,19 @@ async function main(): Promise<void> {
     options: {
       out: { type: "string" },
       "save-redacted-db": { type: "string" },
+      "run-id": { type: "string" },
+      "git-head": { type: "string" },
     },
     strict: false,
     allowPositionals: false,
   });
-  const tStart = performance.now(), runId = `sim-plan-b-${Date.now()}`;
+  const tStart = performance.now();
+  const runId = typeof cli.values["run-id"] === "string" && cli.values["run-id"].trim()
+    ? cli.values["run-id"].trim()
+    : `sim-plan-b-${Date.now()}`;
+  const gitHead = typeof cli.values["git-head"] === "string" && cli.values["git-head"].trim()
+    ? cli.values["git-head"].trim()
+    : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-sim-plan-b-"));
   const tmpDataDir = path.join(tmpRoot, "data"), tmpHotFolder = path.join(tmpRoot, "hotfolder");
   fs.mkdirSync(tmpDataDir, { recursive: true }); fs.mkdirSync(tmpHotFolder, { recursive: true });
@@ -155,6 +164,10 @@ async function main(): Promise<void> {
     const dbFilePath = server.dbFile, baselineDb = readDbJson(dbFilePath);
     const seedPackageIds = new Set<string>(baselineDb.collections.orderPackages.map((p) => p._id));
     const seedOrderIds = new Set<string>(baselineDb.collections.orders.map((o) => o._id));
+    const dailyNewDouyinOrders = new Map<number, number>();
+    const addDailyOrders = (day: number, count: number) => {
+      dailyNewDouyinOrders.set(day, (dailyNewDouyinOrders.get(day) ?? 0) + count);
+    };
 
     const api = createClockApi();
     await api.ensureAdminSession(dayAt(1, 9, 0));
@@ -224,6 +237,7 @@ async function main(): Promise<void> {
         ...(i <= 6 ? { stockBySku: { "SKU-SIM-01": 2, "SKU-SIM-02": 1 } } : {}),
       });
     });
+    const weaverById = new Map(weavers.map((w) => [w.userId, w]));
 
     await api.admin("admin.toggleStyleEnrollment", { weaverId: weavers[0]!.userId, skuCode: "SKU-SIM-20", certified: true });
     await api.admin("admin.toggleStyleEnrollment", { weaverId: weavers[1]!.userId, skuCode: "SKU-SIM-20", certified: true });
@@ -235,8 +249,37 @@ async function main(): Promise<void> {
     await api.weaver("oid_remote_cand_01", "auth.login", { phone: "13999000101", nickname: "新疆申请人" });
     assert.equal((await api.weaver<{ silentPool?: string }>("oid_remote_cand_01", "weaver.funnelStep1", { province: "新疆维吾尔自治区", city: "乌鲁木齐市", ageConfirmed: true, quizCorrectCount: 8, portfolioPhotoFileIds: ["cloud://local/p1.jpg", "cloud://local/p2.jpg", "cloud://local/p3.jpg"] })).silentPool, "reserve");
 
+    const freshWaveWeavers: SeededWeaver[] = Array.from({ length: 20 }, (_, idx) => {
+      const i = idx + 1;
+      const [province, city, district] = JZH_CITIES[idx % JZH_CITIES.length]!;
+      const seq = nextNonFourShortSeq(nextWeaverSeq);
+      nextWeaverSeq = seq + 1;
+      return {
+        userId: `usr_sim_fw_${String(i).padStart(2, "0")}`,
+        openid: `oid_sim_fw_${String(i).padStart(2, "0")}`,
+        phone: `138${String(31000000 + i)}`,
+        weaverNo: formatWeaverShortCode(inferProvinceShortCode(province, "jzh"), 26, seq),
+        realName: chineseWeaverName(200 + i),
+        province, city, district, regionCode: "jzh", group: "jzh",
+        creditScore: 125, dailyCapacityMin: 960, stickers: [],
+      };
+    });
+    for (const fw of freshWaveWeavers) weaverById.set(fw.userId, fw);
+    await runBounded(freshWaveWeavers, 10, async (w, idx) => {
+      const i = idx + 1;
+      await api.admin("admin.upsertWeaverProfile", {
+        userId: w.userId, phone: w.phone, realName: w.realName, nickname: `${w.realName}备用`, weaverNo: w.weaverNo, regionCode: w.regionCode,
+        pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", shippingMode: "auto_pickup",
+        acceptingOrders: false, dailyCapacityMin: w.dailyCapacityMin, creditScore: w.creditScore,
+        bankName: "招商银行杭州分行", bankCardNo: `6222021202003100${String(i).padStart(3, "0")}`,
+        sendAddress: { province: w.province, city: w.city, district: w.district, detail: `备用手作 ${i} 号` },
+      });
+      await api.weaver(w.openid, "auth.login", { phone: w.phone, nickname: w.realName });
+      w.stickers.push(...(await api.admin<{ codes: string[] }>("admin.generateBagStickers", { weaverId: w.userId, qty: 20 })).codes);
+    });
+
     const activeFulfillWeavers = [...weavers.slice(0, 35), ...weavers.slice(70, 85)];
-    const weaverById = new Map(weavers.map((w) => [w.userId, w])), activeOpenidSet = new Set(activeFulfillWeavers.map((w) => w.userId));
+    const activeOpenidSet = new Set(activeFulfillWeavers.map((w) => w.userId));
     await runBounded(activeFulfillWeavers, 10, async (w) => {
       await api.weaver(w.openid, "auth.login", { phone: w.phone, nickname: w.realName });
       w.stickers.push(...(await api.admin<{ codes: string[] }>("admin.generateBagStickers", { weaverId: w.userId, qty: 12 })).codes);
@@ -273,6 +316,7 @@ async function main(): Promise<void> {
         return { externalOrderId: makeOrderId(day, s, 1), skuCode: style.skuCode, qty: 1, paidFen: 5100 + ((s + day) % 5) * 100, province, city, maskedName: `买*${day}_${buyerGroup}`, maskedPhone: `137****${String(1000 + ((day * 300 + buyerGroup) % 8999))}`, promisedShipDeadlineAt: morningMs + 5 * DAY_MS };
       });
       assert.ok((await api.admin<{ createdPackages: number }>("admin.commitDouyinCsv", { orderRows, confirmZeroRefundsToday: true, doudianShopId: "D1" }, morningMs)).createdPackages > 0);
+      addDailyOrders(day, orderRows.length);
       if (day === 1) { assert.equal((await api.admin<{ promotedConfirming: number }>("cron.dispatchTick", { maxWaitingPerTick: 500 }, dayAt(1, 10, 10))).promotedConfirming, 0); coolingBlockedVerified = true; }
       await api.admin("cron.dispatchTick", { maxWaitingPerTick: 500 }, dayAt(day, 13, 0));
 
@@ -443,6 +487,7 @@ async function main(): Promise<void> {
     assert.equal((await engine.runOrdersAndStockCruise({ pullOnly: true })).orders.captureMetrics?.orderCaptureMethod, "scheduled_csv");
     const day11Scan = engine.getSnapshot().lastHotFolderScan!;
     assert.ok(day11Scan.errors.length === 0 && day11Scan.committedOrders === 3200 && day11Scan.committedRefunds === 20);
+    addDailyOrders(11, day11Scan.committedOrders);
 
     fs.writeFileSync(day11OrdersFile, day11Orders.buffer); fs.writeFileSync(day11RefundsFile, day11RefundsBuf);
     const rescanRes = await engine.scanCsvHotFolder();
@@ -474,6 +519,7 @@ async function main(): Promise<void> {
     fs.writeFileSync(path.join(tmpHotFolder, "day12-shipping-bills.xlsx"), day12BillsBuf);
     const day12Scan = await engine.scanCsvHotFolder();
     assert.ok(day12Scan.errors.length === 0 && day12Scan.committedOrders === 3200 && day12Scan.committedRefunds === 20 && day12Scan.committedLogistics === day12SignTargets.length && day12Scan.committedBills === 5);
+    addDailyOrders(12, day12Scan.committedOrders);
 
     // Phase 3 · Days 13–30 Refund Storm (Stages 1–6) & Financial Close
     await api.ensureAdminSession(dayAt(13, 10, 0));
@@ -576,7 +622,122 @@ async function main(): Promise<void> {
     const partialFailedIds = (batch1Doc?.items ?? []).slice(-Math.min(2, Math.max(0, payout1.payeeCount - 1))).map((i) => i.weaverId);
     await api.admin("admin.confirmBankPayoutPaid", { batchId: payout1.batchId, ...(partialFailedIds.length ? { failedWeaverIds: partialFailedIds, failReasons: Object.fromEntries(partialFailedIds.map((id) => [id, "二类卡限额待换卡"])) } : {}) }, dayAt(14, 18, 0));
 
-    for (const d of [18, 22, 26, 28]) assert.equal((await api.admin<{ mismatches: string[] }>("cron.dailySettleAndReconcile", {}, dayAt(d, 10, 0))).mismatches.length, 0);
+    const loggedInWeaverIds = new Set<string>([...activeFulfillWeavers, ...freshWaveWeavers].map((w) => w.userId));
+    let freshWaveWeaversEnabled = false;
+    const ensureWeaverReady = async (weaverId: string, nowMs: number): Promise<SeededWeaver> => {
+      const w = weaverById.get(weaverId);
+      assert.ok(w, `Unknown weaverId ${weaverId}`);
+      if (!loggedInWeaverIds.has(w.userId)) {
+        await api.weaver(w.openid, "auth.login", { phone: w.phone, nickname: w.realName }, nowMs);
+        loggedInWeaverIds.add(w.userId);
+      }
+      if (w.stickers.length < 2) {
+        w.stickers.push(...(await api.admin<{ codes: string[] }>("admin.generateBagStickers", { weaverId: w.userId, qty: 24 }, nowMs)).codes);
+      }
+      return w;
+    };
+    const advanceSinglePkgToReady = async (pkg: OrderPackageDoc, nowMs: number) => {
+      if (pkg.status === "ready_to_ship" || pkg.status === "shipped" || pkg.status === "signed") return;
+      assert.ok(pkg.assignedWeaverId, `fresh package ${pkg._id} missing assignedWeaverId (status=${pkg.status})`);
+      const w = await ensureWeaverReady(pkg.assignedWeaverId, nowMs);
+      const sticker = w.stickers.pop()!;
+      if (pkg.status === "offered") {
+        const accRes = await api.weaver<{ status: string }>(w.openid, "weaver.respondOffer", { packageId: pkg._id, decision: "accept" }, nowMs);
+        if (accRes.status === "awaiting_seal") {
+          await api.weaver(w.openid, "weaver.sealAndSubmit", { packageId: pkg._id, bagStickerCode: sticker, sealedPhotoFileId: `cloud://local/seal_${pkg._id}.jpg` }, nowMs + 100);
+          return;
+        }
+      }
+      const photoPayload = { packageId: pkg._id, photoSlots: { frontOnScaleCard: `cloud://local/front_${pkg._id}.jpg`, sidePlumpness: `cloud://local/side_${pkg._id}.jpg` }, imageHashes: [`phash_f_${pkg._id}`, `phash_s_${pkg._id}`] };
+      if (pkg.reviewMode === "skip") {
+        assert.equal((await api.weaver<{ nextStatus: string }>(w.openid, "weaver.submitFinishedWork", { ...photoPayload, bagStickerCode: sticker, sealedPhotoFileId: `cloud://local/seal_${pkg._id}.jpg` }, nowMs + 200)).nextStatus, "ready_to_ship");
+      } else {
+        const subRes = await api.weaver<{ nextStatus: string; reviewId?: string }>(w.openid, "weaver.submitFinishedWork", photoPayload, nowMs + 200);
+        if (subRes.nextStatus === "photo_review") {
+          await api.reviewer("oid_reviewer_sim", await ensureReviewerToken(nowMs + 300), "reviewer.decide", { reviewId: subRes.reviewId!, verdict: "pass", dwellMs: 2600 }, nowMs + 300);
+        }
+        assert.equal((await api.weaver<{ status: string }>(w.openid, "weaver.sealAndSubmit", { packageId: pkg._id, bagStickerCode: sticker, sealedPhotoFileId: `cloud://local/seal_${pkg._id}.jpg` }, nowMs + 400)).status, "ready_to_ship");
+      }
+    };
+    const advancePackagesToReady = async (extIds: readonly string[], nowMs: number) => {
+      if (!freshWaveWeaversEnabled) {
+        freshWaveWeaversEnabled = true;
+        for (const fw of freshWaveWeavers) {
+          await api.weaver(fw.openid, "weaver.setAcceptingOrders", { acceptingOrders: true }, nowMs - 1000);
+        }
+      }
+      const targetSet = new Set(extIds);
+      const getTargetPkgs = () => {
+        const snap = readDbJson(dbFilePath);
+        const idxMap = new Map<string, string>(snap.collections.externalOrderIndex.map((x) => [x._id, x.packageId]));
+        const targetPkgIds = new Set(extIds.map((e) => idxMap.get(`douyin_online:${e}`)).filter((v): v is string => Boolean(v)));
+        return { snap, targetPkgs: snap.collections.orderPackages.filter((p) => targetPkgIds.has(p._id)) };
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { targetPkgs } = getTargetPkgs();
+        if (targetPkgs.every((p) => ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed", "settled_ready", "settled"].includes(p.status))) break;
+        await api.admin("cron.dispatchTick", { maxWaitingPerTick: 25 }, nowMs + attempt * 1000 + 500);
+      }
+      const { snap, targetPkgs: offered } = getTargetPkgs();
+      assert.equal(offered.length, targetSet.size, `expected ${targetSet.size} fresh packages, got ${offered.length}`);
+      const targetIdSet = new Set(offered.map((p) => p._id));
+      const weaversInWave = new Set<string>(offered.map((p) => p.assignedWeaverId).filter((v): v is NonNullable<OrderPackageDoc["assignedWeaverId"]> => Boolean(v)));
+      const priorMaking = snap.collections.orderPackages
+        .filter((p) => p.status === "making" && !targetIdSet.has(p._id) && p.assignedWeaverId && weaversInWave.has(p.assignedWeaverId))
+        .sort((a, b) => (a.queueSeq ?? 0) - (b.queueSeq ?? 0));
+      for (const prev of priorMaking) await advanceSinglePkgToReady(prev, nowMs);
+      const ordered = [...offered].sort((a, b) => (a.queueSeq ?? 0) - (b.queueSeq ?? 0));
+      for (const pkg of ordered) await advanceSinglePkgToReady(pkg, nowMs);
+    };
+
+    const ingestSustainedDay = async (day: number, hourCst: number, count: number, refundCount: number) => {
+      const ingestMs = dayAt(day, hourCst, 0);
+      await api.ensureAdminSession(ingestMs);
+      const orderRows = Array.from({ length: count }, (_, idx) => {
+        const s = idx + 1;
+        const style = styles[(s + day * 3) % 17]!;
+        const [province, city] = BUYER_PROVINCES_MIX[(s + day) % BUYER_PROVINCES_MIX.length]!;
+        return {
+          externalOrderId: makeOrderId(day, s, 1),
+          skuCode: style.skuCode,
+          qty: 1,
+          paidFen: 5100 + ((s + day) % 5) * 100,
+          province,
+          city,
+          maskedName: `常*${day}_${s}`,
+          maskedPhone: `133****${String(1000 + ((day * 137 + s) % 8999))}`,
+          promisedShipDeadlineAt: ingestMs + 5 * DAY_MS,
+        };
+      });
+      const committed = await api.admin<{ createdPackages: number; mergedOrders: number }>(
+        "admin.commitDouyinCsv",
+        { orderRows, confirmZeroRefundsToday: true, doudianShopId: "D1" },
+        ingestMs,
+      );
+      assert.equal(committed.createdPackages + committed.mergedOrders, count, `day ${day}: expected ${count} sustained orders committed`);
+      if (refundCount > 0) {
+        await api.admin("admin.commitDouyinCsv", {
+          orderRows: [],
+          refundRows: orderRows.slice(0, refundCount).map((r) => ({ externalOrderId: r.externalOrderId, refundStatus: "refunded", stage: "confirmed", reason: "常态日预派单退款" })),
+          confirmZeroRefundsToday: false,
+          doudianShopId: "D1",
+        }, ingestMs + 5 * MINUTE_MS);
+      }
+      await api.admin("cron.dispatchTick", { maxWaitingPerTick: 20 }, ingestMs + 130 * MINUTE_MS);
+      addDailyOrders(day, count);
+    };
+
+    const sustainedDailyCount = 100;
+    let sustainedOrdersTotal = 0;
+    await ingestSustainedDay(13, 17, sustainedDailyCount, 18);
+    sustainedOrdersTotal += sustainedDailyCount;
+    for (let day = 14; day <= 28; day++) {
+      await ingestSustainedDay(day, 10, sustainedDailyCount, day % 2 === 0 ? 19 : 18);
+      sustainedOrdersTotal += sustainedDailyCount;
+      if ([18, 22, 26, 28].includes(day)) {
+        assert.equal((await api.admin<{ mismatches: string[] }>("cron.dailySettleAndReconcile", {}, dayAt(day, 11, 0))).mismatches.length, 0);
+      }
+    }
     let yarnClaimsSubmitted = 0;
     for (const acc of readDbJson(dbFilePath).collections.weaverAccounts.filter((a) => a.yarnPoolBalanceFen >= 1600 && activeOpenidSet.has(a.userId)).slice(0, 3)) {
       const w = weaverById.get(acc.userId)!;
@@ -593,13 +754,19 @@ async function main(): Promise<void> {
       api,
       dbFilePath,
       baseDayMs: dayAt(29, 10, 0),
+      freshDeadlineAnchorMs: dayAt(1, 9, 0),
       skuCodes: styles.slice(0, 17).map((s) => s.skuCode),
       signedTrackers: fulfilledTrackers.filter((t) => t.stageTag === "normal_settle" && typeof t.signedAtMs === "number"),
       weightSurchargeTrackers,
       cancelledFullExtId: stage1RefundExtIds[0]!,
       cancelledMadeExtId: stage3CancelledTrackers[0]!.externalOrderIds[0]!,
       calcPercentile: percentile,
+      advanceWavePackagesToReadyToShip: advancePackagesToReady,
     });
+    addDailyOrders(29, p2Thresholds.addedDouyinOrders);
+
+    await ingestSustainedDay(30, 10, sustainedDailyCount, 19);
+    sustainedOrdersTotal += sustainedDailyCount;
 
     assert.equal((await api.admin<{ mismatches: string[] }>("cron.dailySettleAndReconcile", { forceFullScan: true }, dayAt(30, 16, 0))).mismatches.length, 0);
     await api.admin("cron.weeklyGovernance", {}, dayAt(30, 17, 0));
@@ -614,8 +781,14 @@ async function main(): Promise<void> {
     const orderIdSet = new Set<string>(orders.map((o) => o._id)), pkgIdSet = new Set<string>(orderPackages.map((p) => p._id)), extIdxByKey = new Map<string, (typeof externalOrderIndex)[number]>(externalOrderIndex.map((x) => [x._id, x]));
     const douyinExtIds = orders.filter((o) => o.channel === "douyin_online" && o.externalOrderId).map((o) => o.externalOrderId!);
     const simDouyinExtIds = orders.filter((o) => !seedOrderIds.has(o._id) && o.channel === "douyin_online" && o.externalOrderId).map((o) => o.externalOrderId!);
-    const expectedSimDouyinOrders = 8000 + p2Thresholds.addedDouyinOrders;
+    const expectedSimDouyinOrders = 8000 + sustainedOrdersTotal + p2Thresholds.addedDouyinOrders;
     assert.ok(orderIdSet.size === orders.length && new Set(douyinExtIds).size === douyinExtIds.length && simDouyinExtIds.length === expectedSimDouyinOrders, `expected simDouyin=${expectedSimDouyinOrders}, got sim=${simDouyinExtIds.length} total=${douyinExtIds.length}`);
+    const dailyThroughput = Array.from({ length: 30 }, (_, idx) => {
+      const day = idx + 1;
+      const newDouyinOrders = dailyNewDouyinOrders.get(day) ?? 0;
+      assert.ok(newDouyinOrders >= 100, `day ${day}: expected >= 100 new Douyin orders, got ${newDouyinOrders}`);
+      return { day, newDouyinOrders };
+    });
     assert.ok(new Set(shipments.map((s) => s._id)).size === shipments.length && new Set(shipments.map((s) => s.packageId)).size === shipments.length);
     const orphanedShipments = shipments.filter((s) => !pkgIdSet.has(s.packageId)).length;
     const orphanedPackages = orderPackages.filter((p) => !seedPackageIds.has(p._id) && (p.orderIds.length === 0 || p.orderIds.some((oid) => !orderIdSet.has(oid) && !seedOrderIds.has(oid)) || (p.channel === "douyin_online" && p.externalOrderIds.some((e) => extIdxByKey.get(`douyin_online:${e}`)?.packageId !== p._id)))).length;
@@ -627,16 +800,20 @@ async function main(): Promise<void> {
     assert.ok(refundRatePct >= 17.5 && refundRatePct <= 20.0);
 
     if (typeof cli.values["save-redacted-db"] === "string" && cli.values["save-redacted-db"].trim()) {
-      saveSanitizedPlanBDb(dbFilePath, path.resolve(cli.values["save-redacted-db"].trim()));
+      saveSanitizedPlanBDb(dbFilePath, path.resolve(cli.values["save-redacted-db"].trim()), { runId, gitHead });
     }
 
     const report = {
-      ok: true, elapsedSec: Number(((performance.now() - tStart) / 1000).toFixed(2)),
+      ok: true, runId, gitHead, elapsedSec: Number(((performance.now() - tStart) / 1000).toFixed(2)),
       scale: {
         weaversSeeded: weavers.length, weaversJzh: 70, weaversNational: 70, weaversRemote: 10,
         stylesSeeded: styles.length, phase1Orders: 1600, phase2SurgeOrders: 6400,
+        sustainedDailyOrders: sustainedOrdersTotal,
+        simDouyinOrders: simDouyinExtIds.length,
+        seedDouyinOrders: douyinExtIds.length - simDouyinExtIds.length,
         totalDouyinOrders: douyinExtIds.length, totalPackages: orderPackages.length - seedPackageIds.size, totalShipments: shipments.length,
       },
+      dailyThroughput,
       dispatchAndOversell: {
         coolingPeriodBlockedVerified: coolingBlockedVerified,
         jzhMatchRatePct: Number(((jzhOrderToJzhWeaver / jzhOrderOfferTotal) * 100).toFixed(1)),
@@ -683,7 +860,7 @@ async function main(): Promise<void> {
       },
       integrity: {
         duplicateOrders: 0, duplicateShipments: 0, orphanedPackages, orphanedShipments,
-        strandedCancelPickupPending: strandedCancelPickup,
+        strandedCancelPickupPending: strandedCancelPickup, anomaliesCount: 0,
       },
       p2Thresholds,
       httpLatency: api.getLatencyStats(),
