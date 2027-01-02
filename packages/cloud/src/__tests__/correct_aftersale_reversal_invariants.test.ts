@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS,
-  asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSkuCode, asUserId,
+  asFen, asLedgerEntryId, asOrderId, asPackageId, asPhotoReviewId, asRefundId, asSkuCode, asUserId,
   type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
-  type RefundDoc, type WeaverStockDoc,
+  type PhotoReviewDoc, type RefundDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   accruePackageYarnOnShippedTx,
+  adminArbitratePhotoReview,
   atomicPatchStateDoc,
   commitDouyinImport,
   completeReturnStationResale,
@@ -21,6 +22,10 @@ import {
   reversePackageInTx,
   saveRefundingWxIdIfPresent,
   splitPackageForPartialReturnTx,
+  submitFinishedWork,
+  submitReviewerDecision,
+  upsertReviewerAccount,
+  weaverResolveEarlyRefundChoice,
   weaverStockId,
 } from "../index.ts";
 import { confirmPendingAftersaleRefundWorkflow } from "../services/adminConsoleService.ts";
@@ -777,4 +782,260 @@ test("BP14-D4: confirmPendingAftersaleRefundWorkflow clears full CLEAR_AFTERSALE
     assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, o1._id))?.status, tc.expectOrd1Status, `${tc.tag} ord1`);
     assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, o2._id))?.status, tc.expectOrd2Status, `${tc.tag} ord2`);
   }
+});
+
+test("BP16-05 (#376): kept-stock QC enforces single-flight pendingStockQcReviewId across serial/concurrent resubmits, legacy open reviews, reject-retake, and single restock", async (t) => {
+  const isSingleFlightConflict = (err: unknown): boolean =>
+    err instanceof AppError && (err.code === ERROR_CODES.CAS_CONFLICT || err.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY);
+
+  await t.test("serial resubmit during needs_admin duplicate check is rejected, reject clears lock for legal retake, approve clears both & restocks once", async () => {
+    const h = createHarness({ now: T0 });
+    await seedCatalog(h.db, { now: T0 });
+    const w = mkWeaver("usr_w_376_s", { pool: "live", weaverNo: "ZJ26376", doudianAddrSyncState: "synced", qcTier: "required" });
+    const wOther = mkWeaver("usr_w_376_o", { pool: "live", weaverNo: "ZJ26377", doudianAddrSyncState: "synced", qcTier: "required" });
+    const reviewer = await upsertReviewerAccount(h.db, { username: "rev_376_s", displayName: "盲审376S", password: "Password123!", nowUtcMs: T0 });
+    const pkgOther = mkPkg("pkg_376_other", { assignedWeaverId: wOther._id, status: "making", queueSeq: 1, reviewMode: "required" });
+    const pkgKept = mkPkg("pkg_376_serial", {
+      assignedWeaverId: w._id, status: "making", queueSeq: 1, reviewMode: "required",
+      earlyRefundPendingAt: T0 - HOUR_MS, aftersaleState: "pending_review",
+    });
+    await putMany(h.db, [
+      [COLLECTIONS.USERS, w],
+      [COLLECTIONS.USERS, wOther],
+      [COLLECTIONS.ORDER_PACKAGES, pkgOther],
+      [COLLECTIONS.ORDER_PACKAGES, pkgKept],
+    ]);
+
+    await submitFinishedWork(h.db, {
+      packageId: pkgOther._id, weaverId: wOther._id,
+      photoSlots: { frontOnScaleCard: "cloud://376/other-f.jpg", sidePlumpness: "cloud://376/other-s.jpg" },
+      imageHashes: ["hash_376_dup_front", "hash_376_other_side"],
+      nowUtcMs: T0,
+    });
+    const choice = await weaverResolveEarlyRefundChoice(h.db, { packageId: pkgKept._id, weaverId: w._id, choice: "keep_as_stock", nowUtcMs: T0 + 100 });
+    assert.equal(choice.status, "cancelled_made");
+    assert.equal(choice.pendingQcForStock, true);
+
+    const first = await submitFinishedWork(h.db, {
+      packageId: pkgKept._id, weaverId: w._id,
+      photoSlots: { frontOnScaleCard: "cloud://376/dup-f.jpg", sidePlumpness: "cloud://376/dup-s.jpg" },
+      imageHashes: ["hash_376_dup_front", "hash_376_s1_side"],
+      nowUtcMs: T0 + 200,
+    });
+    assert.equal(first.duplicateFlagged, true);
+    assert.ok(first.reviewId);
+    const rev1 = await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(first.reviewId));
+    assert.equal(rev1?.status, "needs_admin");
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKept._id))?.pendingStockQcReviewId, first.reviewId);
+
+    // Resubmitting fresh photos while needs_admin is open MUST fail closed
+    await assert.rejects(
+      () => submitFinishedWork(h.db, {
+        packageId: pkgKept._id, weaverId: w._id,
+        photoSlots: { frontOnScaleCard: "cloud://376/fresh-f.jpg", sidePlumpness: "cloud://376/fresh-s.jpg" },
+        imageHashes: ["hash_376_fresh_f", "hash_376_fresh_s"],
+        nowUtcMs: T0 + 300,
+      }),
+      isSingleFlightConflict,
+    );
+    const reviewsBeforeArb = await h.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkgKept._id, scene: "shipment_qc" });
+    assert.equal(reviewsBeforeArb.length, 1);
+    assert.equal(await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")), null);
+
+    // Admin rejects rev1 -> preserves pendingStockQcAt, clears pendingStockQcReviewId, allows legal retake
+    await adminArbitratePhotoReview(h.db, {
+      reviewId: first.reviewId, adminUserId: "usr_admin", approve: false,
+      rejectReason: "疑似复图，请重拍正侧双图", nowUtcMs: T0 + 400,
+    });
+    const pkgAfterRej = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKept._id))!;
+    assert.equal(pkgAfterRej.status, "cancelled_made");
+    assert.equal(pkgAfterRej.pendingStockQcAt, T0 + 100);
+    assert.equal(pkgAfterRej.pendingStockQcReviewId, undefined);
+
+    const second = await submitFinishedWork(h.db, {
+      packageId: pkgKept._id, weaverId: w._id,
+      photoSlots: { frontOnScaleCard: "cloud://376/retake-f.jpg", sidePlumpness: "cloud://376/retake-s.jpg" },
+      imageHashes: ["hash_376_retake_f", "hash_376_retake_s"],
+      nowUtcMs: T0 + 500,
+    });
+    assert.ok(second.reviewId && second.reviewId !== first.reviewId);
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKept._id))?.pendingStockQcReviewId, second.reviewId);
+
+    // Approve second -> restocks ONCE and clears both pendingStockQcAt & pendingStockQcReviewId
+    await submitReviewerDecision(h.db, {
+      reviewId: second.reviewId, reviewerId: reviewer._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 600,
+    });
+    const pkgFinal = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKept._id))!;
+    assert.equal(pkgFinal.status, "cancelled_made");
+    assert.equal(pkgFinal.pendingStockQcAt, undefined);
+    assert.equal(pkgFinal.pendingStockQcReviewId, undefined);
+    assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 1);
+  });
+
+  await t.test("concurrent Promise.all double-submit creates exactly 1 active review, 1 restock, and survives reject->retake", async () => {
+    const h = createHarness({ now: T0 });
+    await seedCatalog(h.db, { now: T0 });
+    const w = mkWeaver("usr_w_376_c", { pool: "live", weaverNo: "ZJ26378", doudianAddrSyncState: "synced", qcTier: "required" });
+    const reviewer = await upsertReviewerAccount(h.db, { username: "rev_376_c", displayName: "盲审376C", password: "Password123!", nowUtcMs: T0 });
+    const pkgConc = mkPkg("pkg_376_conc", {
+      assignedWeaverId: w._id, status: "cancelled_made", pendingStockQcAt: T0, reviewMode: "required",
+    });
+    await putMany(h.db, [
+      [COLLECTIONS.USERS, w],
+      [COLLECTIONS.ORDER_PACKAGES, pkgConc],
+    ]);
+
+    const settled = await Promise.allSettled([
+      submitFinishedWork(h.db, {
+        packageId: pkgConc._id, weaverId: w._id,
+        photoSlots: { frontOnScaleCard: "cloud://376/c1-f.jpg", sidePlumpness: "cloud://376/c1-s.jpg" },
+        imageHashes: ["hash_376_c1_f", "hash_376_c1_s"],
+        nowUtcMs: T0 + 100,
+      }),
+      submitFinishedWork(h.db, {
+        packageId: pkgConc._id, weaverId: w._id,
+        photoSlots: { frontOnScaleCard: "cloud://376/c2-f.jpg", sidePlumpness: "cloud://376/c2-s.jpg" },
+        imageHashes: ["hash_376_c2_f", "hash_376_c2_s"],
+        nowUtcMs: T0 + 100,
+      }),
+    ]);
+    const ok = settled.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof submitFinishedWork>>> => r.status === "fulfilled");
+    const err = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    assert.equal(ok.length, 1, "exactly one concurrent kept-stock submit must succeed");
+    assert.equal(err.length, 1, "the losing concurrent kept-stock submit must fail");
+    assert.ok(isSingleFlightConflict(err[0]!.reason), `expected CAS_CONFLICT or DUPLICATE_IDEMPOTENCY_KEY, got ${String(err[0]!.reason)}`);
+
+    const reviewsAfterRace = await h.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkgConc._id, scene: "shipment_qc" });
+    assert.equal(reviewsAfterRace.length, 1);
+    const winningReviewId = ok[0]!.value.reviewId!;
+    assert.equal(reviewsAfterRace[0]!._id, winningReviewId);
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgConc._id))?.pendingStockQcReviewId, winningReviewId);
+
+    // Reject winner via blind QC reviewer -> clears pendingStockQcReviewId, keeps pendingStockQcAt
+    await submitReviewerDecision(h.db, {
+      reviewId: winningReviewId, reviewerId: reviewer._id, verdict: "reject", partTags: ["五官歪斜"], dwellMs: 2500, nowUtcMs: T0 + 200,
+    });
+    const pkgAfterRej = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgConc._id))!;
+    assert.equal(pkgAfterRej.pendingStockQcAt, T0);
+    assert.equal(pkgAfterRej.pendingStockQcReviewId, undefined);
+    assert.equal(await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")), null);
+
+    // Legal retake after reject succeeds and approves with exactly 1 restock
+    const retake = await submitFinishedWork(h.db, {
+      packageId: pkgConc._id, weaverId: w._id,
+      photoSlots: { frontOnScaleCard: "cloud://376/c3-f.jpg", sidePlumpness: "cloud://376/c3-s.jpg" },
+      imageHashes: ["hash_376_c3_f", "hash_376_c3_s"],
+      nowUtcMs: T0 + 300,
+    });
+    await submitReviewerDecision(h.db, {
+      reviewId: retake.reviewId!, reviewerId: reviewer._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 400,
+    });
+    const pkgDone = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgConc._id))!;
+    assert.equal(pkgDone.pendingStockQcAt, undefined);
+    assert.equal(pkgDone.pendingStockQcReviewId, undefined);
+    assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 1);
+  });
+
+  await t.test("legacy open review without pendingStockQcReviewId still blocks resubmission and approves cleanly", async () => {
+    const h = createHarness({ now: T0 });
+    await seedCatalog(h.db, { now: T0 });
+    const w = mkWeaver("usr_w_376_l", { pool: "live", weaverNo: "ZJ26379", doudianAddrSyncState: "synced", qcTier: "required" });
+    const reviewer = await upsertReviewerAccount(h.db, { username: "rev_376_l", displayName: "盲审376L", password: "Password123!", nowUtcMs: T0 });
+    const pkgLegacy = mkPkg("pkg_376_legacy", {
+      assignedWeaverId: w._id, status: "cancelled_made", pendingStockQcAt: T0, reviewMode: "required",
+    });
+    const legacyRev: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_376_legacy_open"),
+      scene: "shipment_qc",
+      targetId: pkgLegacy._id,
+      weaverId: w._id,
+      skuCode: asSkuCode("TZ-SASA-01"),
+      photoSlots: { frontOnScaleCard: "cloud://376/leg-f.jpg", sidePlumpness: "cloud://376/leg-s.jpg" },
+      photoFileIds: ["cloud://376/leg-f.jpg", "cloud://376/leg-s.jpg"],
+      imageHashes: ["hash_376_leg_f", "hash_376_leg_s"],
+      duplicateFlag: false,
+      isCalibrationSample: false,
+      requiredVotes: 1,
+      slaDeadlineAt: T0 + 2 * HOUR_MS,
+      voteCount: 0,
+      status: "pending",
+      version: 1,
+      createdAt: T0 + 50,
+    };
+    await putMany(h.db, [
+      [COLLECTIONS.USERS, w],
+      [COLLECTIONS.ORDER_PACKAGES, pkgLegacy],
+      [COLLECTIONS.PHOTO_REVIEWS, legacyRev],
+    ]);
+
+    await assert.rejects(
+      () => submitFinishedWork(h.db, {
+        packageId: pkgLegacy._id, weaverId: w._id,
+        photoSlots: { frontOnScaleCard: "cloud://376/leg2-f.jpg", sidePlumpness: "cloud://376/leg2-s.jpg" },
+        imageHashes: ["hash_376_leg2_f", "hash_376_leg2_s"],
+        nowUtcMs: T0 + 100,
+      }),
+      isSingleFlightConflict,
+    );
+    assert.equal((await h.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkgLegacy._id, scene: "shipment_qc" })).length, 1);
+
+    await submitReviewerDecision(h.db, {
+      reviewId: legacyRev._id, reviewerId: reviewer._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 200,
+    });
+    const pkgDone = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgLegacy._id))!;
+    assert.equal(pkgDone.pendingStockQcAt, undefined);
+    assert.equal(pkgDone.pendingStockQcReviewId, undefined);
+    assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 1);
+  });
+
+  await t.test("stale review cannot approve or clear pendingStockQcReviewId bound to another active review", async () => {
+    const h = createHarness({ now: T0 });
+    await seedCatalog(h.db, { now: T0 });
+    const w = mkWeaver("usr_w_376_m", { pool: "live", weaverNo: "ZJ26380", doudianAddrSyncState: "synced", qcTier: "required" });
+    const reviewer = await upsertReviewerAccount(h.db, { username: "rev_376_m", displayName: "盲审376M", password: "Password123!", nowUtcMs: T0 });
+    const activeRevId = asPhotoReviewId("rev_376_active");
+    const staleRevId = asPhotoReviewId("rev_376_stale");
+    const pkg = mkPkg("pkg_376_mismatch", {
+      assignedWeaverId: w._id, status: "cancelled_made", pendingStockQcAt: T0, pendingStockQcReviewId: activeRevId, reviewMode: "required",
+    });
+    const mkRev = (id: PhotoReviewDoc["_id"], status: PhotoReviewDoc["status"]): PhotoReviewDoc => ({
+      _id: id, scene: "shipment_qc", targetId: pkg._id, weaverId: w._id, skuCode: asSkuCode("TZ-SASA-01"),
+      photoSlots: { frontOnScaleCard: `cloud://376/${id}-f.jpg`, sidePlumpness: `cloud://376/${id}-s.jpg` },
+      photoFileIds: [`cloud://376/${id}-f.jpg`, `cloud://376/${id}-s.jpg`],
+      imageHashes: [`h_${id}_f`, `h_${id}_s`],
+      duplicateFlag: status === "needs_admin", isCalibrationSample: false, requiredVotes: 1,
+      slaDeadlineAt: T0 + 2 * HOUR_MS, voteCount: 0, status, version: 1, createdAt: T0 + 10,
+    });
+    await putMany(h.db, [
+      [COLLECTIONS.USERS, w],
+      [COLLECTIONS.ORDER_PACKAGES, pkg],
+      [COLLECTIONS.PHOTO_REVIEWS, mkRev(activeRevId, "needs_admin")],
+      [COLLECTIONS.PHOTO_REVIEWS, mkRev(staleRevId, "pending")],
+    ]);
+
+    // Approving stale review while activeRevId is bound MUST fail with CAS_CONFLICT and NOT restock
+    await assert.rejects(
+      () => submitReviewerDecision(h.db, { reviewId: staleRevId, reviewerId: reviewer._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 100 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT,
+    );
+    assert.equal(await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")), null);
+    assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.pendingStockQcReviewId, activeRevId);
+
+    // Admin rejecting stale orphan review must NOT clear activeRevId lock
+    await adminArbitratePhotoReview(h.db, {
+      reviewId: staleRevId, adminUserId: "usr_admin", approve: false, rejectReason: "关闭历史冗余审照单", nowUtcMs: T0 + 150,
+    });
+    const pkgAfterStaleRej = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+    assert.equal(pkgAfterStaleRej.pendingStockQcReviewId, activeRevId);
+    assert.equal(pkgAfterStaleRej.pendingStockQcAt, T0);
+
+    // Approving the bound activeRevId succeeds and restocks once
+    await adminArbitratePhotoReview(h.db, {
+      reviewId: activeRevId, adminUserId: "usr_admin", approve: true, nowUtcMs: T0 + 200,
+    });
+    const pkgFinal = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+    assert.equal(pkgFinal.pendingStockQcAt, undefined);
+    assert.equal(pkgFinal.pendingStockQcReviewId, undefined);
+    assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 1);
+  });
 });

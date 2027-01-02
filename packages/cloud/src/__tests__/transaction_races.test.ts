@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { AppError, CLOUD_INDEX_SPEC, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asTrackingNo, asUserId, asWeaverAccountId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, classifyReservedConfigKey, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, getSystemConfig, handleKuaidi100Webhook, handleWxPaySuccessWebhook, holdPackageByAdmin, isHardProtectedConfigKey, ledgerKeyPay, listOpenDeadLetters, loginOrMergeUser, mergeSystemConfig, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, reserveUniqueKeyTx, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertConfigDocAtomic, upsertReviewerAccount, upsertSystemConfig, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { AppError, CLOUD_INDEX_SPEC, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asPhotoReviewId, asRefundId, asSettlementBatchId, asTicketId, asTrackingNo, asUserId, asWeaverAccountId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { DLQ_INVARIANT_QUARANTINE_SCENE, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminArbitratePhotoReview, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, classifyReservedConfigKey, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, getSystemConfig, handleKuaidi100Webhook, handleWxPaySuccessWebhook, holdPackageByAdmin, isHardProtectedConfigKey, ledgerKeyPay, listOpenDeadLetters, loginOrMergeUser, mergeSystemConfig, patchUserFieldsAtomic, paymentId, postLedgerEntry, postLedgerPair, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, reserveUniqueKeyTx, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, syncWeaverDoudianAddressService, upsertConfigDocAtomic, upsertReviewerAccount, upsertSystemConfig, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, weaverStockId, withAllocatedWeaverShortCodeTx, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -1690,4 +1690,77 @@ test("BP14-D9 /interrogate regressions: TOCTOU guards, DLQ hygiene, anti-starvat
     },
   );
   assert.deepEqual([slowCancelCount, dlRes.checked, dlRes.completed], [1, 1, 1]);
+});
+
+test("BP16-05 (#376) race: concurrent kept-stock QC submits (dup vs fresh, skip vs skip) allow exactly 1 winner and 1 restock via tx.get + pkg.version OCC", async () => {
+  const isConflict = (err: unknown) => err instanceof AppError && (err.code === ERROR_CODES.CAS_CONFLICT || err.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY);
+
+  // 1) Duplicate (needs_admin) racing against fresh (pending) on the same cancelled_made + pendingStockQcAt package
+  const db1 = new InMemoryDb();
+  await seedCatalog(db1, { now: T0 });
+  const w1 = mkWeaver("usr_w_376_r1", { pool: "live", qcTier: "required" });
+  const wOther = mkWeaver("usr_w_376_r1o", { pool: "live", qcTier: "required" });
+  const reviewer = await upsertReviewerAccount(db1, { username: "rev_376_r1", displayName: "盲审376R1", password: "Password123!", nowUtcMs: T0 });
+  const pkgOther = mkPkg("pkg_376_r1_other", { assignedWeaverId: wOther._id, status: "making", queueSeq: 1, reviewMode: "required" });
+  const pkg1 = mkPkg("pkg_376_r1", { assignedWeaverId: w1._id, status: "cancelled_made", pendingStockQcAt: T0, reviewMode: "required" });
+  await putMany(db1, [[COLLECTIONS.USERS, w1], [COLLECTIONS.USERS, wOther], [COLLECTIONS.ORDER_PACKAGES, pkgOther], [COLLECTIONS.ORDER_PACKAGES, pkg1]]);
+  await submitFinishedWork(db1, {
+    packageId: pkgOther._id, weaverId: wOther._id,
+    photoSlots: { frontOnScaleCard: "cloud://376r/o-f.jpg", sidePlumpness: "cloud://376r/o-s.jpg" },
+    imageHashes: ["h_376r_dup", "h_376r_o_s"], nowUtcMs: T0,
+  });
+
+  const race1 = await Promise.allSettled([
+    submitFinishedWork(db1, {
+      packageId: pkg1._id, weaverId: w1._id,
+      photoSlots: { frontOnScaleCard: "cloud://376r/d-f.jpg", sidePlumpness: "cloud://376r/d-s.jpg" },
+      imageHashes: ["h_376r_dup", "h_376r_d_s"], nowUtcMs: T0 + 100,
+    }),
+    submitFinishedWork(db1, {
+      packageId: pkg1._id, weaverId: w1._id,
+      photoSlots: { frontOnScaleCard: "cloud://376r/n-f.jpg", sidePlumpness: "cloud://376r/n-s.jpg" },
+      imageHashes: ["h_376r_n_f", "h_376r_n_s"], nowUtcMs: T0 + 100,
+    }),
+  ]);
+  const ok1 = race1.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof submitFinishedWork>>> => r.status === "fulfilled");
+  const err1 = race1.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([ok1.length, err1.length, isConflict(err1[0]?.reason)], [1, 1, true]);
+  const revs1 = await db1.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg1._id, scene: "shipment_qc" });
+  assert.equal(revs1.length, 1);
+  assert.equal((await db1.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg1._id))?.pendingStockQcReviewId, revs1[0]!._id);
+
+  if (revs1[0]!.status === "needs_admin") {
+    await adminArbitratePhotoReview(db1, { reviewId: revs1[0]!._id, adminUserId: "usr_admin", approve: true, nowUtcMs: T0 + 200 });
+  } else {
+    await submitReviewerDecision(db1, { reviewId: revs1[0]!._id, reviewerId: reviewer._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 200 });
+  }
+  const pkg1Final = (await db1.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg1._id))!;
+  assert.deepEqual([pkg1Final.pendingStockQcAt, pkg1Final.pendingStockQcReviewId, (await db1.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w1._id, "TZ-SASA-01")))?.availableQty], [undefined, undefined, 1]);
+
+  // 2) Concurrent skip-review kept-stock submissions: only 1 archived_skip review and 1 restock
+  const db2 = new InMemoryDb();
+  await seedCatalog(db2, { now: T0 });
+  const w2 = mkWeaver("usr_w_376_r2", { pool: "live", qcTier: "skip" });
+  const pkg2 = mkPkg("pkg_376_r2", { assignedWeaverId: w2._id, status: "cancelled_made", pendingStockQcAt: T0, reviewMode: "skip" });
+  await putMany(db2, [[COLLECTIONS.USERS, w2], [COLLECTIONS.ORDER_PACKAGES, pkg2]]);
+  const race2 = await Promise.allSettled([
+    submitFinishedWork(db2, {
+      packageId: pkg2._id, weaverId: w2._id,
+      photoSlots: { frontOnScaleCard: "cloud://376r/s1-f.jpg", sidePlumpness: "cloud://376r/s1-s.jpg" },
+      imageHashes: ["h_376r_s1_f", "h_376r_s1_s"], nowUtcMs: T0 + 100,
+    }),
+    submitFinishedWork(db2, {
+      packageId: pkg2._id, weaverId: w2._id,
+      photoSlots: { frontOnScaleCard: "cloud://376r/s2-f.jpg", sidePlumpness: "cloud://376r/s2-s.jpg" },
+      imageHashes: ["h_376r_s2_f", "h_376r_s2_s"], nowUtcMs: T0 + 100,
+    }),
+  ]);
+  const ok2 = race2.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof submitFinishedWork>>> => r.status === "fulfilled");
+  const err2 = race2.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([ok2.length, err2.length, isConflict(err2[0]?.reason)], [1, 1, true]);
+  const revs2 = await db2.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg2._id, scene: "shipment_qc" });
+  assert.equal(revs2.length, 1);
+  assert.equal((await db2.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(ok2[0]!.value.reviewId!)))?.status, "archived_skip");
+  const pkg2Final = (await db2.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg2._id))!;
+  assert.deepEqual([pkg2Final.pendingStockQcAt, pkg2Final.pendingStockQcReviewId, (await db2.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w2._id, "TZ-SASA-01")))?.availableQty], [undefined, undefined, 1]);
 });

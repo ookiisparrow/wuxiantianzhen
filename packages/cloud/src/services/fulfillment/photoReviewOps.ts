@@ -9,7 +9,7 @@ import { hashReviewerPassword, sanitizeReviewerForClient, verifyReviewerPassword
 import { getManyByIds, isRetryableTxConflictError, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { applyFunnelReviewOutcomeTx, approveFunnelReviewTx } from "../../kit/funnelTransition.ts";
 import { newReviewId, recruitFunnelId, reviewDecisionId, reviewerAccountId } from "../../kit/ids.ts";
-import { casPatchDoc, closeOpenQcReviewsTx, formatPackageItemsSummary, hasActiveAftersaleFreeze, isCancelledNonKeptStockPkg, isKeptStockQcPkg } from "../../kit/orderLifecycle.ts";
+import { casPatchDoc, closeOpenQcReviewsTx, formatPackageItemsSummary, hasActiveAftersaleFreeze, isCancelledNonKeptStockPkg, isKeptStockQcPkg, mustCasPatchDoc } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
 import { BatchSystemicFaultTracker, runQuarantinedEntityStep } from "../../kit/resilience.ts";
 import { applyQcOutcomeToWeaverUser } from "../../kit/speed.ts";
@@ -171,7 +171,19 @@ async function dispatchReviewOutcomeTx(
   if (rev.scene === "shipment_qc") {
     const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(String(rev.targetId)));
     if (isKeptStockQcPkg(pkg)) {
-      if (approved) await finalizeKeptStockQcApprovalTx(tx, pkg!, now);
+      if (approved) {
+        await finalizeKeptStockQcApprovalTx(tx, pkg!, now, undefined, rev._id);
+      } else if (pkg!.pendingStockQcReviewId === rev._id) {
+        await mustCasPatchDoc(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          pkg!,
+          { pendingStockQcReviewId: undefined },
+          now,
+          "入库审核状态并发变更，请重试",
+          (cur) => isKeptStockQcPkg(cur) && cur.pendingStockQcReviewId === rev._id,
+        );
+      }
       return undefined;
     }
     if (isCancelledNonKeptStockPkg(pkg)) {

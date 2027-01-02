@@ -142,7 +142,7 @@ export interface OrderPackageDoc {
   assignedWeaverId?: UserId; queueSeq?: number; isReadyStockReuse: boolean; reservedStockDocId?: WeaverStockId;
   attemptCount: number; lastManualResetAttempt?: number; reviewMode: "required" | "sampled" | "skip";
   bagQrCode?: string; passportClaimedByUserId?: UserId; passportClaimedAt?: number; dispatchableAt: number; promisedShipDeadlineAt?: number;
-  doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number; pendingStockQcAt?: number;
+  doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number; pendingStockQcAt?: number; pendingStockQcReviewId?: PhotoReviewId;
   aftersaleState?: PackageAftersaleState; aftersaleOrderIds?: string[]; aftersaleRequestedAt?: number;
   confirmedRefundOrderIds?: string[]; pendingAftersaleOrderIds?: string[];
   orderAftersaleMap?: Record<string, "pending_review" | "confirmed">;
