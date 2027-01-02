@@ -4,7 +4,7 @@ import {
   checkManualHoldOverdue, getStateWatchRule, isNeedsAdminReviewOverdue, isSettlementBatchOverdue, resolveNeedsAdminSinceMs,
   type OrderPackageDoc, type OrderPackageStatus, type PhotoReviewDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
-import { ensureIdempotentAlertTicket } from "./alerts.ts";
+import { ensureAlertTicketForOpenReview, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { runBounded } from "./concurrency.ts";
 import { getManyByIds, type DbAdapter } from "./db.ts";
 
@@ -273,7 +273,9 @@ export async function sweepStaleStates(
     staleNeedsAdmin.push({ rev, ageHours: Number((Math.max(0, nowUtcMs - sinceAt) / HOUR_MS).toFixed(1)) });
   }
   await runBounded(staleNeedsAdmin, SWEEP_CONCURRENCY, async (item) => {
-    const createdOrReopened = await ensureIdempotentAlertTicket(db, {
+    const createdOrReopened = await ensureAlertTicketForOpenReview(db, {
+      reviewId: item.rev._id,
+      allowedStatuses: ["needs_admin"],
       _id: `tkt_watch_qc_needs_admin_${item.rev._id}`,
       userId: item.rev.weaverId || "admin",
       role: "weaver",

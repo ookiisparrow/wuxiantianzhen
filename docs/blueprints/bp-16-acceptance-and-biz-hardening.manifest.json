@@ -130,9 +130,11 @@
       "id": "BP16-02",
       "title": "#375 盲审重复图与 14h 超时告警工单事务防竞态残留",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "netProdLines": 40,
+      "cloudBundleBytes": 975680,
       "dependsOn": [
         "BP16-01"
       ],
@@ -140,7 +142,7 @@
         "packages/cloud/src/kit/alerts.ts",
         "packages/cloud/src/kit/transition.ts",
         "packages/cloud/src/services/fulfillment.ts",
-        "packages/cloud/src/services/governance/stateWatch.ts"
+        "packages/cloud/src/kit/stateWatch.ts"
       ],
       "formalModels": [
         "blind-qc-sla"

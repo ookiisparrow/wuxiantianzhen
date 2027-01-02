@@ -354,7 +354,9 @@ export async function insertPhotoReviewTx(tx: TxDbAdapter, doc: PhotoReviewDoc, 
   if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "PHOTO_REVIEWS 创建必须在事务内执行");
   if (!(await tx.insert(COLLECTIONS.PHOTO_REVIEWS, doc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
 }
-const QC_REVIEW_ALERT_TICKET_PREFIXES = ["tkt_qc_dup_", "tkt_qc_sla_", "tkt_watch_qc_needs_admin_"] as const;
+export const QC_REVIEW_ALERT_TICKET_PREFIXES = ["tkt_qc_dup_", "tkt_qc_sla_", "tkt_watch_qc_needs_admin_"] as const;
+export const isQcReviewAlertTicketId = (ticketId: string): boolean =>
+  QC_REVIEW_ALERT_TICKET_PREFIXES.some((prefix) => ticketId.startsWith(prefix));
 
 async function resolveQcReviewAlertTicketsTx(
   tx: TxDbAdapter,
