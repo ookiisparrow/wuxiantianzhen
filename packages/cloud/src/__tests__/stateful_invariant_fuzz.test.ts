@@ -141,8 +141,22 @@ async function assertGlobalInvariants(
   }
 }
 
-test("Stateful property-based fuzzing: 60 seeded multi-topology sequences x 25 interleaved steps (1,500 transitions) preserve all 5 global invariants", async () => {
-  const SEQUENCES = 60;
+const DEFAULT_FC_NUM_RUNS = 60;
+
+export function parsePositiveIntEnv(raw: string | undefined, defaultValue: number, envName: string): number {
+  if (raw === undefined) return defaultValue;
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`Invalid ${envName}: expected positive integer, got ${JSON.stringify(raw)}`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`Invalid ${envName}: out of safe positive integer range, got ${JSON.stringify(raw)}`);
+  }
+  return parsed;
+}
+
+test("Stateful property-based fuzzing: seeded multi-topology sequences x 25 interleaved steps preserve all 5 global invariants", async (t) => {
+  const SEQUENCES = parsePositiveIntEnv(process.env.FC_NUM_RUNS, DEFAULT_FC_NUM_RUNS, "FC_NUM_RUNS");
   const STEPS_PER_SEQ = 25;
   let totalStepsExecuted = 0;
 
@@ -357,4 +371,12 @@ test("Stateful property-based fuzzing: 60 seeded multi-topology sequences x 25 i
   }
 
   assert.equal(totalStepsExecuted, SEQUENCES * STEPS_PER_SEQ);
+  t.diagnostic(
+    `[FC_FUZZ_PROOF] ${JSON.stringify({
+      suite: "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts",
+      numRuns: SEQUENCES,
+      stepsPerRun: STEPS_PER_SEQ,
+      executedModelCommands: totalStepsExecuted,
+    })}`,
+  );
 });

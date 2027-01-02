@@ -6,6 +6,11 @@ import { assertFinalReconcileResponse } from "./financeValidators.ts";
 import { P2_REQUIRED_CHECKS } from "./receiptScenarioRules.ts";
 import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
 
+export interface TapOkTest {
+  num: number;
+  title: string;
+}
+
 export interface TapSummary {
   tests: number | null;
   pass: number | null;
@@ -15,20 +20,30 @@ export interface TapSummary {
   todo: number | null;
   okCount: number;
   notOkCount: number;
+  bailOutCount: number;
+  planCount: number | null;
+  duplicatePlanLines: boolean;
+  okTests: TapOkTest[];
   duplicateSummaryBlocks: boolean;
   skippedLines: string[];
 }
 
 export function parseNodeTapSummary(tapText: string): TapSummary {
+  const normalized = tapText.replace(/\r\n/g, "\n");
   const allNums = (key: string): number[] =>
-    [...tapText.matchAll(new RegExp(`^#\\s+${key}\\s+(\\d+)\\s*$`, "gm"))].map((m) => Number(m[1]));
+    [...normalized.matchAll(new RegExp(`^#\\s+${key}\\s+(\\d+)\\s*$`, "gm"))].map((m) => Number(m[1]));
   const testNums = allNums("tests");
   const passNums = allNums("pass");
+  const planNums = [...normalized.matchAll(/^1\.\.(\d+)\s*$/gm)].map((m) => Number(m[1]));
   const sumOrNull = (vals: number[]): number | null =>
     vals.length === 0 ? null : vals.reduce((acc, n) => acc + n, 0);
-  const skippedLines = [...tapText.matchAll(/^\s*(?:ok|not ok)\s+\d+\s+-\s+(.+?#\s*(?:SKIP|TODO).*)$/gm)].map((m) => m[1]!.trim());
-  const okCount = [...tapText.matchAll(/^ok\s+\d+\s+-/gm)].length;
-  const notOkCount = [...tapText.matchAll(/^not ok\s+\d+\b/gm)].length;
+  const skippedLines = [...normalized.matchAll(/^\s*(?:ok|not ok)\s+\d+\s+-\s+(.+?#\s*(?:SKIP|TODO).*)$/gm)].map((m) => m[1]!.trim());
+  const okTests: TapOkTest[] = [...normalized.matchAll(/^ok\s+(\d+)\s+-\s+(.+)$/gm)].map((m) => ({
+    num: Number(m[1]),
+    title: m[2]!.trim(),
+  }));
+  const notOkCount = [...normalized.matchAll(/^\s*not ok\s+\d+\b/gm)].length;
+  const bailOutCount = [...normalized.matchAll(/^\s*Bail out!/gm)].length;
   return {
     tests: testNums.length === 1 ? testNums[0]! : null,
     pass: passNums.length === 1 ? passNums[0]! : null,
@@ -36,8 +51,12 @@ export function parseNodeTapSummary(tapText: string): TapSummary {
     cancelled: sumOrNull(allNums("cancelled")),
     skipped: sumOrNull(allNums("skipped")),
     todo: sumOrNull(allNums("todo")),
-    okCount,
+    okCount: okTests.length,
     notOkCount,
+    bailOutCount,
+    planCount: planNums.length === 1 ? planNums[0]! : null,
+    duplicatePlanLines: planNums.length > 1,
+    okTests,
     duplicateSummaryBlocks: testNums.length > 1 || passNums.length > 1,
     skippedLines,
   };
@@ -50,6 +69,45 @@ export const P2_FUZZ_SUITES = [
   "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts",
   "packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts",
 ] as const;
+
+export type P2FuzzSuite = (typeof P2_FUZZ_SUITES)[number];
+
+export const P2_FUZZ_MIN_RUNS = 500;
+export const P2_FUZZ_MIN_EXECUTED_COMMANDS = 5000;
+export const P2_FUZZ_PROOF_SUITE: P2FuzzSuite = "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts";
+
+export const P2_FUZZ_SUITE_REQUIRED_TESTS: Readonly<Record<P2FuzzSuite, readonly string[]>> = {
+  "packages/shared/src/__tests__/wave1_properties.test.ts": [
+    "Wave 1 property: calculateBomMaterialCost stays integer-safe, >= net cost, and monotonic in wasteRateBp",
+    "Wave 1 property: isCorruptedExcelOrderId accepts 16-22 digit IDs and rejects scientific or precision-truncated IDs",
+    "Wave 1 property: extractWeaverShortCode round-trips D1-<province><year><seq>-<name> aliases",
+    "Wave 1 property: computeTaxBrakeSafeStock keeps adjustedSafeQty within [readyStockQty, max(baseSafeQty, readyStockQty)] and zeroes craftCapQty past hardStop",
+    "Wave 1 regression: csvParsers aligns orderType/aftersale/spot aliases and handles dirty GB18030 bytes safely",
+    "BP14-D4: shared package status sets, tightened Law6, and structured csvParsers fatalWarnings",
+  ],
+  "packages/cloud/src/__tests__/fast_check_invariants.test.ts": [
+    "Wave 1 regression: dispatchTickLock is hard-protected from admin config mutation",
+    "Wave 1 property (fc.scheduler): concurrent accruals and yarn debits always preserve double-entry balance and non-negative pools",
+  ],
+  "packages/cloud/src/__tests__/stateful_conformance.test.ts": [
+    "Suite 1: DispatchReship.tla stateful trace conformance across real cloud actions",
+    "Suite 2: Ready-stock buyer.createOrder x gateway ok/failed/circuit_open x expiration watchdog preserves zero leaked reservations and ledger balance",
+    "Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and duplicate package across active settlement batches",
+    "Suite 3 Mutant 2 (Law 2): rejects leaked WeaverStockDoc reservation pointing to a closed OrderDoc",
+    "Suite 3 Mutant 3 (Law 3 / Law 6): blocks overlapping confirmedRefundOrderIds & pendingAftersaleOrderIds on write and in world oracle",
+    "Suite 3 Mutant 4 (Law 4): rejects duplicate live Doudian tracks (AtMostOneLiveBooking) and untracked live tracks (NoSilentLiveBooking)",
+    "Suite 3 Mutant 5 (Law 5): rejects duplicate pending DispatchOfferDocs on the same package",
+    "Suite 3 Mutant 6 (Law 3): detects orphan orderPackage references and InMemoryDb rejects orphan writes atomically",
+  ],
+  "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts": [
+    "Stateful property-based fuzzing: seeded multi-topology sequences x 25 interleaved steps preserve all 5 global invariants",
+  ],
+  "packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts": [
+    "WAL Crash & Fail-Closed: DispatchWalStuckError preserves unmatched 'submitting' dispatch & reship WAL across restart",
+    "Ambiguous booking outcome, circuit_open, and risk-pause preserve disk WAL fail-closed",
+    "Stateful WAL crash & reship conformance (fast-check fc.commands + fc.asyncModelRun)",
+  ],
+};
 
 export const P2_SOAK_INVARIANTS = [
   "no_stale_open_state_without_ticket",
@@ -67,6 +125,89 @@ export const P2_FORMAL_MODELS = [
   "webhook-out-of-order",
   "blind-qc-sla",
 ] as const;
+
+export type P2FormalModelSlug = (typeof P2_FORMAL_MODELS)[number];
+
+export interface P2FormalModelSpec {
+  moduleName: string;
+  mainCfgFilename: string;
+  minMainInvariants: number;
+  mutantExpectations: Readonly<Record<string, readonly string[]>>;
+}
+
+export const P2_FORMAL_MODEL_SPECS: Readonly<Record<P2FormalModelSlug, P2FormalModelSpec>> = {
+  "dispatch-reship": {
+    moduleName: "DispatchReship",
+    mainCfgFilename: "DispatchReship.cfg",
+    minMainInvariants: 3,
+    mutantExpectations: {
+      no_wal_stuck_fail_closed: ["NoSilentLiveBooking", "AtMostOneLiveBooking"],
+      no_cancelled_live_track_alert: ["NoSilentLiveBooking"],
+      no_pre_gate_wal_reconcile: ["AtMostOneLiveBooking"],
+      no_reship_cancel_before_book: ["AtMostOneLiveBooking"],
+      no_skip_voided_track_on_active: ["NoSilentLiveBooking"],
+    },
+  },
+  "order-split-stock": {
+    moduleName: "OrderSplitStock",
+    mainCfgFilename: "OrderSplitStock.cfg",
+    minMainInvariants: 5,
+    mutantExpectations: {
+      no_sibling_poison_isolation: ["NoPoisonedSiblingDispatched"],
+      no_partial_refund_split_freeze: ["NoStaleWaybillShippedAfterSplit"],
+      no_circuit_open_stock_rollback: ["StockReservationConservation"],
+      no_sku_qty_conservation: ["SkuQuantityConservation"],
+    },
+  },
+  "payout-settlement": {
+    moduleName: "PayoutSettlement",
+    mainCfgFilename: "PayoutSettlement.cfg",
+    minMainInvariants: 5,
+    mutantExpectations: {
+      no_idempotent_payout_key: ["NoDuplicatePayoutPerPackage"],
+      no_lease_fence_on_commit: ["NoSupersededLeaseOrVoidedConfirm"],
+      no_balanced_bounce_ledger: ["DoubleEntryLedgerBalanced"],
+      allow_bounce_after_payout: ["PartialBouncePreservesUnpaidObligation"],
+      no_void_payout_guard: ["NoSupersededLeaseOrVoidedConfirm"],
+    },
+  },
+  "cron-lease-watchdog": {
+    moduleName: "CronLeaseWatchdog",
+    mainCfgFilename: "CronLeaseWatchdog.cfg",
+    minMainInvariants: 7,
+    mutantExpectations: {
+      no_cas_acquire: ["NoDualValidLeaseInCritical"],
+      no_fenced_release: ["LeaseTokenOwnership"],
+      watchdog_ignores_active_lease: ["WatchdogNoActiveOverlap"],
+      no_ttl_expiry_reclaim: ["NoSwallowedExpiredLease"],
+      no_exhaustion_alert: ["ExhaustedFailureAlerts"],
+    },
+  },
+  "webhook-out-of-order": {
+    moduleName: "WebhookOutOfOrder",
+    mainCfgFilename: "WebhookOutOfOrder.cfg",
+    minMainInvariants: 5,
+    mutantExpectations: {
+      allow_signed_regress: ["ShipmentMonotonicAfterTerminal"],
+      no_gen_guard: ["StaleCourierGenerationIgnored"],
+      no_late_pay_manual_hold: ["LatePayNeverDispatchesSilently"],
+      no_pay_ledger_idempotency: ["PayLedgerIdempotent"],
+      no_task_id_guard: ["StaleCourierGenerationIgnored"],
+      no_tx_recheck_toctou: ["StaleCourierGenerationIgnored"],
+    },
+  },
+  "blind-qc-sla": {
+    moduleName: "BlindQcSla",
+    mainCfgFilename: "BlindQcSla.cfg",
+    minMainInvariants: 5,
+    mutantExpectations: {
+      allow_self_review: ["NoSelfReviewEverDecides"],
+      sla_timeout_auto_approves: ["SlaTimeoutNeverAutoApproves"],
+      drop_photo_review_cas: ["SingleFinalDecisionPerReview"],
+      cancelled_pkg_to_ready_to_ship: ["CancelledPackageNeverEntersReadyToShip"],
+    },
+  },
+};
 
 export const CLOUD_BUNDLE_HARD_CAP_BYTES = 990 * 1024;
 export const CLOUD_BUNDLE_MIN_HEADROOM_BYTES = 15 * 1024;
@@ -314,6 +455,262 @@ function assertZeroInvariantAudit(audit: PersistedInvariantAudit, label: string)
   assert.equal(audit.accountDriftCount, 0, `${label}: accountDriftCount must be 0, got ${audit.accountDriftCount}`);
 }
 
+const FORMAL_CONFLICT_PATTERNS: readonly RegExp[] = [
+  /^\s*\[(?:FAIL|WARN|SIDECAR|PARITY|CONFIG|SANY|CLI)\]/m,
+  /^\s*\[error\]/im,
+  /\bNOT CAUGHT\b|\bDeadlock reached\b|Error:\s+Invariant\s+\w+\s+is\s+violated|TLA\+\s+syntax\/semantic\/config\s+error|unexpected TLC termination|Structural model\/sidecar\/config drift detected/,
+];
+
+function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: string): void {
+  assert.equal(fuzz.ok, true, "01-fuzz-500.json ok must be true");
+  assert.equal(Number(fuzz.fcNumRuns), P2_FUZZ_MIN_RUNS, `01-fuzz-500.json fcNumRuns must be ${P2_FUZZ_MIN_RUNS}, got ${String(fuzz.fcNumRuns)}`);
+  const suites = Array.isArray(fuzz.suites) ? fuzz.suites.map(String) : [];
+  for (const reqSuite of P2_FUZZ_SUITES) {
+    assert(suites.includes(reqSuite), `01-fuzz-500.json missing fuzz suite "${reqSuite}"`);
+  }
+  const uniqueSuites = new Set(suites);
+  assert.equal(suites.length, P2_FUZZ_SUITES.length, `01-fuzz-500.json suites length (${suites.length}) must equal ${P2_FUZZ_SUITES.length}`);
+  assert.equal(uniqueSuites.size, P2_FUZZ_SUITES.length, "01-fuzz-500.json suites contains duplicates");
+
+  const tap = parseNodeTapSummary(tapText);
+  assert(!tap.duplicateSummaryBlocks, "01-fuzz-500.tap.log contains duplicate TAP summary blocks");
+  assert(!tap.duplicatePlanLines, "01-fuzz-500.tap.log contains duplicate TAP plan lines");
+  assert.equal(tap.bailOutCount, 0, `01-fuzz-500.tap.log contains Bail out! (${tap.bailOutCount})`);
+  assert(tap.tests !== null && tap.pass !== null && tap.pass >= P2_FUZZ_SUITES.length, `01-fuzz-500.tap.log invalid TAP pass count: ${String(tap.pass)}`);
+  assert.equal(tap.tests, tap.pass, `01-fuzz-500.tap.log tests (${tap.tests}) != pass (${tap.pass})`);
+  assert.equal(tap.planCount, tap.tests, `01-fuzz-500.tap.log plan 1..${String(tap.planCount)} != tests (${tap.tests})`);
+  assert.equal(tap.notOkCount, 0, `01-fuzz-500.tap.log has notOkCount=${tap.notOkCount}`);
+  assert.equal(tap.okCount, tap.tests, `01-fuzz-500.tap.log okCount (${tap.okCount}) != tests (${tap.tests})`);
+  assert.equal(Number(fuzz.tests), tap.tests, `01-fuzz-500.json tests (${String(fuzz.tests)}) != TAP (${tap.tests})`);
+  assert.equal(Number(fuzz.pass), tap.pass, `01-fuzz-500.json pass (${String(fuzz.pass)}) != TAP (${tap.pass})`);
+  assert.equal(Number(fuzz.fail), 0, `01-fuzz-500.json fail must be 0, got ${String(fuzz.fail)}`);
+  assert.equal(Number(fuzz.skipped), 0, `01-fuzz-500.json skipped must be 0, got ${String(fuzz.skipped)}`);
+  assert.equal(Number(fuzz.todo), 0, `01-fuzz-500.json todo must be 0, got ${String(fuzz.todo)}`);
+  assert.equal(tap.fail ?? 0, 0, `01-fuzz-500.tap.log has fail=${String(tap.fail)}`);
+  assert.equal(tap.cancelled ?? 0, 0, `01-fuzz-500.tap.log has cancelled=${String(tap.cancelled)}`);
+  assert.equal(tap.skipped ?? 0, 0, `01-fuzz-500.tap.log has skipped=${String(tap.skipped)}`);
+  assert.equal(tap.todo ?? 0, 0, `01-fuzz-500.tap.log has todo=${String(tap.todo)}`);
+  assert.equal(tap.skippedLines.length, 0, `01-fuzz-500.tap.log has skippedLines=${tap.skippedLines.length}`);
+
+  const seenTitles = new Set<string>();
+  for (let i = 0; i < tap.okTests.length; i++) {
+    const entry = tap.okTests[i]!;
+    assert.equal(entry.num, i + 1, `01-fuzz-500.tap.log non-contiguous TAP ok index: expected ${i + 1}, got ${entry.num}`);
+    assert(!seenTitles.has(entry.title), `01-fuzz-500.tap.log duplicate TAP ok test title: "${entry.title}"`);
+    seenTitles.add(entry.title);
+  }
+  for (const suite of P2_FUZZ_SUITES) {
+    for (const reqTitle of P2_FUZZ_SUITE_REQUIRED_TESTS[suite]) {
+      assert(
+        seenTitles.has(reqTitle),
+        `01-fuzz-500.tap.log missing required TAP ok test for suite "${suite}": "${reqTitle}"`,
+      );
+    }
+  }
+
+  const allowedSuiteSet = new Set<string>(P2_FUZZ_SUITES);
+  const proofsBySuite = new Map<string, { numRuns: number; executedModelCommands: number }>();
+  const normalizedLines = tapText.replace(/\r\n/g, "\n").split("\n");
+  for (const line of normalizedLines) {
+    if (!line.includes("[FC_FUZZ_PROOF]")) continue;
+    const match = /^\s*#\s+\[FC_FUZZ_PROOF\]\s+(\{[^\n]*\})\s*$/.exec(line);
+    assert(match, `01-fuzz-500.tap.log malformed [FC_FUZZ_PROOF] line: ${line.slice(0, 120)}`);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(match[1]!);
+    } catch {
+      assert.fail(`01-fuzz-500.tap.log invalid JSON in [FC_FUZZ_PROOF]: ${line.slice(0, 120)}`);
+    }
+    assert(isRecord(parsed), "01-fuzz-500.tap.log [FC_FUZZ_PROOF] payload must be a JSON object");
+    const suite = typeof parsed.suite === "string" ? parsed.suite : "";
+    assert(allowedSuiteSet.has(suite), `01-fuzz-500.tap.log [FC_FUZZ_PROOF] unknown suite "${suite}"`);
+    assert(!proofsBySuite.has(suite), `01-fuzz-500.tap.log duplicate [FC_FUZZ_PROOF] for suite "${suite}"`);
+    const numRuns = parsed.numRuns;
+    const executedModelCommands = parsed.executedModelCommands;
+    assert(
+      typeof numRuns === "number" && Number.isSafeInteger(numRuns) && numRuns >= P2_FUZZ_MIN_RUNS,
+      `01-fuzz-500.tap.log [FC_FUZZ_PROOF] ${suite} numRuns must be integer >= ${P2_FUZZ_MIN_RUNS}, got ${String(numRuns)}`,
+    );
+    assert(
+      typeof executedModelCommands === "number" &&
+        Number.isSafeInteger(executedModelCommands) &&
+        executedModelCommands >= P2_FUZZ_MIN_EXECUTED_COMMANDS &&
+        executedModelCommands >= numRuns,
+      `01-fuzz-500.tap.log [FC_FUZZ_PROOF] ${suite} executedModelCommands must be integer >= ${P2_FUZZ_MIN_EXECUTED_COMMANDS}, got ${String(executedModelCommands)}`,
+    );
+    if (parsed.stepsPerRun !== undefined) {
+      const stepsPerRun = parsed.stepsPerRun;
+      assert(
+        typeof stepsPerRun === "number" &&
+          Number.isSafeInteger(stepsPerRun) &&
+          stepsPerRun >= 1 &&
+          executedModelCommands === numRuns * stepsPerRun,
+        `01-fuzz-500.tap.log [FC_FUZZ_PROOF] ${suite} stepsPerRun mismatch`,
+      );
+    }
+    proofsBySuite.set(suite, { numRuns, executedModelCommands });
+  }
+  assert(
+    proofsBySuite.has(P2_FUZZ_PROOF_SUITE),
+    `01-fuzz-500.tap.log missing required [FC_FUZZ_PROOF] for "${P2_FUZZ_PROOF_SUITE}"`,
+  );
+}
+
+function assertNoFormalConflictMarkers(body: string, label: string): void {
+  for (const re of FORMAL_CONFLICT_PATTERNS) {
+    const hit = re.exec(body);
+    assert(!hit, `${label} contains conflicting failure/warning marker: ${hit?.[0] ?? ""}`);
+  }
+}
+
+function splitFormalSubsections(body: string): { preamble: string; blocks: Array<{ heading: string; content: string }> } {
+  const headers = [...body.matchAll(/^===\s+([^\n]+?)\s+===\s*$/gm)];
+  if (headers.length === 0) return { preamble: body, blocks: [] };
+  const preamble = body.slice(0, headers[0]!.index!);
+  const blocks: Array<{ heading: string; content: string }> = [];
+  for (let i = 0; i < headers.length; i++) {
+    const h = headers[i]!;
+    const start = h.index! + h[0].length;
+    const end = i + 1 < headers.length ? headers[i + 1]!.index! : body.length;
+    blocks.push({ heading: h[1]!.trim(), content: body.slice(start, end) });
+  }
+  return { preamble, blocks };
+}
+
+function validateP2FormalBundleAndLog(formalDoc: Record<string, unknown>, formalLogText: string): void {
+  assert.equal(formalDoc.formalDriftOk, true, "06-formal-and-cloud-bundle.json formalDriftOk must be true");
+  const models = isRecord(formalDoc.formalModels) ? formalDoc.formalModels : {};
+  const allowedModelSet = new Set<string>(P2_FORMAL_MODELS);
+  for (const key of Object.keys(models)) {
+    assert(allowedModelSet.has(key), `06-formal-and-cloud-bundle.json unexpected formal model "${key}"`);
+  }
+
+  const normalizedLog = formalLogText.replace(/\r\n/g, "\n");
+  const sectionHeaders = [...normalizedLog.matchAll(/^===\s+([^\s]+)\s+\(exit=([^)\s]+)\)\s+===\s*$/gm)];
+  assert(sectionHeaders.length > 0, "06-formal-tlc.log missing section headers");
+  assert.equal(
+    normalizedLog.slice(0, sectionHeaders[0]!.index!).trim(),
+    "",
+    "06-formal-tlc.log contains unexpected content before first section header",
+  );
+  const expectedSectionSet = new Set<string>(["check:formal-drift", ...P2_FORMAL_MODELS.map((s) => `formal:${s}`)]);
+  const sections = new Map<string, { exitCode: number; body: string }>();
+  for (let i = 0; i < sectionHeaders.length; i++) {
+    const h = sectionHeaders[i]!;
+    const name = h[1]!;
+    const exitRaw = h[2]!;
+    assert(expectedSectionSet.has(name), `06-formal-tlc.log unexpected section "${name}"`);
+    assert(!sections.has(name), `06-formal-tlc.log duplicate section "${name}"`);
+    assert(/^\d+$/.test(exitRaw), `06-formal-tlc.log section "${name}" invalid exitCode "${exitRaw}"`);
+    const exitCode = Number(exitRaw);
+    assert.equal(exitCode, 0, `06-formal-tlc.log section "${name}" exitCode must be 0, got ${exitCode}`);
+    const start = h.index! + h[0].length;
+    const end = i + 1 < sectionHeaders.length ? sectionHeaders[i + 1]!.index! : normalizedLog.length;
+    sections.set(name, { exitCode, body: normalizedLog.slice(start, end) });
+  }
+
+  const driftSec = sections.get("check:formal-drift");
+  assert(driftSec && driftSec.exitCode === 0, "06-formal-tlc.log missing check:formal-drift (exit=0) section");
+  assertNoFormalConflictMarkers(driftSec.body, "06-formal-tlc.log check:formal-drift");
+  const driftSub = splitFormalSubsections(driftSec.body);
+  const expectedModules = new Set(P2_FORMAL_MODELS.map((s) => P2_FORMAL_MODEL_SPECS[s].moduleName));
+  const seenDriftModules = new Set<string>();
+  for (const blk of driftSub.blocks) {
+    const m = /^([A-Za-z_]\w*)\s+Structural Drift & Syntax Check\s+\(\d+\s+covered files\)$/.exec(blk.heading);
+    assert(m, `06-formal-tlc.log check:formal-drift unexpected sub-header "${blk.heading}"`);
+    const modName = m[1]!;
+    assert(expectedModules.has(modName), `06-formal-tlc.log check:formal-drift unknown module "${modName}"`);
+    assert(!seenDriftModules.has(modName), `06-formal-tlc.log check:formal-drift duplicate module "${modName}"`);
+    const modSanyHits = [...blk.content.matchAll(/SANY passed\./g)].length;
+    assert.equal(modSanyHits, 1, `06-formal-tlc.log check:formal-drift module "${modName}" expected 1 "SANY passed.", got ${modSanyHits}`);
+    seenDriftModules.add(modName);
+  }
+  for (const modName of expectedModules) {
+    assert(seenDriftModules.has(modName), `06-formal-tlc.log check:formal-drift missing module "${modName}"`);
+  }
+  const sanyHits = [...driftSec.body.matchAll(/SANY passed\./g)].length;
+  assert.equal(sanyHits, P2_FORMAL_MODELS.length, `06-formal-tlc.log check:formal-drift expected ${P2_FORMAL_MODELS.length} "SANY passed." hits, got ${sanyHits}`);
+
+  for (const slug of P2_FORMAL_MODELS) {
+    const spec = P2_FORMAL_MODEL_SPECS[slug];
+    const expectedMutantNames = Object.keys(spec.mutantExpectations);
+    const m = isRecord(models[slug]) ? models[slug] : null;
+    assert(m, `06-formal-and-cloud-bundle.json missing formal model "${slug}"`);
+    assert.equal(Number(m.exitCode), 0, `formal model ${slug} exitCode must be 0`);
+    assert.equal(Number(m.mainCounterexamples), 0, `formal model ${slug} mainCounterexamples must be 0`);
+    assert(Number.isSafeInteger(Number(m.distinctStates)) && Number(m.distinctStates) > 0, `formal model ${slug} distinctStates must be > 0`);
+    assert.equal(
+      Number(m.mutantsExpected),
+      expectedMutantNames.length,
+      `formal model ${slug} mutantsExpected (${String(m.mutantsExpected)}) != expected (${expectedMutantNames.length})`,
+    );
+    assert.equal(Number(m.mutantsKilled), Number(m.mutantsExpected), `formal model ${slug} mutantsKilled must equal mutantsExpected`);
+
+    const sec = sections.get(`formal:${slug}`);
+    assert(sec && sec.exitCode === 0, `06-formal-tlc.log missing formal:${slug} (exit=0) section`);
+    assertNoFormalConflictMarkers(sec.body, `06-formal-tlc.log formal:${slug}`);
+    const sub = splitFormalSubsections(sec.body);
+    assert(!/\[PASS\]/.test(sub.preamble), `06-formal-tlc.log formal:${slug} contains stray [PASS] before sub-headers`);
+    assert.equal(sub.blocks.length, 3, `06-formal-tlc.log formal:${slug} expected 3 subsections (drift, Main Model, Mutants), got ${sub.blocks.length}`);
+
+    let sawDrift = false;
+    let sawMain = false;
+    let sawMutants = false;
+    for (const blk of sub.blocks) {
+      const driftM = /^([A-Za-z_]\w*)\s+Structural Drift & Syntax Check\s+\(\d+\s+covered files\)$/.exec(blk.heading);
+      if (driftM) {
+        assert(!sawDrift, `06-formal-tlc.log formal:${slug} duplicate drift subsection`);
+        assert.equal(driftM[1], spec.moduleName, `06-formal-tlc.log formal:${slug} drift module "${driftM[1]}" != expected "${spec.moduleName}"`);
+        assert.equal([...blk.content.matchAll(/SANY passed\./g)].length, 1, `06-formal-tlc.log formal:${slug} missing SANY passed.`);
+        assert(!/\[PASS\]/.test(blk.content), `06-formal-tlc.log formal:${slug} stray [PASS] in drift block`);
+        sawDrift = true;
+        continue;
+      }
+      const mainM = /^Main Model\s+\(([^)]+)\)$/.exec(blk.heading);
+      if (mainM) {
+        assert(!sawMain, `06-formal-tlc.log formal:${slug} duplicate Main Model subsection`);
+        assert.equal(mainM[1], spec.mainCfgFilename, `06-formal-tlc.log formal:${slug} Main Model cfg "${mainM[1]}" != expected "${spec.mainCfgFilename}"`);
+        const passLines = [...blk.content.matchAll(/^\s*\[PASS\]\s+([^\n]+)$/gm)];
+        assert.equal(passLines.length, 1, `06-formal-tlc.log formal:${slug} Main Model expected 1 [PASS] line, got ${passLines.length}`);
+        const passMatch = /^All\s+(\d+)\s+invariants hold,\s+0 deadlocks\s+\[[^\]]*?([\d,]+)\s+distinct[^\]]*\]/.exec(passLines[0]![1]!);
+        assert(passMatch, `06-formal-tlc.log formal:${slug} missing main-model PASS line with distinct count`);
+        const invCount = Number(passMatch[1]);
+        assert(invCount >= spec.minMainInvariants, `06-formal-tlc.log formal:${slug} invariants (${invCount}) < ${spec.minMainInvariants}`);
+        const logDistinct = Number(passMatch[2]!.replace(/,/g, ""));
+        assert.equal(logDistinct, Number(m.distinctStates), `06-formal-tlc.log formal:${slug} distinctStates (${logDistinct}) != JSON (${String(m.distinctStates)})`);
+        sawMain = true;
+        continue;
+      }
+      const mutM = /^Mutants\s+\((\d+)\)$/.exec(blk.heading);
+      if (mutM) {
+        assert(!sawMutants, `06-formal-tlc.log formal:${slug} duplicate Mutants subsection`);
+        assert.equal(Number(mutM[1]), expectedMutantNames.length, `06-formal-tlc.log formal:${slug} mutants header (${mutM[1]}) != expected (${expectedMutantNames.length})`);
+        const passLines = [...blk.content.matchAll(/^\s*\[PASS\]\s+([^\n]+)$/gm)];
+        const seenMutants = new Set<string>();
+        for (const pl of passLines) {
+          const mm = /^([A-Za-z0-9_]+):\s+caught\s+\(([^)]+)\)(?:\s+\[[^\]]*\])?\s*$/.exec(pl[1]!);
+          assert(mm, `06-formal-tlc.log formal:${slug} malformed mutant PASS line: ${pl[1]}`);
+          const mutName = mm[1]!;
+          const allowedInvs = spec.mutantExpectations[mutName];
+          assert(allowedInvs, `06-formal-tlc.log formal:${slug} unexpected mutant "${mutName}"`);
+          assert(!seenMutants.has(mutName), `06-formal-tlc.log formal:${slug} duplicate mutant "${mutName}"`);
+          const caughtInvs = mm[2]!.split(",").map((x) => x.trim()).filter(Boolean);
+          assert(caughtInvs.length > 0 && caughtInvs.every((inv) => allowedInvs.includes(inv)), `06-formal-tlc.log formal:${slug} mutant "${mutName}" caught unexpected invariant(s): ${mm[2]}`);
+          seenMutants.add(mutName);
+        }
+        assert.equal(seenMutants.size, Number(m.mutantsKilled), `06-formal-tlc.log formal:${slug} caught mutants (${seenMutants.size}) != JSON (${String(m.mutantsKilled)})`);
+        for (const reqMut of expectedMutantNames) {
+          assert(seenMutants.has(reqMut), `06-formal-tlc.log formal:${slug} missing expected mutant "${reqMut}"`);
+        }
+        sawMutants = true;
+        continue;
+      }
+      assert.fail(`06-formal-tlc.log formal:${slug} unexpected subsection "${blk.heading}"`);
+    }
+    assert(sawDrift && sawMain && sawMutants, `06-formal-tlc.log formal:${slug} missing required drift/Main Model/Mutants subsections`);
+  }
+}
+
 export function validateP2StabilitySoakArtifacts(params: {
   runDir: string;
   summary: Record<string, unknown>;
@@ -338,29 +735,8 @@ export function validateP2StabilitySoakArtifacts(params: {
   }
 
   const fuzz = readJsonObject(reqFiles.fuzzJson);
-  assert.equal(fuzz.ok, true, "01-fuzz-500.json ok must be true");
-  assert.equal(Number(fuzz.fcNumRuns), 500, `01-fuzz-500.json fcNumRuns must be 500, got ${String(fuzz.fcNumRuns)}`);
-  const suites = Array.isArray(fuzz.suites) ? fuzz.suites.map(String) : [];
-  for (const reqSuite of P2_FUZZ_SUITES) {
-    assert(suites.includes(reqSuite), `01-fuzz-500.json missing fuzz suite "${reqSuite}"`);
-  }
   const tapText = fs.readFileSync(reqFiles.fuzzTap, "utf8");
-  const tap = parseNodeTapSummary(tapText);
-  assert(!tap.duplicateSummaryBlocks, "01-fuzz-500.tap.log contains duplicate TAP summary blocks");
-  assert(tap.tests !== null && tap.pass !== null && tap.pass >= P2_FUZZ_SUITES.length, `01-fuzz-500.tap.log invalid TAP pass count: ${String(tap.pass)}`);
-  assert.equal(tap.tests, tap.pass, `01-fuzz-500.tap.log tests (${tap.tests}) != pass (${tap.pass})`);
-  assert.equal(tap.notOkCount, 0, `01-fuzz-500.tap.log has notOkCount=${tap.notOkCount}`);
-  assert.equal(tap.okCount, tap.tests, `01-fuzz-500.tap.log okCount (${tap.okCount}) != tests (${tap.tests})`);
-  assert.equal(Number(fuzz.tests), tap.tests, `01-fuzz-500.json tests (${String(fuzz.tests)}) != TAP (${tap.tests})`);
-  assert.equal(Number(fuzz.pass), tap.pass, `01-fuzz-500.json pass (${String(fuzz.pass)}) != TAP (${tap.pass})`);
-  assert.equal(Number(fuzz.fail), 0, `01-fuzz-500.json fail must be 0, got ${String(fuzz.fail)}`);
-  assert.equal(Number(fuzz.skipped), 0, `01-fuzz-500.json skipped must be 0, got ${String(fuzz.skipped)}`);
-  assert.equal(Number(fuzz.todo), 0, `01-fuzz-500.json todo must be 0, got ${String(fuzz.todo)}`);
-  assert.equal(tap.fail ?? 0, 0, `01-fuzz-500.tap.log has fail=${String(tap.fail)}`);
-  assert.equal(tap.cancelled ?? 0, 0, `01-fuzz-500.tap.log has cancelled=${String(tap.cancelled)}`);
-  assert.equal(tap.skipped ?? 0, 0, `01-fuzz-500.tap.log has skipped=${String(tap.skipped)}`);
-  assert.equal(tap.todo ?? 0, 0, `01-fuzz-500.tap.log has todo=${String(tap.todo)}`);
-  assert.equal(tap.skippedLines.length, 0, `01-fuzz-500.tap.log has skippedLines=${tap.skippedLines.length}`);
+  validateP2FuzzTapAndProof(fuzz, tapText);
 
   const soak = readJsonObject(reqFiles.soakJson);
   assert.equal(soak.ok, true, "02-soak-72h.json ok must be true");
@@ -511,40 +887,8 @@ export function validateP2StabilitySoakArtifacts(params: {
   assert.deepEqual(invDoc.planB30DayAudit, planBAudit, "05-ledger-stock-invariants.json planB30DayAudit mismatch against recomputed DB audit");
 
   const formalDoc = readJsonObject(reqFiles.formalBundleJson);
-  assert.equal(formalDoc.formalDriftOk, true, "06-formal-and-cloud-bundle.json formalDriftOk must be true");
-  const models = isRecord(formalDoc.formalModels) ? formalDoc.formalModels : {};
   const formalLogText = fs.readFileSync(reqFiles.formalLog, "utf8");
-  const sectionHeaders = [...formalLogText.matchAll(/^===\s+([^\s]+)\s+\(exit=(\d+)\)\s+===$/gm)];
-  const sections = new Map<string, { exitCode: number; body: string }>();
-  for (let i = 0; i < sectionHeaders.length; i++) {
-    const h = sectionHeaders[i]!;
-    const start = h.index! + h[0].length;
-    const end = i + 1 < sectionHeaders.length ? sectionHeaders[i + 1]!.index! : formalLogText.length;
-    sections.set(h[1]!, { exitCode: Number(h[2]), body: formalLogText.slice(start, end) });
-  }
-  const driftSec = sections.get("check:formal-drift");
-  assert(driftSec && driftSec.exitCode === 0, "06-formal-tlc.log missing check:formal-drift (exit=0) section");
-  const sanyHits = [...driftSec.body.matchAll(/SANY passed\./g)].length;
-  assert.equal(sanyHits, P2_FORMAL_MODELS.length, `06-formal-tlc.log check:formal-drift expected ${P2_FORMAL_MODELS.length} "SANY passed." hits, got ${sanyHits}`);
-  for (const slug of P2_FORMAL_MODELS) {
-    const m = isRecord(models[slug]) ? models[slug] : null;
-    assert(m, `06-formal-and-cloud-bundle.json missing formal model "${slug}"`);
-    assert.equal(Number(m.exitCode), 0, `formal model ${slug} exitCode must be 0`);
-    assert.equal(Number(m.mainCounterexamples), 0, `formal model ${slug} mainCounterexamples must be 0`);
-    assert(Number(m.distinctStates) > 0, `formal model ${slug} distinctStates must be > 0`);
-    assert(Number(m.mutantsExpected) > 0, `formal model ${slug} mutantsExpected must be > 0`);
-    assert.equal(Number(m.mutantsKilled), Number(m.mutantsExpected), `formal model ${slug} mutantsKilled must equal mutantsExpected`);
-    const sec = sections.get(`formal:${slug}`);
-    assert(sec && sec.exitCode === 0, `06-formal-tlc.log missing formal:${slug} (exit=0) section`);
-    const passMatch = /\[PASS\]\s+All\s+\d+\s+invariants hold,\s+0 deadlocks\s+\[[^\]]*?([\d,]+)\s+distinct[^\]]*\]/.exec(sec.body);
-    assert(passMatch, `06-formal-tlc.log formal:${slug} missing main-model PASS line with distinct count`);
-    const logDistinct = Number(passMatch[1]!.replace(/,/g, ""));
-    assert.equal(logDistinct, Number(m.distinctStates), `06-formal-tlc.log formal:${slug} distinctStates (${logDistinct}) != JSON (${String(m.distinctStates)})`);
-    const mutHeader = /===\s+Mutants\s+\((\d+)\)\s+===/.exec(sec.body);
-    assert(mutHeader && Number(mutHeader[1]) === Number(m.mutantsExpected), `06-formal-tlc.log formal:${slug} mutants header mismatch`);
-    const caughtHits = [...sec.body.matchAll(/\[PASS\]\s+[^:\n]+:\s+caught\b/g)].length;
-    assert.equal(caughtHits, Number(m.mutantsKilled), `06-formal-tlc.log formal:${slug} caught mutants (${caughtHits}) != JSON (${String(m.mutantsKilled)})`);
-  }
+  validateP2FormalBundleAndLog(formalDoc, formalLogText);
 
   const cloudBuild = isRecord(formalDoc.cloudBuild) ? formalDoc.cloudBuild : null;
   const cloudSmoke = isRecord(formalDoc.cloudSmoke) ? formalDoc.cloudSmoke : null;

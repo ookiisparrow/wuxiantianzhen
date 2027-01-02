@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +7,9 @@ import test from "node:test";
 import { runP2StabilitySoakAcceptance } from "../../acceptance/p2StabilitySoakRunner.ts";
 import {
   P2_FORMAL_MODELS,
+  P2_FORMAL_MODEL_SPECS,
   P2_FUZZ_SUITES,
+  P2_FUZZ_SUITE_REQUIRED_TESTS,
   P2_SOAK_INVARIANTS,
   validateP2StabilitySoakArtifacts,
 } from "../../acceptance/p2StabilitySoakValidators.ts";
@@ -167,22 +169,29 @@ function buildSyntheticP2Bundle(runDir) {
     douyinOrdersCount: 3,
   };
 
+  const allFuzzTestTitles = P2_FUZZ_SUITES.flatMap((suite) => P2_FUZZ_SUITE_REQUIRED_TESTS[suite]);
   const fuzzJson = {
     ok: true,
     fcNumRuns: 500,
     suites: [...P2_FUZZ_SUITES],
-    tests: 25,
-    pass: 25,
+    tests: allFuzzTestTitles.length,
+    pass: allFuzzTestTitles.length,
     fail: 0,
     skipped: 0,
     todo: 0,
   };
   const fuzzTap = [
     "TAP version 13",
-    ...Array.from({ length: 25 }, (_, i) => `ok ${i + 1} - fuzz test ${i + 1}`),
-    "1..25",
-    "# tests 25",
-    "# pass 25",
+    ...allFuzzTestTitles.map((title, i) => `ok ${i + 1} - ${title}`),
+    `# [FC_FUZZ_PROOF] ${JSON.stringify({
+      suite: "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts",
+      numRuns: 500,
+      stepsPerRun: 25,
+      executedModelCommands: 12500,
+    })}`,
+    `1..${allFuzzTestTitles.length}`,
+    `# tests ${allFuzzTestTitles.length}`,
+    `# pass ${allFuzzTestTitles.length}`,
     "# fail 0",
     "# cancelled 0",
     "# skipped 0",
@@ -245,17 +254,30 @@ function buildSyntheticP2Bundle(runDir) {
     ],
   };
   const formalModels = Object.fromEntries(
-    P2_FORMAL_MODELS.map((slug) => [slug, { exitCode: 0, mainCounterexamples: 0, distinctStates: 1000, mutantsExpected: 4, mutantsKilled: 4 }]),
+    P2_FORMAL_MODELS.map((slug) => {
+      const mutCount = Object.keys(P2_FORMAL_MODEL_SPECS[slug].mutantExpectations).length;
+      return [slug, { exitCode: 0, mainCounterexamples: 0, distinctStates: 1000, mutantsExpected: mutCount, mutantsKilled: mutCount }];
+    }),
   );
   const formalLog = [
     "=== check:formal-drift (exit=0) ===",
-    ...P2_FORMAL_MODELS.map((s) => `=== ${s} ===\nClean: SANY passed.`),
-    ...P2_FORMAL_MODELS.map((s) => [
-      `=== formal:${s} (exit=0) ===`,
-      "  [PASS] All 3 invariants hold, 0 deadlocks [2000 generated, 1000 distinct, 00s]",
-      "=== Mutants (4) ===",
-      ...Array.from({ length: 4 }, (_, i) => `  [PASS] mut_${i + 1}: caught (Inv)`),
-    ].join("\n")),
+    ...P2_FORMAL_MODELS.map((s) => {
+      const spec = P2_FORMAL_MODEL_SPECS[s];
+      return `=== ${spec.moduleName} Structural Drift & Syntax Check (10 covered files) ===\nClean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.`;
+    }),
+    ...P2_FORMAL_MODELS.map((s) => {
+      const spec = P2_FORMAL_MODEL_SPECS[s];
+      const mutEntries = Object.entries(spec.mutantExpectations);
+      return [
+        `=== formal:${s} (exit=0) ===`,
+        `=== ${spec.moduleName} Structural Drift & Syntax Check (10 covered files) ===`,
+        "Clean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.",
+        `=== Main Model (${spec.mainCfgFilename}) ===`,
+        `  [PASS] All ${spec.minMainInvariants} invariants hold, 0 deadlocks [2000 generated, 1000 distinct, 00s]`,
+        `=== Mutants (${mutEntries.length}) ===`,
+        ...mutEntries.map(([mutName, invs]) => `  [PASS] ${mutName}: caught (${invs[0]}) [100 distinct, 00s]`),
+      ].join("\n");
+    }),
     "",
   ].join("\n");
   const formalBundleJson = {
@@ -346,7 +368,7 @@ function buildSyntheticP2Bundle(runDir) {
   };
 }
 
-test("P2-stability-soak dedicated validator accepts clean bundle and rejects 47 mutation counterexamples", async () => {
+test("P2-stability-soak dedicated validator accepts clean bundle and rejects 48 mutation counterexamples", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-p2-val-"));
   try {
     const b = buildSyntheticP2Bundle(tmpDir);
@@ -424,8 +446,8 @@ test("P2-stability-soak dedicated validator accepts clean bundle and rejects 47 
       ["cloud missing admin route chunk", { "06-formal-and-cloud-bundle.json": JSON.stringify({ ...b.formalBundleJson, cloudBuild: { ...b.formalBundleJson.cloudBuild, routeChunks: b.formalBundleJson.cloudBuild.routeChunks.filter((c) => !c.startsWith("admin-")) } }) }, /missing required lazy route chunk "admin-\*"/],
       ["cloud smoke failed", { "06-formal-and-cloud-bundle.json": JSON.stringify({ ...b.formalBundleJson, cloudSmoke: { ...b.formalBundleJson.cloudSmoke, ok: false } }) }, /cloudSmoke\.ok must be true/],
       ["tap duplicate summary hides fail", { "01-fuzz-500.tap.log": b.fuzzTap.replace("# fail 0", "# fail 2\n# fail 0") }, /has fail=2/],
-      ["tap tests mismatch vs json", { "01-fuzz-500.json": JSON.stringify({ ...b.fuzzJson, tests: 24, pass: 24 }) }, /tests \(24\) != TAP \(25\)/],
-      ["tap not ok line", { "01-fuzz-500.tap.log": b.fuzzTap.replace("ok 1 - fuzz test 1", "not ok 1 - fuzz test 1") }, /notOkCount=1/],
+      ["tap tests mismatch vs json", { "01-fuzz-500.json": JSON.stringify({ ...b.fuzzJson, tests: b.fuzzJson.tests - 1, pass: b.fuzzJson.pass - 1 }) }, new RegExp(`tests \\(${b.fuzzJson.tests - 1}\\) != TAP \\(${b.fuzzJson.tests}\\)`)],
+      ["tap not ok line", { "01-fuzz-500.tap.log": b.fuzzTap.replace(/^ok 1 - /m, "not ok 1 - ") }, /notOkCount=1/],
       ["soak watchdogErrorTicks=864", { "02-soak-72h.json": JSON.stringify({ ...b.soakJson, simulation: { ...b.soakJson.simulation, watchdogErrorTicks: 864 } }) }, /watchdogErrorTicks out of bounds/],
       ["wave20 samplesMs length mismatch", { "03-plan-b-30day.json": JSON.stringify({ ...b.planBJson, p2Thresholds: { ...b.planBJson.p2Thresholds, wave20SyncReconcile: { ...b.planBJson.p2Thresholds.wave20SyncReconcile, wavesRun: 11 } } }) }, /length \(12\) != wavesRun \(11\)/],
       ["ooo probes empty", { "03-plan-b-30day.json": JSON.stringify({ ...b.planBJson, p2Thresholds: { ...b.planBJson.p2Thresholds, outOfOrderReplay: { probesCount: 8, wrongStateCount: 0, probes: [] } } }) }, /probes length \(0\) != probesCount \(8\)/],
@@ -433,9 +455,9 @@ test("P2-stability-soak dedicated validator accepts clean bundle and rejects 47 
       ["final snap wal pkg still ready_to_ship", { "db-snapshot-final.json": JSON.stringify(b.mkLedgerSnap({ orderPackages: b.mkLedgerSnap().collections.orderPackages.map((p, i) => (i === 0 ? { ...p, status: "ready_to_ship" } : p)) })) }, /must be settled by usr_1/],
       ["final snap missing payout for usr_3", { "db-snapshot-final.json": JSON.stringify(b.mkLedgerSnap({ ledgerEntries: b.mkLedgerSnap().collections.ledgerEntries.filter((e) => e._id !== "payout:batch_20270116:usr_3"), weaverAccounts: b.mkLedgerSnap().collections.weaverAccounts.map((a) => (a.userId === "usr_3" ? { ...a, payableBalanceFen: 2800 } : a)) })) }, /expected exactly 1 payout entry for usr_3/],
       ["conc batchId mismatch", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, concurrentPayoutSettlement: { ...b.walJson.concurrentPayoutSettlement, batchId: "batch_other" } }) }, /must match summary\.chain\.settlementBatchId/],
-      ["formal log missing drift SANY", { "06-formal-tlc.log": b.formalLog.replace("Clean: SANY passed.", "Clean: skipped.") }, /SANY passed/],
+      ["formal log missing drift SANY", { "06-formal-tlc.log": b.formalLog.replace("SANY passed.", "SANY skipped.") }, /SANY passed/],
       ["formal log distinct mismatch", { "06-formal-tlc.log": b.formalLog.replace("1000 distinct", "999 distinct") }, /distinctStates \(999\) != JSON \(1000\)/],
-      ["formal log missing mutant caught", { "06-formal-tlc.log": b.formalLog.replace("[PASS] mut_1: caught (Inv)", "[FAIL] mut_1: missed") }, /caught mutants \(3\) != JSON \(4\)/],
+      ["formal log missing mutant caught", { "06-formal-tlc.log": b.formalLog.replace("  [PASS] no_wal_stuck_fail_closed: caught (NoSilentLiveBooking) [100 distinct, 00s]\n", "") }, /caught mutants \(4\) != JSON \(5\)/],
     ];
 
     for (const [label, overrides, pattern] of cases) {
@@ -505,20 +527,26 @@ function createStubP2Deps(bundle, overrides = {}) {
       if (cmd === "npm" && args[1] === "check:formal-drift") {
         return {
           status: 0,
-          stdout: P2_FORMAL_MODELS.map((s) => `=== ${s} ===\nClean: SANY passed.`).join("\n"),
+          stdout: P2_FORMAL_MODELS.map((s) => {
+            const spec = P2_FORMAL_MODEL_SPECS[s];
+            return `=== ${spec.moduleName} Structural Drift & Syntax Check (10 covered files) ===\nClean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.`;
+          }).join("\n"),
           stderr: "",
         };
       }
       if (cmd === "npm" && typeof args[1] === "string" && args[1].startsWith("formal:")) {
+        const slug = args[1].slice("formal:".length);
+        const spec = P2_FORMAL_MODEL_SPECS[slug];
+        const mutEntries = Object.entries(spec.mutantExpectations);
         return {
           status: 0,
           stdout: [
-            "  [PASS] All 3 invariants hold, 0 deadlocks [2000 generated, 1000 distinct, 00s]",
-            "=== Mutants (4) ===",
-            "  [PASS] mut_1: caught (Inv)",
-            "  [PASS] mut_2: caught (Inv)",
-            "  [PASS] mut_3: caught (Inv)",
-            "  [PASS] mut_4: caught (Inv)",
+            `=== ${spec.moduleName} Structural Drift & Syntax Check (10 covered files) ===`,
+            "Clean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.",
+            `=== Main Model (${spec.mainCfgFilename}) ===`,
+            `  [PASS] All ${spec.minMainInvariants} invariants hold, 0 deadlocks [2000 generated, 1000 distinct, 00s]`,
+            `=== Mutants (${mutEntries.length}) ===`,
+            ...mutEntries.map(([mutName, invs]) => `  [PASS] ${mutName}: caught (${invs[0]}) [100 distinct, 00s]`),
           ].join("\n"),
           stderr: "",
         };
@@ -809,5 +837,282 @@ test("runP2StabilitySoakAcceptance validates artifacts under --no-record, clears
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
     fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("BP16-15 (#381): stateful_invariant_fuzz strictly parses FC_NUM_RUNS and emits [FC_FUZZ_PROOF]", () => {
+  const fuzzFile = path.join(REPO_ROOT, "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts");
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const badVal of ["0", "-1", "1.5", "abc", "", "500abc", "0500", "9007199254740993"]) {
+    const res = spawnSync(process.execPath, ["--test", "--test-reporter=tap", fuzzFile], {
+      cwd: REPO_ROOT,
+      env: { ...cleanEnv, FC_NUM_RUNS: badVal },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.notEqual(res.status, 0, `expected non-zero exit for invalid FC_NUM_RUNS=${JSON.stringify(badVal)}`);
+    assert.match(`${res.stdout}\n${res.stderr}`, /Invalid FC_NUM_RUNS/, `missing Invalid FC_NUM_RUNS error for ${JSON.stringify(badVal)}`);
+  }
+
+  const okRes = spawnSync(process.execPath, ["--test", "--test-reporter=tap", fuzzFile], {
+    cwd: REPO_ROOT,
+    env: { ...cleanEnv, FC_NUM_RUNS: "2" },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  assert.equal(okRes.status, 0, `expected exit 0 for FC_NUM_RUNS=2: ${okRes.stderr}`);
+  const proofMatch = /^\s*#\s+\[FC_FUZZ_PROOF\]\s+(\{[^\n]+\})\s*$/m.exec(okRes.stdout);
+  assert(proofMatch, `missing [FC_FUZZ_PROOF] diagnostic line in TAP stdout:\n${okRes.stdout}`);
+  const proof = JSON.parse(proofMatch[1]);
+  assert.equal(proof.suite, "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts");
+  assert.equal(proof.numRuns, 2);
+  assert.equal(proof.executedModelCommands, 50);
+});
+
+test("BP16-15 (#381): P2_FORMAL_MODEL_SPECS stays in exact parity with all 6 formal check scripts", async () => {
+  for (const slug of P2_FORMAL_MODELS) {
+    const mod = await import(`../../formal/check-${slug}.mjs`);
+    const spec = P2_FORMAL_MODEL_SPECS[slug];
+    assert.equal(spec.minMainInvariants, mod.REQUIRED_MAIN_INVARIANTS.length, `${slug}: minMainInvariants drift`);
+    assert.deepEqual(spec.mutantExpectations, mod.MUTANT_EXPECTATIONS, `${slug}: mutantExpectations drift`);
+  }
+});
+
+test("BP16-15 (#381): validator enforces [FC_FUZZ_PROOF], 5 named TAP suites, and 6 formal models + exact mutants", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-15-"));
+  try {
+    const b = buildSyntheticP2Bundle(tmpDir);
+    const singleSuite5xTap = [
+      "TAP version 13",
+      "ok 1 - plain test 1",
+      "ok 2 - plain test 2",
+      "ok 3 - plain test 3",
+      "ok 4 - plain test 4",
+      "ok 5 - plain test 5",
+      "1..5",
+      "# tests 5",
+      "# pass 5",
+      "# fail 0",
+      "# cancelled 0",
+      "# skipped 0",
+      "# todo 0",
+      "",
+    ].join("\n");
+
+    const swapDispatchReshipForOrderSplit = [
+      "=== formal:order-split-stock (exit=0) ===",
+      "=== DispatchReship Structural Drift & Syntax Check (16 covered files) ===",
+      "Clean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.",
+      "=== Main Model (DispatchReship.cfg) ===",
+      "  [PASS] All 3 invariants hold, 0 deadlocks [25000 generated, 12965 distinct, 00s]",
+      "=== Mutants (5) ===",
+      "  [PASS] no_wal_stuck_fail_closed: caught (NoSilentLiveBooking) [100 distinct, 00s]",
+      "  [PASS] no_cancelled_live_track_alert: caught (NoSilentLiveBooking) [100 distinct, 00s]",
+      "  [PASS] no_pre_gate_wal_reconcile: caught (AtMostOneLiveBooking) [100 distinct, 00s]",
+      "  [PASS] no_reship_cancel_before_book: caught (AtMostOneLiveBooking) [100 distinct, 00s]",
+      "  [PASS] no_skip_voided_track_on_active: caught (NoSilentLiveBooking) [100 distinct, 00s]",
+    ].join("\n");
+
+    const bp15Cases = [
+      [
+        "single suite 5x masquerading as 5 suites",
+        {
+          "01-fuzz-500.json": JSON.stringify({ ...b.fuzzJson, tests: 5, pass: 5 }),
+          "01-fuzz-500.tap.log": singleSuite5xTap,
+        },
+        /FC_FUZZ_PROOF|missing required TAP ok test/,
+      ],
+      [
+        "missing [FC_FUZZ_PROOF] in TAP log",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace(/^.*\[FC_FUZZ_PROOF\].*\n?/gm, ""),
+        },
+        /FC_FUZZ_PROOF/,
+      ],
+      [
+        "FC_FUZZ_PROOF numRuns=60 (< 500)",
+        {
+          "01-fuzz-500.tap.log": `${b.fuzzTap.replace(/^.*\[FC_FUZZ_PROOF\].*\n?/gm, "")}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":60,"stepsPerRun":25,"executedModelCommands":1500}\n`,
+        },
+        /FC_FUZZ_PROOF/,
+      ],
+      [
+        "FC_FUZZ_PROOF executedModelCommands=4999 (< 5000)",
+        {
+          "01-fuzz-500.tap.log": `${b.fuzzTap.replace(/^.*\[FC_FUZZ_PROOF\].*\n?/gm, "")}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"stepsPerRun":25,"executedModelCommands":4999}\n`,
+        },
+        /FC_FUZZ_PROOF/,
+      ],
+      [
+        "duplicate formal:dispatch-reship with prepended exit=1",
+        {
+          "06-formal-tlc.log": `=== formal:dispatch-reship (exit=1) ===\n[FAIL] bogus\n${b.formalLog}`,
+        },
+        /duplicate section|exitCode/,
+      ],
+      [
+        "conflicting [FAIL] marker inside passing formal section",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "=== formal:dispatch-reship (exit=0) ===",
+            "=== formal:dispatch-reship (exit=0) ===\n  [FAIL] injected failure marker",
+          ),
+        },
+        /conflicting failure|\[FAIL\]/,
+      ],
+      [
+        "swapped order-split-stock body with dispatch-reship output and updated JSON counts",
+        {
+          "06-formal-and-cloud-bundle.json": JSON.stringify({
+            ...b.formalBundleJson,
+            formalModels: {
+              ...b.formalBundleJson.formalModels,
+              "order-split-stock": {
+                exitCode: 0,
+                mainCounterexamples: 0,
+                distinctStates: 12965,
+                mutantsExpected: 5,
+                mutantsKilled: 5,
+              },
+            },
+          }),
+          "06-formal-tlc.log": b.formalLog.replace(
+            /=== formal:order-split-stock \(exit=0\) ===[\s\S]*?(?==== formal:payout-settlement \(exit=0\) ===)/,
+            `${swapDispatchReshipForOrderSplit}\n`,
+          ),
+        },
+        /OrderSplitStock|mutantsExpected|mutant/,
+      ],
+      [
+        "duplicate DispatchReship drift block masquerading for BlindQcSla",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            /=== BlindQcSla Structural Drift & Syntax Check[^\n]*\nClean:[^\n]*/,
+            "=== DispatchReship Structural Drift & Syntax Check (16 covered files) ===\nClean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.",
+          ),
+        },
+        /duplicate|BlindQcSla/,
+      ],
+      [
+        "duplicate conflicting [FC_FUZZ_PROOF] lines",
+        {
+          "01-fuzz-500.tap.log": `${b.fuzzTap}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"stepsPerRun":25,"executedModelCommands":12500}\n`,
+        },
+        /duplicate \[FC_FUZZ_PROOF\]/,
+      ],
+      [
+        "smuggled [FC_FUZZ_PROOF] inside TAP ok test title",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace(
+            /^ok 1 - (.+)$/m,
+            'ok 1 - $1 [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"executedModelCommands":12500}',
+          ),
+        },
+        /malformed \[FC_FUZZ_PROOF\]|missing required TAP ok test/,
+      ],
+      [
+        "single suite replaced by padded dummy ok test (missing workstation suite)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace(
+            P2_FUZZ_SUITE_REQUIRED_TESTS["packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts"][2],
+            "Fake padded test title",
+          ),
+        },
+        /missing required TAP ok test for suite "packages\/workstation\/src\/__tests__\/stateful_wal_crash_conformance\.test\.ts"/,
+      ],
+      [
+        "duplicate TAP ok test title",
+        {
+          "01-fuzz-500.json": JSON.stringify({ ...b.fuzzJson, tests: b.fuzzJson.tests + 1, pass: b.fuzzJson.pass + 1 }),
+          "01-fuzz-500.tap.log": b.fuzzTap
+            .replace(`1..${b.fuzzJson.tests}`, `ok ${b.fuzzJson.tests + 1} - ${P2_FUZZ_SUITE_REQUIRED_TESTS["packages/cloud/src/__tests__/fast_check_invariants.test.ts"][0]}\n1..${b.fuzzJson.tests + 1}`)
+            .replace(`# tests ${b.fuzzJson.tests}`, `# tests ${b.fuzzJson.tests + 1}`)
+            .replace(`# pass ${b.fuzzJson.pass}`, `# pass ${b.fuzzJson.pass + 1}`),
+        },
+        /duplicate TAP ok test title/,
+      ],
+      [
+        "indented subtest not ok hidden under passing top-level tests",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("TAP version 13\n", "TAP version 13\n    not ok 1 - hidden subtest fail\n"),
+        },
+        /notOkCount=1/,
+      ],
+      [
+        "duplicate passing formal:dispatch-reship section",
+        {
+          "06-formal-tlc.log": `${b.formalLog}\n=== formal:dispatch-reship (exit=0) ===\n`,
+        },
+        /duplicate section "formal:dispatch-reship"/,
+      ],
+      [
+        "unexpected extra section in 06-formal-tlc.log",
+        {
+          "06-formal-tlc.log": `${b.formalLog}\n=== formal:unknown-model (exit=0) ===\n`,
+        },
+        /unexpected section "formal:unknown-model"/,
+      ],
+      [
+        "conflicting [WARN] --allow-drift marker inside formal section",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "=== formal:blind-qc-sla (exit=0) ===",
+            "=== formal:blind-qc-sla (exit=0) ===\n[WARN] --allow-drift active",
+          ),
+        },
+        /conflicting failure\/warning marker/,
+      ],
+      [
+        "mutant swap within blind-qc-sla keeping mutant count=4",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "  [PASS] allow_self_review: caught (NoSelfReviewEverDecides)",
+            "  [PASS] no_cas_acquire: caught (NoDualValidLeaseInCritical)",
+          ),
+        },
+        /unexpected mutant "no_cas_acquire"/,
+      ],
+      [
+        "mutant duplicate within blind-qc-sla keeping mutant count=4",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "  [PASS] allow_self_review: caught (NoSelfReviewEverDecides)",
+            "  [PASS] drop_photo_review_cas: caught (SingleFinalDecisionPerReview)",
+          ),
+        },
+        /duplicate mutant "drop_photo_review_cas"/,
+      ],
+      [
+        "mutant forged wrong caught invariant within blind-qc-sla",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "  [PASS] allow_self_review: caught (NoSelfReviewEverDecides)",
+            "  [PASS] allow_self_review: caught (TypeOK)",
+          ),
+        },
+        /caught unexpected invariant/,
+      ],
+      [
+        "unexpected extra model key in 06-formal-and-cloud-bundle.json",
+        {
+          "06-formal-and-cloud-bundle.json": JSON.stringify({
+            ...b.formalBundleJson,
+            formalModels: {
+              ...b.formalBundleJson.formalModels,
+              "bogus-model": { exitCode: 0, mainCounterexamples: 0, distinctStates: 10, mutantsExpected: 1, mutantsKilled: 1 },
+            },
+          }),
+        },
+        /unexpected formal model "bogus-model"/,
+      ],
+    ];
+
+    for (const [label, overrides, pattern] of bp15Cases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-15 counterexample "${label}" was not rejected`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
