@@ -807,8 +807,8 @@ export function validateP2StabilitySoakArtifacts(params: {
   assertSoak72hReportAndDb({
     soak,
     soakDbPath: reqFiles.soakDb,
-    expectedRunId: String(summary.runId ?? ""),
-    expectedGitHead: String(summary.gitHead ?? ""),
+    expectedRunId: typeof summary.runId === "string" ? summary.runId : "",
+    expectedGitHead: typeof summary.gitHead === "string" ? summary.gitHead : "",
     soakInvariants: P2_SOAK_INVARIANTS,
     recordedSoak72hAudit: invDoc.soak72hAudit,
   });

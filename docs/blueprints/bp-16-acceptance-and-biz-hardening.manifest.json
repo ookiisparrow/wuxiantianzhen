@@ -450,9 +450,12 @@
       "id": "BP16-16",
       "title": "#380 72h 浸泡租约/日结/派单窗口归因、签名退款回调、独立账本审计与拆分",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 408,
+      "netProdLines": 548,
+      "cloudBundleBytes": 981472,
       "dependsOn": [
         "BP16-15"
       ],

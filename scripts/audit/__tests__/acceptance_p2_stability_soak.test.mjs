@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runP2StabilitySoakAcceptance } from "../../acceptance/p2StabilitySoakRunner.ts";
-import { inspectConfigLeases } from "../../sim/_lib/unattendedSoakChecks.ts";
+import { inspectConfigLeases, sanitizeSoakDbSnapshot } from "../../sim/_lib/unattendedSoakChecks.ts";
 import {
   P2_FORMAL_MODELS,
   P2_FORMAL_MODEL_SPECS,
@@ -294,8 +294,8 @@ function buildSyntheticP2Bundle(runDir) {
         },
       ],
       orders: [
-        { _id: "ord_soak_refund", channel: "mp_wechat", status: "refunded" },
-        { _id: "ord_soak_refund_wh", channel: "mp_wechat", status: "refunded" },
+        { _id: "ord_soak_refund", channel: "mp_wechat", status: "refunded", totalPaidFen: 5800 },
+        { _id: "ord_soak_refund_wh", channel: "mp_wechat", status: "refunded", totalPaidFen: 5800 },
       ],
       orderPackages: [
         { _id: "pkg_soak_kd", orderIds: ["ord_soak_refund"], status: "ready_to_ship" },
@@ -1402,8 +1402,8 @@ test("BP16-16 (#380): validator rejects expired top/value leases, daily reconcil
           },
         ],
         orders: [
-          { _id: "ord_soak_refund", channel: "mp_wechat", status: "refunded" },
-          { _id: "ord_soak_refund_wh", channel: "mp_wechat", status: "refunded" },
+          { _id: "ord_soak_refund", channel: "mp_wechat", status: "refunded", totalPaidFen: 5800 },
+          { _id: "ord_soak_refund_wh", channel: "mp_wechat", status: "refunded", totalPaidFen: 5800 },
         ],
         orderPackages: [
           { _id: "pkg_soak_kd", orderIds: ["ord_soak_refund"], status: "ready_to_ship" },
@@ -1700,10 +1700,113 @@ test("BP16-16 (#380): validator rejects expired top/value leases, daily reconcil
       { _id: "cronJob_dailyDueAndStockAlert", status: "succeeded", holderId: null, leaseExpiresAt: 0, value: { status: "running", holderId: "h2", leaseExpiresAt: endNow - 10_000 } },
       { _id: "cronJob_weeklyGovernance", status: "running", holderId: "h3", expiresAt: endNow - 5_000 },
       { _id: "dispatchTickLock", status: "running", holderId: "h4", leaseExpiresAt: endNow + 60_000, value: { status: "running", holderId: "h4", leaseExpiresAt: endNow + 60_000 } },
+      { _id: "cronJob_zeroExp", status: "running", holderId: "h5", leaseExpiresAt: 0 },
+      { _id: "cronJob_strExp", status: "running", holderId: "h6", expiresAt: "9999999999999" },
+      { _id: "cronJob_shadowed", status: "succeeded", holderId: "", leaseExpiresAt: endNow - 60_000, value: { status: "running", holderId: "h7" } },
+      { _id: "cronJob_released", status: "succeeded", holderId: null, leaseExpiresAt: 0, value: { status: "succeeded", holderId: null, leaseExpiresAt: 0 } },
     ], endNow);
-    assert.equal(leaseRes.checkedLeaseDocs, 4);
-    assert.equal(leaseRes.expiredStuckLeaseCount, 3);
+    assert.equal(leaseRes.checkedLeaseDocs, 8);
+    assert.equal(leaseRes.expiredStuckLeaseCount, 6);
     assert.equal(leaseRes.validActiveLeaseCount, 1);
+
+    const hardenedCases = [
+      [
+        "deleted usr_w_mismatch (expectedMismatchDriftCount=0)",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, weaverAccounts: [] } }) },
+        /expectedMismatchDriftCount must be 1/,
+      ],
+      [
+        "missing shipments collection",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: Object.fromEntries(Object.entries(cleanSoakDb().collections).filter(([k]) => k !== "shipments")) }) },
+        /missing required collection array "shipments"/,
+      ],
+      [
+        "orphan refund in DB",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, refunds: [...cleanSoakDb().collections.refunds, { _id: "ref_orphan", orderId: "ord_missing", status: "succeeded", amountFen: 5800 }] } }) },
+        /unsettledRefundCount|gatewaySucceededCount must match/,
+      ],
+      [
+        "refund order still paid in DB",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, orders: cleanSoakDb().collections.orders.map((o) => ({ ...o, status: "paid" })) } }) },
+        /unsettledRefundCount/,
+      ],
+      [
+        "shifted webhookOutage window",
+        { ...baseOverrides, "02-soak-72h.json": JSON.stringify({ ...cleanSoakJson(), simulation: { ...cleanSoakJson().simulation, faultWindows: { webhookOutage: { startUtcMs: t0 + 60 * 3600_000, endUtcMs: t0 + 64 * 3600_000 } } } }) },
+        /webhookOutage\.startUtcMs/,
+      ],
+      [
+        "watchdog error DB_ERROR containing 503",
+        { ...baseOverrides, "02-soak-72h.json": JSON.stringify({ ...cleanSoakJson(), simulation: { ...cleanSoakJson().simulation, watchdogErrorRecords: [{ ...cleanSoakJson().simulation.watchdogErrorRecords[0], errors: { criticalTicketAlerts: "DB_ERROR: row 503 corrupted" }, errorSummary: "criticalTicketAlerts: DB_ERROR: row 503 corrupted" }] } }) },
+        /not HTTP 503 outage/,
+      ],
+      [
+        "boolean/null coercion on uncaughtExceptions",
+        { ...baseOverrides, "02-soak-72h.json": JSON.stringify({ ...cleanSoakJson(), simulation: { ...cleanSoakJson().simulation, uncaughtExceptions: null } }) },
+        /must be a safe integer/,
+      ],
+      [
+        "dailyReconcile mismatch substring spoof",
+        { ...baseOverrides, "02-soak-72h.json": JSON.stringify({ ...cleanSoakJson(), simulation: { ...cleanSoakJson().simulation, dailyReconcileRuns: [cleanSoakJson().simulation.dailyReconcileRuns[0], cleanSoakJson().simulation.dailyReconcileRuns[1], { ...cleanSoakJson().simulation.dailyReconcileRuns[2], mismatches: ["usr_w_mismatch AND usr_evil"] }] } }) },
+        /unexpected mismatch/,
+      ],
+      [
+        "refundHandled.refundId mismatch",
+        { ...baseOverrides, "02-soak-72h.json": JSON.stringify({ ...cleanSoakJson(), invariants: { ...cleanSoakJson().invariants, no_dropped_succeeded_refund: { passed: true, details: { ...cleanSoakJson().invariants.no_dropped_succeeded_refund.details, webhookResponse: { ok: true, data: { ignoredEventType: "REFUND.SUCCESS", refundHandled: { refundId: "ref_ord_soak_refund_1", refundStatus: "succeeded" } } } } } } }) },
+        /must match webhookTargetRefundId/,
+      ],
+      [
+        "unsignedWebhookResponse non-FORBIDDEN code",
+        { ...baseOverrides, "02-soak-72h.json": JSON.stringify({ ...cleanSoakJson(), invariants: { ...cleanSoakJson().invariants, no_dropped_succeeded_refund: { passed: true, details: { ...cleanSoakJson().invariants.no_dropped_succeeded_refund.details, unsignedWebhookResponse: { ok: false, code: "INTERNAL_ERROR", message: "boom" } } } } }) },
+        /FORBIDDEN/,
+      ],
+      [
+        "duplicate ledgerEntry _id",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, ledgerEntries: [{ _id: "dup_e", eventType: "misc", bizId: "b1", createdAt: t0, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 10, creditFen: 0 }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 10 }] }, { _id: "dup_e", eventType: "misc", bizId: "b2", createdAt: t0 + 1, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 10, creditFen: 0 }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 10 }] }] } }) },
+        /duplicate ledgerEntries\._id/,
+      ],
+      [
+        "unknown ledger accountCode",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, ledgerEntries: [{ _id: "bad_acc", eventType: "misc", bizId: "b1", createdAt: t0, lines: [{ accountCode: "FAKE_CODE", debitFen: 10, creditFen: 0 }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 10 }] }] } }) },
+        /invalid ledger accountCode/,
+      ],
+      [
+        "negative depositFen",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, weaverAccounts: [{ _id: "acc_usr_w_mismatch", userId: "usr_w_mismatch", yarnPoolBalanceFen: 0, payableBalanceFen: 500, depositFen: -1 }] } }) },
+        /negativePayableCount/,
+      ],
+      [
+        "intermediate negative yarn running balance",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, ledgerEntries: [{ _id: "y_out", eventType: "yarn_claim", bizId: "c1", createdAt: t0 + 1, lines: [{ accountCode: "LIAB_YARN_POOL", debitFen: 500, creditFen: 0, subAccountId: "usr_w_soak_1" }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 500 }] }, { _id: "y_in", eventType: "yarn_accrue_ship", bizId: "p1", createdAt: t0 + 2, lines: [{ accountCode: "EXP_MATERIAL_COST", debitFen: 600, creditFen: 0 }, { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 600, subAccountId: "usr_w_soak_1" }] }], weaverAccounts: [...cleanSoakDb().collections.weaverAccounts, { _id: "acc_usr_w_soak_1", userId: "usr_w_soak_1", yarnPoolBalanceFen: 100, payableBalanceFen: 0, depositFen: 0 }] } }) },
+        /defaultNegativeYarnCount/,
+      ],
+      [
+        "duplicate accrual bizId",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, ledgerEntries: [{ _id: "a1", eventType: "craft_accrue", bizId: "pkg_soak_kd", createdAt: t0 + 1, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 100, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 100, subAccountId: "usr_w_soak_1" }] }, { _id: "a2", eventType: "craft_accrue", bizId: "pkg_soak_kd", createdAt: t0 + 2, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 100, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 100, subAccountId: "usr_w_soak_1" }] }], weaverAccounts: [...cleanSoakDb().collections.weaverAccounts, { _id: "acc_usr_w_soak_1", userId: "usr_w_soak_1", yarnPoolBalanceFen: 0, payableBalanceFen: 200, depositFen: 0 }] } }) },
+        /unexpectedAccountDriftCount/,
+      ],
+      [
+        "active shipment missing trackingNo",
+        { ...baseOverrides, "soak-72h-persisted-db.json": JSON.stringify({ ...cleanSoakDb(), collections: { ...cleanSoakDb().collections, shipments: [{ _id: "ship_pkg_soak_kd", packageId: "pkg_soak_kd", trackingNo: "", status: "pickup_scheduled" }] } }) },
+        /duplicateBookingCount/,
+      ],
+    ];
+    for (const [label, overrides, pattern] of hardenedCases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-16 hardened counterexample "${label}" was not rejected`);
+    }
+
+    const scrubbed = sanitizeSoakDbSnapshot({
+      users: [{ phone: "138-1234-5678", bankCardNo: "6222 0212 3456 7890 123", secret: "s1", apiKey: "k1", webhookUrl: "https://hooks.example.com/tok" }],
+      config: [{ _id: "auth", authHeader: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c3IifQ.sig1234567890abc" }],
+    }, { runId: "p2-scrub", gitHead: "5bca3eb", endNowUtcMs: endNow });
+    const scrubbedText = JSON.stringify(scrubbed);
+    assert.equal(scrubbedText.includes("138-1234-5678"), false);
+    assert.equal(scrubbedText.includes("6222 0212"), false);
+    assert.equal(scrubbedText.includes("eyJhbGciOiJIUzI1NiI"), false);
+    assert.equal(scrubbedText.includes("hooks.example.com"), false);
+    assert.equal(scrubbedText.includes("apiKey"), false);
+    assert.equal(scrubbedText.includes("secret"), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
