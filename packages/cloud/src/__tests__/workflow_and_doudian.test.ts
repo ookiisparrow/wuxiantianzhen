@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asSkuCode, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, asOrderId, asPatternId } from "@wxtz/shared";
-import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, atomicSpecValidatedTransition, bagStickerId, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPackageLogisticsLoss, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, releaseWaitCapacityToContract, requestMpBuyerRefund, reserveReadyStock, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asRefundId, asSkuCode, asTicketId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, asOrderId, asPatternId } from "@wxtz/shared";
+import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, atomicSpecValidatedTransition, bagStickerId, checkProductSellability, commitDouyinImport, completeReturnStationResale, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, externalOrderIndexId, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listOpenDeadLetters, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPackageLogisticsLoss, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, releaseWaitCapacityToContract, requestMpBuyerRefund, reserveReadyStock, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
 import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc } from "./_helpers.ts";
 
 async function seedAdminModularCatalog(h: TestHarness): Promise<{ productId: string }> {
@@ -552,4 +552,187 @@ test("A-P1-3: reconcileDouyinShippingBills handles newest-first [-350, +350] net
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_valid")))?.shippingCostFen, 350);
   await reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: 350, billKey: "TRK_CORRUPT|id:pre" }], nowUtcMs: now + 1000 });
   await assert.rejects(() => reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: -500, billKey: "TRK_CORRUPT|id:bad_neg" }], nowUtcMs: now + 2000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
+});
+
+test("BP16-01 (#374): reverse-order resale conflict classification, manual atomic rebind (zero ledger reversal), release recovery, legacy fallback, and TOCTOU guard", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 15, 2, 0, 0) });
+  await seedCatalog(h.db, { now: h.now, products: true });
+  await h.db.insert(COLLECTIONS.STYLES, mkStyle("TZ-PAPA-01", { name: "天真宝宝·小帕帕" }));
+  const { userId: wId } = await onboardWeaver(h, { openid: "oid_w_374", phone: "13800037401", weaverNo: "ZJ26375", pool: "live", markSynced: true, setBankCard: true });
+
+  const seedReturnedPkg = async (pkgId: string, origExtId: string, ts: number) => {
+    await putMany(h.db, [
+      [COLLECTIONS.ORDERS, mkOrder(`ord_${pkgId}`, { channel: "douyin_online", externalOrderId: origExtId, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(5800), status: "fulfilled", paidAt: ts, createdAt: ts, updatedAt: ts })],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { channel: "douyin_online", poolTarget: "live", orderIds: [`ord_${pkgId}`], externalOrderIds: [origExtId], assignedWeaverId: wId, status: "signed", shippedAt: ts - DAY_MS, signedAt: ts, settleEligibleAt: ts + 7 * DAY_MS })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "douyin_online", status: "signed", trackingNo: `ZT_${pkgId}`, pickedUpAt: ts - DAY_MS, updatedAt: ts })],
+    ]);
+    return h.admin("admin.recordDouyinReturnAtStation", { packageId: pkgId, reason: "7天退货到站" }, ts + HOUR_MS);
+  };
+
+  const retSku = await seedReturnedPkg("pkg_374_sku", "DY_ORIG_374_SKU", h.now);
+  const retQty = await seedReturnedPkg("pkg_374_qty", "DY_ORIG_374_QTY", h.now + 100);
+  const retOk = await seedReturnedPkg("pkg_374_ok", "DY_ORIG_374_OK", h.now + 200);
+  const retLeg = await seedReturnedPkg("pkg_374_leg", "DY_ORIG_374_LEG", h.now + 300);
+
+  const resoldSku = await h.admin("admin.completeReturnStationResale", { refundId: retSku.refund._id, resaleOrderId: "DY_374_WRONG_SKU", resalePriceFen: 5800 }, h.now + DAY_MS);
+  await h.admin("admin.completeReturnStationResale", { refundId: retQty.refund._id, resaleOrderId: "DY_374_WRONG_QTY", resalePriceFen: 5800 }, h.now + DAY_MS + 100);
+  await h.admin("admin.completeReturnStationResale", { refundId: retOk.refund._id, resaleOrderId: "DY_374_MATCH_OK", resalePriceFen: 5800 }, h.now + DAY_MS + 200);
+
+  const idxWrongSku = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_WRONG_SKU"));
+  assert.equal(idxWrongSku?.resaleExpectedSkuCode, "TZ-SASA-01");
+  assert.equal(idxWrongSku?.resaleExpectedQty, 1);
+
+  await putMany(h.db, [
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_374_LEGACY_MISMATCH"), orderId: retLeg.refund.orderId, packageId: retLeg.refund.packageId, returnStationResale: true, resaleRefundId: retLeg.refund._id, createdAt: h.now + DAY_MS }],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_374_ambig", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_374_ambig"], externalOrderIds: ["DY_374_AMBIG"], status: "confirming" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_374_AMBIG"), orderId: asOrderId("ord_374_ambig"), packageId: asPackageId("pkg_374_ambig"), returnStationResale: true, createdAt: h.now + DAY_MS }],
+  ]);
+
+  const batchRows = [
+    mkDyRow("DY_374_HEALTHY", { skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, maskedPhone: "138****3740" }),
+    mkDyRow("DY_374_MATCH_OK", { skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, maskedPhone: "138****3741" }),
+    mkDyRow("DY_374_WRONG_SKU", { skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****3742" }),
+    mkDyRow("DY_374_WRONG_QTY", { skuCode: "TZ-SASA-01", qty: 2, paidFen: 11600, maskedPhone: "138****3743" }),
+    mkDyRow("DY_374_LEGACY_MISMATCH", { skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****3744" }),
+    mkDyRow("DY_374_AMBIG", { skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, maskedPhone: "138****3745" }),
+  ];
+
+  const prev = await h.admin("admin.previewDouyinCsv", { orderRows: batchRows, confirmZeroRefundsToday: true }, h.now + 2 * DAY_MS);
+  assert.equal(prev.valid, true);
+  assert.equal(prev.newOrderCount, 1);
+  assert.deepEqual((prev.skippedOrderErrors ?? []).map((e: { externalOrderId: string }) => e.externalOrderId), ["DY_374_AMBIG"]);
+  assert.deepEqual((prev.resaleConflictErrors ?? []).map((e: { externalOrderId: string }) => e.externalOrderId).sort(), ["DY_374_LEGACY_MISMATCH", "DY_374_WRONG_QTY", "DY_374_WRONG_SKU"]);
+  assert.equal((await listOpenDeadLetters(h.db)).length, 0, "preview must be read-only and never write DLQ");
+  assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_resale_mismatch_DY_374_WRONG_SKU")), null, "preview must not create tickets");
+
+  const comm = await h.admin("admin.commitDouyinCsv", { orderRows: batchRows, confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 3 * DAY_MS }, h.now + 2 * DAY_MS + 1000);
+  assert.equal(comm.createdPackages, 1, "healthy order must commit without being blocked by resale conflicts");
+  assert.deepEqual((comm.skippedOrderErrors ?? []).map((e: { externalOrderId: string }) => e.externalOrderId), ["DY_374_AMBIG"]);
+  assert.deepEqual((comm.resaleConflictErrors ?? []).map((e: { externalOrderId: string }) => e.externalOrderId).sort(), ["DY_374_LEGACY_MISMATCH", "DY_374_WRONG_QTY", "DY_374_WRONG_SKU"]);
+
+  const openDlqs = await listOpenDeadLetters(h.db);
+  const mismatchDlqTargets = openDlqs.filter((d) => d.operation === "douyin_resale_mismatch").map((d) => d.targetId).sort();
+  assert.deepEqual(mismatchDlqTargets, ["DY_374_LEGACY_MISMATCH", "DY_374_WRONG_QTY", "DY_374_WRONG_SKU"]);
+  for (const cid of ["DY_374_WRONG_SKU", "DY_374_WRONG_QTY", "DY_374_LEGACY_MISMATCH"] as const) {
+    const tkt = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_dy_resale_mismatch_${cid}`));
+    assert.equal(tkt?.status, "open", `mismatch ticket must be opened for ${cid}`);
+    assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_dy_poison_sku_${cid}`)), null, `mismatch ${cid} must not emit poison SKU ticket`);
+  }
+  assert.equal((await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("DY_374_WRONG_SKU"))).length, 0);
+
+  const ledgerCountBefore = (await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length;
+  const accBefore = (await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))!;
+
+  assert.equal((await h.adminErr("admin.completeReturnStationResale", { refundId: retSku.refund._id, resaleOrderId: "DY_374_REAL_RESALE" }, h.now + 2 * DAY_MS + 2000)).code, ERROR_CODES.INVALID_STATE_TRANSITION);
+  assert.equal((await h.adminErr("admin.completeReturnStationResale", { refundId: retSku.refund._id, resaleOrderId: "DY_374_REAL_RESALE", correctFromResaleOrderId: "DY_374_NOT_BOUND" }, h.now + 2 * DAY_MS + 2100)).code, ERROR_CODES.CAS_CONFLICT);
+  assert.equal((await h.adminErr("admin.completeReturnStationResale", { refundId: retSku.refund._id, resaleOrderId: "DY_374_WRONG_QTY", correctFromResaleOrderId: "DY_374_WRONG_SKU" }, h.now + 2 * DAY_MS + 2200)).code, ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY);
+
+  await h.admin("admin.commitDouyinCsv", { orderRows: [mkDyRow("DY_374_PRE_BAD_SKU", { skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****3746" })], confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 4 * DAY_MS }, h.now + 2 * DAY_MS + 2300);
+  assert.equal((await h.adminErr("admin.completeReturnStationResale", { refundId: retSku.refund._id, resaleOrderId: "DY_374_PRE_BAD_SKU", correctFromResaleOrderId: "DY_374_WRONG_SKU" }, h.now + 2 * DAY_MS + 2400)).code, ERROR_CODES.VALIDATION_ERROR);
+  assert.ok(await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_WRONG_SKU")), "failed rebind must roll back and keep old index");
+
+  const fixed1 = await h.admin("admin.completeReturnStationResale", {
+    refundId: retSku.refund._id,
+    resaleOrderId: "DY_374_REAL_RESALE",
+    correctFromResaleOrderId: "DY_374_WRONG_SKU",
+    reason: "人工核对录错单号，改绑真实重售单",
+  }, h.now + 2 * DAY_MS + 3000);
+  assert.equal(fixed1.paidBalanceFen, 0);
+  assert.equal(fixed1.correctedFromResaleOrderId, "DY_374_WRONG_SKU");
+  assert.equal(fixed1.idempotent, false);
+  assert.equal(fixed1.refund.resaleOrderId, "DY_374_REAL_RESALE");
+  assert.equal(fixed1.refund.resoldAt, resoldSku.refund.resoldAt, "correction must preserve original resoldAt");
+  assert.equal(await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_WRONG_SKU")), null, "wrong resale order index must be removed");
+  const newIdx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_REAL_RESALE"));
+  assert.equal(newIdx?.indexPurpose, "resale_dedup");
+  assert.equal(newIdx?.resaleRefundId, retSku.refund._id);
+  assert.equal(newIdx?.resaleExpectedSkuCode, "TZ-SASA-01");
+  assert.equal(newIdx?.resaleExpectedQty, 1);
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_resale_mismatch_DY_374_WRONG_SKU")))?.status, "resolved");
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, ledgerCountBefore, "correction must not write any ledger entry");
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))?.payableBalanceFen, accBefore.payableBalanceFen);
+  assert.equal((await reconcileWeaverAccount(h.db, wId)).ok, true);
+
+  const fixedReplay = await h.admin("admin.completeReturnStationResale", {
+    refundId: retSku.refund._id,
+    resaleOrderId: "DY_374_REAL_RESALE",
+    correctFromResaleOrderId: "DY_374_WRONG_SKU",
+    reason: "幂等重试",
+  }, h.now + 2 * DAY_MS + 3500);
+  assert.equal(fixedReplay.paidBalanceFen, 0);
+  assert.equal(fixedReplay.correctedFromResaleOrderId, "DY_374_WRONG_SKU");
+  assert.equal(fixedReplay.idempotent, true);
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, ledgerCountBefore);
+
+  const recoveryRows = [
+    mkDyRow("DY_374_WRONG_SKU", { skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****3742" }),
+    mkDyRow("DY_374_REAL_RESALE", { skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, maskedPhone: "138****3747" }),
+  ];
+  const prevRec = await h.admin("admin.previewDouyinCsv", { orderRows: recoveryRows, confirmZeroRefundsToday: true }, h.now + 2 * DAY_MS + 4000);
+  assert.equal(prevRec.newOrderCount, 1);
+  assert.deepEqual(prevRec.resaleConflictErrors, []);
+  assert.deepEqual(prevRec.skippedOrderErrors, []);
+
+  const commRec1 = await h.admin("admin.commitDouyinCsv", { orderRows: recoveryRows, confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 4 * DAY_MS }, h.now + 2 * DAY_MS + 4100);
+  assert.equal(commRec1.createdPackages, 1, "released wrong order must create a normal fulfillment package");
+  assert.deepEqual(commRec1.resaleConflictErrors, []);
+  assert.deepEqual(commRec1.skippedOrderErrors, []);
+  const recoveredIdx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_WRONG_SKU"));
+  assert.equal(recoveredIdx?.indexPurpose, "fulfillment");
+  assert.equal((await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("DY_374_REAL_RESALE"))).length, 0);
+
+  const commRec2 = await h.admin("admin.commitDouyinCsv", { orderRows: recoveryRows, confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 4 * DAY_MS }, h.now + 2 * DAY_MS + 4200);
+  assert.equal(commRec2.createdPackages, 0);
+  assert.deepEqual(commRec2.resaleConflictErrors, []);
+  assert.deepEqual(commRec2.skippedOrderErrors, []);
+
+  // Pre-imported valid matching order during correction closes duplicate confirming pkg atomically
+  await h.admin("admin.commitDouyinCsv", { orderRows: [mkDyRow("DY_374_PRE_GOOD", { skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, maskedPhone: "138****3748" })], confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 4 * DAY_MS }, h.now + 2 * DAY_MS + 4500);
+  const preGoodIdx = (await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_PRE_GOOD")))!;
+  const fixedQty = await h.admin("admin.completeReturnStationResale", {
+    refundId: retQty.refund._id,
+    resaleOrderId: "DY_374_PRE_GOOD",
+    correctFromResaleOrderId: "DY_374_WRONG_QTY",
+  }, h.now + 2 * DAY_MS + 5000);
+  assert.equal(fixedQty.paidBalanceFen, 0);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, preGoodIdx.packageId))?.status, "cancelled_full");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, preGoodIdx.orderId))?.status, "fulfilled");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_resale_mismatch_DY_374_WRONG_QTY")))?.status, "resolved");
+
+  // Fail-closed ownership guards: if old index is already fulfillment or belongs to another refund, correction must abort cleanly
+  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+    _id: externalOrderIndexId("douyin_online", "DY_374_MATCH_OK"),
+    orderId: retOk.refund.orderId,
+    packageId: retOk.refund.packageId,
+    indexPurpose: "fulfillment",
+    createdAt: h.now + DAY_MS,
+  });
+  assert.equal((await h.adminErr("admin.completeReturnStationResale", {
+    refundId: retOk.refund._id,
+    resaleOrderId: "DY_374_NEW_OK",
+    correctFromResaleOrderId: "DY_374_MATCH_OK",
+  }, h.now + 2 * DAY_MS + 5500)).code, ERROR_CODES.INVALID_STATE_TRANSITION);
+  assert.equal((await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_374_MATCH_OK")))?.indexPurpose, "fulfillment");
+
+  // Concurrent TOCTOU race: resale_dedup written between preload and rowStep tx must be caught as resaleConflictErrors
+  const retRace = await seedReturnedPkg("pkg_374_race", "DY_ORIG_374_RACE", h.now + 400);
+  let injected = false;
+  const racyDb = Object.create(h.db) as typeof h.db;
+  racyDb.transaction = (async <T>(fn: Parameters<typeof h.db.transaction<T>>[0]) => {
+    if (!injected) {
+      injected = true;
+      await completeReturnStationResale(h.db, { refundId: retRace.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_374_RACE_MISMATCH", resalePriceFen: 5800, nowUtcMs: h.now + 2 * DAY_MS + 6000 });
+    }
+    return h.db.transaction(fn) as Promise<T>;
+  }) as typeof h.db.transaction;
+  const raceComm = await commitDouyinImport(racyDb, {
+    orderRows: [mkDyRow("DY_374_RACE_MISMATCH", { skuCode: "TZ-PAPA-01", qty: 1, paidFen: 6800, maskedPhone: "138****3749" })],
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: h.now + 4 * DAY_MS,
+    nowUtcMs: h.now + 2 * DAY_MS + 6100,
+  });
+  assert.equal(injected, true);
+  assert.equal(raceComm.createdPackages, 0);
+  assert.deepEqual((raceComm.resaleConflictErrors ?? []).map((e) => e.externalOrderId), ["DY_374_RACE_MISMATCH"]);
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_resale_mismatch_DY_374_RACE_MISMATCH")))?.status, "open");
 });

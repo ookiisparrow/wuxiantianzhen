@@ -4,11 +4,14 @@ import {
   type DouyinRefundCsvRow, type DouyinShippingBillInputRow, type ExpectedSenderAddress,
   type ExternalOrderIndexDoc, type Fen, type ShipmentDoc, type ShipmentId, type TicketDoc, type TrackingNo, type UserDoc,
 } from "@wxtz/shared";
-import { ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
+import { runBounded } from "../../kit/concurrency.ts";
 import { findWhereChunked, type DbAdapter } from "../../kit/db.ts";
 import {
   classifyExternalOrderIndex, extractDouyinExternalOrderId, getExternalOrderIndices, pushToMapList,
+  resaleMismatchDlqId, resaleMismatchTicketId, type ResaleDedupMatchOutcome,
 } from "../../kit/orderLifecycle.ts";
+import { recordDeadLetter } from "../../kit/resilience.ts";
 
 export type { DouyinLogisticsCsvRow, DouyinOrderCsvRow, DouyinRefundCsvRow, DouyinShippingBillInputRow };
 
@@ -17,10 +20,21 @@ export interface DouyinSkippedOrderError {
   parentExternalOrderId?: string;
   reason: string;
 }
+export interface DouyinResaleConflictError {
+  externalOrderId: string;
+  parentExternalOrderId?: string;
+  resaleRefundId: string;
+  expectedSkuCode?: string;
+  expectedQty?: number;
+  actualSkuCode: string;
+  actualQty: number;
+  reason: string;
+}
 export interface DouyinImportPreview {
   valid: boolean; blockingErrors: string[]; newOrderCount: number;
   mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number;
   skippedOrderErrors?: DouyinSkippedOrderError[];
+  resaleConflictErrors?: DouyinResaleConflictError[];
 }
 export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
 export interface DoudianDispatchGroup {
@@ -141,3 +155,62 @@ export const ensureCriticalAlertTicket = (
   db: DbAdapter,
   p: { _id: string; userId: TicketDoc["userId"]; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number },
 ): Promise<boolean> => ensureIdempotentAlertTicket(db, { ...p, alertSeverity: "critical" });
+
+export function buildResaleConflictError(
+  p: { externalOrderId: string; parentExternalOrderId?: string; actualSkuCode: string; actualQty: number },
+  mismatch: Extract<ResaleDedupMatchOutcome, { readonly matched: false }>,
+): DouyinResaleConflictError {
+  return {
+    externalOrderId: p.externalOrderId,
+    ...(p.parentExternalOrderId ? { parentExternalOrderId: p.parentExternalOrderId } : {}),
+    resaleRefundId: mismatch.resaleRefundId,
+    ...(mismatch.expectedSkuCode ? { expectedSkuCode: mismatch.expectedSkuCode } : {}),
+    ...(mismatch.expectedQty !== undefined ? { expectedQty: mismatch.expectedQty } : {}),
+    actualSkuCode: p.actualSkuCode,
+    actualQty: p.actualQty,
+    reason: mismatch.reason,
+  };
+}
+
+export async function recordDouyinResaleMismatchAlerts(
+  db: DbAdapter,
+  conflicts: readonly DouyinResaleConflictError[],
+  nowUtcMs: number,
+): Promise<void> {
+  if (conflicts.length === 0) return;
+  await runBounded(conflicts.slice(0, 100), 8, async (c) => {
+    const metaPayload: Record<string, unknown> = {
+      externalOrderId: c.externalOrderId,
+      ...(c.parentExternalOrderId ? { parentExternalOrderId: c.parentExternalOrderId } : {}),
+      resaleRefundId: c.resaleRefundId,
+      ...(c.expectedSkuCode ? { expectedSkuCode: c.expectedSkuCode } : {}),
+      ...(c.expectedQty !== undefined ? { expectedQty: c.expectedQty } : {}),
+      actualSkuCode: c.actualSkuCode,
+      actualQty: c.actualQty,
+    };
+    await recordDeadLetter(db, {
+      id: resaleMismatchDlqId(c.externalOrderId),
+      service: "douyin_csv",
+      operation: "douyin_resale_mismatch",
+      targetId: c.externalOrderId,
+      errorMessage: c.reason,
+      payload: metaPayload,
+      nowUtcMs,
+    });
+    await ensureCriticalAlertTicket(db, {
+      _id: resaleMismatchTicketId(c.externalOrderId),
+      userId: "admin",
+      role: "admin",
+      type: "after_sale",
+      relatedId: c.resaleRefundId || c.externalOrderId,
+      nowUtcMs,
+      content: `抖店重售占号明细冲突（订单 ${c.externalOrderId}，退货单 ${c.resaleRefundId}）：${c.reason}，已隔离进死信队列 douyin_resale_mismatch，请人工核对并通过重售纠错改绑释放错单`,
+    });
+    await emitAdminSystemAlert(db, {
+      alertId: `alrt_dy_resale_mismatch_${c.externalOrderId}`,
+      scene: "douyin_resale_mismatch",
+      payload: { ...metaPayload, reason: c.reason },
+      nowUtcMs,
+    });
+  });
+}

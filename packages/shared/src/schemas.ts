@@ -159,15 +159,18 @@ interface ExternalOrderIndexBase {
 export interface FulfillmentExternalOrderIndex extends ExternalOrderIndexBase {
   parentExternalOrderId?: string; indexPurpose: "fulfillment";
   returnStationResale?: never; resaleRefundId?: never;
+  resaleExpectedSkuCode?: never; resaleExpectedQty?: never;
 }
 export interface ResaleDedupExternalOrderIndex extends ExternalOrderIndexBase {
   parentExternalOrderId?: never; indexPurpose: "resale_dedup";
   returnStationResale: true; resaleRefundId: RefundId;
+  resaleExpectedSkuCode?: SkuCode; resaleExpectedQty?: number;
 }
 export type ExternalOrderIndexWriteDoc = FulfillmentExternalOrderIndex | ResaleDedupExternalOrderIndex;
 export interface ExternalOrderIndexDoc extends ExternalOrderIndexBase {
   parentExternalOrderId?: string; indexPurpose?: ExternalOrderIndexPurpose;
   returnStationResale?: boolean; resaleRefundId?: RefundId;
+  resaleExpectedSkuCode?: SkuCode; resaleExpectedQty?: number;
 }
 export interface DispatchOfferDoc {
   _id: DispatchOfferId; packageId: PackageId; attemptNo: number; weaverId: UserId;

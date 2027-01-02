@@ -56,6 +56,8 @@ import type {
   DeadLetterItemView,
   DispatchPoolTickResultView,
   DouyinCommitResultView,
+  DouyinResaleConflictErrorView,
+  DouyinSkippedOrderErrorView,
   PublishUnifiedCatalogItemContractInput,
   PublishUnifiedCatalogItemContractResult,
   UpsertPatternContractInput,
@@ -296,7 +298,12 @@ export interface AdminContractMap {
   };
   "admin.previewDouyinCsv": {
     req: { orderRows: DouyinOrderCsvRow[]; refundRows?: DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean };
-    res: { valid: boolean; blockingErrors: string[]; newOrderCount: number; validOrderCount?: number; mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number };
+    res: {
+      valid: boolean; blockingErrors: string[]; newOrderCount: number; validOrderCount?: number;
+      mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number;
+      skippedOrderErrors?: DouyinSkippedOrderErrorView[];
+      resaleConflictErrors?: DouyinResaleConflictErrorView[];
+    };
   };
   "admin.commitDouyinCsv": {
     req: {
@@ -394,8 +401,8 @@ export interface AdminContractMap {
     res: { refund: RefundDoc; advanceFen: Fen; remainingBalanceFen: Fen; yarnAccrualFen: Fen };
   };
   "admin.completeReturnStationResale": {
-    req: { refundId: string; resaleOrderId: string; resalePriceFen?: number };
-    res: { refund: RefundDoc; paidBalanceFen: Fen };
+    req: { refundId: string; resaleOrderId: string; resalePriceFen?: number; correctFromResaleOrderId?: string; reason?: string };
+    res: { refund: RefundDoc; paidBalanceFen: Fen; correctedFromResaleOrderId?: string; idempotent?: boolean };
   };
   "admin.recordPackageLogisticsLoss": { req: { packageId: string; buyerRefundFen?: number; reason?: string }; res: RefundDoc };
   "admin.recordCourierClaimRecovery": {

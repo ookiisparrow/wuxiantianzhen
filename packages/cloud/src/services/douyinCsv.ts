@@ -16,7 +16,7 @@ import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
 import {
   addToMapSet, buildPackageItemSnapshot,
-  casPatchDoc, classifyExternalOrderIndex, detachOrderFromItems, extractDouyinExternalOrderId,
+  casPatchDoc, checkResaleDedupRowMatch, classifyExternalOrderIndex, detachOrderFromItems, extractDouyinExternalOrderId,
   findExternalOrderIndicesByParent, getExternalOrderIndex, getExternalOrderIndices,
   hasActiveAftersaleFreeze, insertFulfillmentExternalOrderIndex,
   isFulfillmentExternalOrderIndex, markPackageOrdersRefundedTx, mustCasPatchDoc, pushToMapList,
@@ -29,16 +29,16 @@ import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { atomicSpecValidatedTransition } from "../kit/transition.ts";
 import {
-  MAX_CSV_BATCH_ROWS, collectDouyinLookupIds, ensureCriticalAlertTicket, isPlainRowObject,
-  isValidEpochMs, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
-  type DouyinImportPreview, type LogisticsUpdateCounts,
+  MAX_CSV_BATCH_ROWS, buildResaleConflictError, collectDouyinLookupIds, ensureCriticalAlertTicket, isPlainRowObject,
+  isValidEpochMs, recordDouyinResaleMismatchAlerts, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
+  type DouyinImportPreview, type DouyinResaleConflictError, type LogisticsUpdateCounts,
 } from "./douyinCsv/shared.ts";
 import { syncDouyinPackageLogistics } from "./douyinCsv/logisticsSync.ts";
 import { resolvePoolMergeMin } from "./douyinCsv/mergeBudget.ts";
 
 export type {
   AutoReshipTaskItem, DoudianDispatchGroup, DouyinImportPreview, DouyinLogisticsCsvRow,
-  DouyinOrderCsvRow, DouyinRefundCsvRow, DouyinShippingBillInputRow, FlagSyncTaskItem,
+  DouyinOrderCsvRow, DouyinRefundCsvRow, DouyinResaleConflictError, DouyinShippingBillInputRow, FlagSyncTaskItem,
   MultiPackageRiskLevel, UrgentCancelShipmentTaskItem,
 } from "./douyinCsv/shared.ts";
 export { deduplicateDouyinLogisticsRows, importDouyinLogisticsCsv } from "./douyinCsv/logisticsSync.ts";
@@ -155,6 +155,18 @@ async function validateAndPreloadDouyinImport(
   }
   const skippedOrderRowSet = new Set<object>(directBadRows.keys());
   const skippedOrderErrors = [...directBadRows.values()].map((e) => ({ externalOrderId: e.extId, ...(e.parentId ? { parentExternalOrderId: e.parentId } : {}), reason: e.reason }));
+  const resaleConflictErrors: DouyinResaleConflictError[] = [];
+  const resaleFallbackPkgIds: PackageId[] = [];
+  for (const item of parsedRows) {
+    if (skippedOrderRowSet.has(item.row as object)) continue;
+    const existingIdx = existingIdxMap.get(item.extId);
+    if (existingIdx && classifyExternalOrderIndex(existingIdx).kind === "resale_dedup" && (!existingIdx.resaleExpectedSkuCode || !existingIdx.resaleExpectedQty)) {
+      resaleFallbackPkgIds.push(existingIdx.packageId);
+    }
+  }
+  const resaleFallbackPkgMap = resaleFallbackPkgIds.length > 0
+    ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, resaleFallbackPkgIds)
+    : new Map<string, OrderPackageDoc>();
   let newOrderCount = 0, mergedIntoExistingPkgCount = 0, logisticsUpdatesCount = 0;
   const newRowMergeEntries: Array<{ mergeKey: string; hasParent: boolean }> = [];
   const ambiguousOrderIndices: Array<{ readonly doc: ExternalOrderIndexDoc; readonly reason: string }> = [], ambiguousOrderExtIds = new Set<string>();
@@ -169,6 +181,12 @@ async function validateAndPreloadDouyinImport(
         ambiguousOrderIndices.push({ doc: existingIdx, reason: cls.reason });
         ambiguousOrderExtIds.add(item.extId);
         pushSkipped(item, `外部单号索引字段冲突或归属不明（${cls.reason}），已隔离待人工核查`);
+      } else if (cls.kind === "resale_dedup") {
+        const match = checkResaleDedupRowMatch(existingIdx, { skuCode: item.skuCode, qty: item.row.qty }, resaleFallbackPkgMap.get(existingIdx.packageId));
+        if (!match.matched) {
+          skippedOrderRowSet.add(item.row as object);
+          resaleConflictErrors.push(buildResaleConflictError({ externalOrderId: item.extId, parentExternalOrderId: item.parentId, actualSkuCode: item.skuCode, actualQty: item.row.qty }, match));
+        }
       } else if (cls.kind === "fulfillment" && (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs)) {
         logisticsUpdatesCount++;
       }
@@ -194,7 +212,8 @@ async function validateAndPreloadDouyinImport(
   return {
     preview: {
       valid: blockingErrors.length === 0, blockingErrors, newOrderCount, mergedIntoExistingPkgCount, refundSignalsCount: refundRows?.length ?? 0, logisticsUpdatesCount,
-      ...(skippedOrderErrors.length > 0 ? { skippedOrderErrors } : {}),
+      skippedOrderErrors,
+      resaleConflictErrors,
     },
     styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet, ambiguousOrderIndices, ambiguousOrderExtIds,
   };
@@ -217,7 +236,8 @@ export async function commitDouyinImport(
   earlyRefundChoiceQueued: number; heldForRiskReview: number; pendingReviewHeld: number; autoUnfrozenCount: number;
   cancelPickupPendingPackageIds: string[]; inTransitInterceptPackageIds: string[]; signedReturnPendingPackageIds: string[];
   pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; needsAdminRefundExternalIds: string[];
-  skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
+  skippedOrderErrors: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
+  resaleConflictErrors: DouyinResaleConflictError[];
 }> {
   const { preview, styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet, ambiguousOrderIndices, ambiguousOrderExtIds } = await validateAndPreloadDouyinImport(db, params);
   if (!preview.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, preview.blockingErrors.join("；"), { errors: preview.blockingErrors });
@@ -227,6 +247,7 @@ export async function commitDouyinImport(
   const maxMin = params.maxSingleCustomerMin ?? await resolvePoolMergeMin(db, now, DEFAULT_MAX_SINGLE_CUSTOMER_MIN, params.doudianShopId);
   const faultTracker = new BatchSystemicFaultTracker();
   const quarantinedOrderErrors: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }> = [];
+  const txResaleConflictErrors: DouyinResaleConflictError[] = [];
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, cancelledInMake = 0;
   let earlyRefundChoiceQueued = 0, heldForRiskReview = 0, pendingReviewHeld = 0, autoUnfrozenCount = 0;
   const logCounts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 };
@@ -608,8 +629,21 @@ export async function commitDouyinImport(
     for (const r of groupRows) {
       const extId = r.externalOrderId.trim(), existingIdx = existingIdxMap.get(extId);
       if (existingIdx) {
-        const liveIdx = isFulfillmentExternalOrderIndex(existingIdx) ? await getExternalOrderIndex(db, extId, "fulfillment") : null;
-        if (!liveIdx) continue;
+        const liveDedup = await getExternalOrderIndex(db, extId, "dedup");
+        if (!liveDedup) continue;
+        const liveCls = classifyExternalOrderIndex(liveDedup);
+        if (liveCls.kind === "resale_dedup") {
+          const retPkg = (!liveDedup.resaleExpectedSkuCode || !liveDedup.resaleExpectedQty)
+            ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, liveDedup.packageId)
+            : null;
+          const match = checkResaleDedupRowMatch(liveDedup, { skuCode: safeTrimStr(r.skuCode), qty: r.qty }, retPkg);
+          if (!match.matched) {
+            txResaleConflictErrors.push(buildResaleConflictError({ externalOrderId: extId, parentExternalOrderId: safeTrimStr(r.parentExternalOrderId) || undefined, actualSkuCode: safeTrimStr(r.skuCode), actualQty: r.qty }, match));
+          }
+          continue;
+        }
+        if (liveCls.kind !== "fulfillment") continue;
+        const liveIdx = liveDedup;
         if (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs) {
           await syncDouyinPackageLogistics(db, logisticsPkgCache, liveIdx.packageId, r, now, logCounts, logisticsShipCache, deferredCommitWeaverStats);
         }
@@ -739,9 +773,28 @@ export async function commitDouyinImport(
       const rowStep = await runQuarantinedEntityStep({
         db, service: "douyin_csv", operation: "commit_order_row", entityId: extId, nowUtcMs: now, tracker: faultTracker,
         payload: cleanParentExtId ? { parentExternalOrderId: cleanParentExtId } : undefined,
-      }, () => db.transaction(async (tx): Promise<{ outcome: "skipped" | "cancelled_pre" | "merged" | "created" | "held_risk"; idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc; overBudgetHold?: boolean; mergedHeldRisk?: boolean }> => {
+      }, () => db.transaction(async (tx): Promise<{
+        outcome: "skipped" | "resale_conflict" | "ambiguous" | "cancelled_pre" | "merged" | "created" | "held_risk";
+        idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc; overBudgetHold?: boolean; mergedHeldRisk?: boolean;
+        resaleConflict?: DouyinResaleConflictError; ambiguousReason?: string;
+      }> => {
+        const inspectExistingTxIdx = async (idx: ExternalOrderIndexDoc) => {
+          const cls = classifyExternalOrderIndex(idx);
+          if (cls.kind === "resale_dedup") {
+            const retPkg = (!idx.resaleExpectedSkuCode || !idx.resaleExpectedQty)
+              ? await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId)
+              : null;
+            const match = checkResaleDedupRowMatch(idx, { skuCode: style._id, qty: r.qty }, retPkg);
+            if (!match.matched) {
+              return { outcome: "resale_conflict" as const, idxDoc: idx, resaleConflict: buildResaleConflictError({ externalOrderId: extId, parentExternalOrderId: cleanParentExtId, actualSkuCode: style._id, actualQty: r.qty }, match) };
+            }
+            return { outcome: "skipped" as const, idxDoc: idx };
+          }
+          if (cls.kind === "ambiguous") return { outcome: "ambiguous" as const, idxDoc: idx, ambiguousReason: cls.reason };
+          return { outcome: "skipped" as const, idxDoc: idx };
+        };
         const existingTxIdx = await getExternalOrderIndex(tx, extId, "dedup");
-        if (existingTxIdx) return { outcome: "skipped", idxDoc: existingTxIdx };
+        if (existingTxIdx) return inspectExistingTxIdx(existingTxIdx);
         const ordId = newOrderId();
         const orderDoc: OrderDoc = {
           _id: ordId, channel: "douyin_online", ...(rowEntityId ? { legalEntityId: rowEntityId } : {}), doudianShopId: rowShopId, externalOrderId: extId,
@@ -766,12 +819,18 @@ export async function commitDouyinImport(
         if (isAlreadyRefunded || (!sameParent && (needsRiskHold || Boolean(pendingRefundRow))) || mergeCandidateIds.length === 0) {
           const pkgDoc = buildFreshPkg(isAlreadyRefunded ? "cancelled_full" : newPkgStatus);
           const insIdx = await insertFulfillmentExternalOrderIndex(tx, { externalOrderId: extId, orderId: ordId, packageId: pkgDoc._id, parentExternalOrderId: cleanParentExtId, createdAt: now });
-          if (!insIdx.inserted) return { outcome: "skipped" };
+          if (!insIdx.inserted) {
+            const raced = await getExternalOrderIndex(tx, extId, "dedup");
+            return raced ? inspectExistingTxIdx(raced) : { outcome: "skipped" };
+          }
           await Promise.all([tx.insert<OrderDoc>(COLLECTIONS.ORDERS, orderDoc), tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDoc)]);
           return { outcome: isAlreadyRefunded ? "cancelled_pre" : needsRiskHold ? "held_risk" : "created", idxDoc: insIdx.doc, ...(isAlreadyRefunded ? {} : { pkgDoc }), overBudgetHold: !isAlreadyRefunded && overBudgetSingle };
         }
         const reservedIdx = await insertFulfillmentExternalOrderIndex(tx, { externalOrderId: extId, orderId: ordId, packageId: mergeCandidateIds[0]!, parentExternalOrderId: cleanParentExtId, createdAt: now });
-        if (!reservedIdx.inserted) return { outcome: "skipped" };
+        if (!reservedIdx.inserted) {
+          const raced = await getExternalOrderIndex(tx, extId, "dedup");
+          return raced ? inspectExistingTxIdx(raced) : { outcome: "skipped" };
+        }
         await tx.insert<OrderDoc>(COLLECTIONS.ORDERS, orderDoc);
         const linkIdx = async (packageId: PackageId) =>
           packageId === mergeCandidateIds[0]!
@@ -826,6 +885,19 @@ export async function commitDouyinImport(
       }
       const rowResult = rowStep.value;
       if (rowResult.idxDoc) existingIdxMap.set(extId, rowResult.idxDoc);
+      if (rowResult.outcome === "resale_conflict" && rowResult.resaleConflict) {
+        txResaleConflictErrors.push(rowResult.resaleConflict);
+        continue;
+      }
+      if (rowResult.outcome === "ambiguous" && rowResult.idxDoc) {
+        const reason = rowResult.ambiguousReason ?? "字段冲突或归属不明";
+        allAmbiguousIndices.push({ doc: rowResult.idxDoc, reason });
+        quarantinedOrderErrors.push({
+          externalOrderId: extId, ...(cleanParentExtId ? { parentExternalOrderId: cleanParentExtId } : {}),
+          reason: `外部单号索引字段冲突或归属不明（${reason}），已隔离待人工核查`,
+        });
+        continue;
+      }
       if (rowResult.pkgDoc && (!hasActiveAftersaleFreeze(rowResult.pkgDoc) || (sameParent && rowResult.pkgDoc.aftersaleState === "pending_review")) && (rowResult.pkgDoc.status === "confirming" || (sameParent && rowResult.pkgDoc.status === "manual_hold" && !rowResult.pkgDoc.assignedWeaverId))) {
         const bucket = confirmingByMergeKey.get(mergeKey) ?? confirmingByMergeKey.set(mergeKey, []).get(mergeKey)!;
         const pos = bucket.findIndex((p) => p._id === rowResult.pkgDoc!._id);
@@ -884,11 +956,18 @@ export async function commitDouyinImport(
       await emitAdminSystemAlert(db, { alertId: `alrt_dy_poison_sku_${parentKey}`, scene: "douyin_poison_sku", payload: { relatedId: parentKey, isolatedCount: items.length, detail: sample }, nowUtcMs: now });
     });
   }
+  const resaleConflictMap = new Map<string, DouyinResaleConflictError>();
+  for (const c of [...(preview.resaleConflictErrors ?? []), ...txResaleConflictErrors]) {
+    if (!resaleConflictMap.has(c.externalOrderId)) resaleConflictMap.set(c.externalOrderId, c);
+  }
+  const allResaleConflictErrors = [...resaleConflictMap.values()];
+  await recordDouyinResaleMismatchAlerts(db, allResaleConflictErrors, now);
   const allSkippedOrderErrors = [...(preview.skippedOrderErrors ?? []), ...quarantinedOrderErrors];
   return {
     createdPackages, mergedOrders, cancelledPreMake, cancelledInMake, earlyRefundChoiceQueued, heldForRiskReview, pendingReviewHeld, autoUnfrozenCount,
     cancelPickupPendingPackageIds: [...new Set(cancelPickupPendingPackageIds)], inTransitInterceptPackageIds: [...new Set(inTransitInterceptPackageIds)],
     signedReturnPendingPackageIds: [...new Set(signedReturnPendingPackageIds)], ...logCounts, needsAdminRefundExternalIds,
-    ...(allSkippedOrderErrors.length > 0 ? { skippedOrderErrors: allSkippedOrderErrors } : {}),
+    skippedOrderErrors: allSkippedOrderErrors,
+    resaleConflictErrors: allResaleConflictErrors,
   };
 }

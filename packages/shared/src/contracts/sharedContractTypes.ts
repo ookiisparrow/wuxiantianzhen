@@ -76,12 +76,30 @@ export interface DispatchPoolTickResultView {
   outsideDispatchWindow?: boolean; lockContended?: boolean;
 }
 
+export interface DouyinSkippedOrderErrorView {
+  externalOrderId: string;
+  parentExternalOrderId?: string;
+  reason: string;
+}
+
+export interface DouyinResaleConflictErrorView {
+  externalOrderId: string;
+  parentExternalOrderId?: string;
+  resaleRefundId: string;
+  expectedSkuCode?: string;
+  expectedQty?: number;
+  actualSkuCode: string;
+  actualQty: number;
+  reason: string;
+}
+
 export interface DouyinCommitResultView {
   createdPackages: number; mergedOrders: number; cancelledPreMake: number; cancelledInMake: number;
   earlyRefundChoiceQueued: number; heldForRiskReview: number; pendingReviewHeld: number; autoUnfrozenCount: number;
   cancelPickupPendingPackageIds: string[]; inTransitInterceptPackageIds: string[]; signedReturnPendingPackageIds: string[];
   pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; needsAdminRefundExternalIds: string[];
-  skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
+  skippedOrderErrors?: DouyinSkippedOrderErrorView[];
+  resaleConflictErrors?: DouyinResaleConflictErrorView[];
 }
 
 export interface AdminWeaverListItemView {

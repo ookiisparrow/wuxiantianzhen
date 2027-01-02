@@ -2,12 +2,12 @@ import {
   COLLECTIONS, DAY_MS, AppError, ERROR_CODES, ZERO_FEN, asLedgerEntryId, asNonNegativeFen, asOrderId, asPositiveFen, asRefundId,
   buildNormalizedPackageAftersalePatch, subFen,
   SHIPMENT_STATUS_SPEC, LEDGER_ACCOUNT_CODES, canTransition,
-  type Fen, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderId,
-  type OrderPackageDoc, type PackageItemSnapshot, type RefundDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
+  type ExternalOrderIndexDoc, type Fen, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderId,
+  type OrderPackageDoc, type PackageItemSnapshot, type RefundDoc, type RefundId, type ShipmentDoc, type StyleDoc, type SystemConfigDoc, type TicketDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { readConfigValue } from "../../kit/config.ts";
-import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
+import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite, type TxDbAdapter } from "../../kit/db.ts";
 import {
   ledgerKeyAccrueYarn, ledgerKeyCourierClaim, ledgerKeyLossComp,
   ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, shipmentId,
@@ -17,12 +17,12 @@ import {
   CLEAR_AFTERSALE_PATCH, TERMINAL_PACKAGE_STATUSES, accruePackageYarnOnShippedTx, advanceShipmentToSignedTx,
   assertReturnedItemsMatchResaleOrder, callWxInitiateRefund, cancelPackageShipmentAndStickerTx, claimResaleDedupExternalOrderIndexTx, detachOrCancelPreDispatchResaleOrderTx,
   findExternalOrderIndicesByParent, getExternalOrderIndices, hasActiveAftersaleFreeze,
-  markPackageOrdersRefundedTx, mustCasPatchDoc,
-  saveRefundingWxIdIfPresent, sumPackageCraftAndYarn, voidedTrackingPatch,
+  markPackageOrdersRefundedTx, mustCasPatchDoc, releaseResaleDedupExternalOrderIndexTx, resaleMismatchTicketId,
+  saveRefundingWxIdIfPresent, sumPackageCraftAndYarn, summarizeSingleSkuPackageItems, verifyResaleDedupExternalOrderIndexTx, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
-import { mustTransitionDoc } from "../../kit/transition.ts";
+import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../../ports/index.ts";
 import {
   CLEAR_SCHEDULED_SHIPMENT_FIELDS, PKG_CAS_ERR, accrueLostPackageForWeaverTx, applyPackagePartialOrWholeReversalTx, cancelPickupAndRunTx,
@@ -92,15 +92,67 @@ export async function recordDouyinReturnAtStation(
   return { refund: refDoc, advanceFen, remainingBalanceFen, yarnAccrualFen: yarnAccrualTotal };
 }
 
+async function resolveResaleMismatchTicketTx(
+  tx: TxDbAdapter, wrongExtId: string, newResaleOrderId: string, refundId: RefundId, adminUserId: string, reason: string | undefined, nowUtcMs: number,
+): Promise<void> {
+  const tkt = await tx.get<TicketDoc>(COLLECTIONS.TICKETS, resaleMismatchTicketId(wrongExtId));
+  if (!tkt || (tkt.status !== "open" && tkt.status !== "processing")) return;
+  if (tkt.relatedId && tkt.relatedId !== refundId) return;
+  const reply = `退货单 ${refundId} 已由 ${adminUserId} 人工纠错改绑重售单号（${wrongExtId} -> ${newResaleOrderId}）${reason ? `，原因：${reason}` : ""}，旧错单已释放恢复履约`;
+  const tr = await transitionDoc(tx, COLLECTIONS.TICKETS, tkt, "resolved", { reply, handlerId: adminUserId }, nowUtcMs);
+  if (!tr.moved) throw new AppError(ERROR_CODES.CAS_CONFLICT, `重售冲突告警工单 ${tkt._id} 自动办结并发冲突`);
+}
+
+async function handleExistingFulfillmentOnResaleTx(
+  tx: TxDbAdapter, existingResaleIdx: ExternalOrderIndexDoc, freshPkg: OrderPackageDoc, resaleOrderId: string, refundId: RefundId, nowUtcMs: number, dupConflict: string,
+): Promise<void> {
+  const dupPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, existingResaleIdx.packageId);
+  const dupOrd = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, existingResaleIdx.orderId);
+  if (dupPkg && dupPkg._id === freshPkg._id) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 属于原退货包裹 ${freshPkg._id}，不可重复核销为重售单`);
+  }
+  if (dupPkg && dupPkg._id !== freshPkg._id) {
+    if (dupPkg.status === "confirming" || dupPkg.status === "waiting_dispatch") {
+      await detachOrCancelPreDispatchResaleOrderTx(tx, {
+        dupPkg, dupOrd, expectedOrderId: existingResaleIdx.orderId, externalOrderId: resaleOrderId,
+        returnedItems: freshPkg.itemsSnapshot, refundId, nowUtcMs, conflictMsg: dupConflict,
+      });
+    } else if (dupPkg.status !== "cancelled_full" && dupPkg.status !== "cancelled_made" && dupPkg.status !== "returned") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${resaleOrderId} 已进入履约包裹 ${dupPkg._id}（当前状态 ${dupPkg.status}），请先拦截或取消原包裹后再登记重售`);
+    } else if (dupOrd) {
+      assertReturnedItemsMatchResaleOrder(freshPkg.itemsSnapshot, dupOrd, resaleOrderId);
+    }
+  } else if (dupOrd) {
+    assertReturnedItemsMatchResaleOrder(freshPkg.itemsSnapshot, dupOrd, resaleOrderId);
+  }
+}
+
 export async function completeReturnStationResale(
-  db: DbAdapter, params: { refundId: string; adminUserId: string; resaleOrderId: string; resalePriceFen?: number; nowUtcMs?: number },
-): Promise<{ refund: RefundDoc; paidBalanceFen: Fen }> {
+  db: DbAdapter,
+  params: {
+    refundId: string; adminUserId: string; resaleOrderId: string; resalePriceFen?: number;
+    correctFromResaleOrderId?: string; reason?: string; nowUtcMs?: number;
+  },
+): Promise<{ refund: RefundDoc; paidBalanceFen: Fen; correctedFromResaleOrderId?: string; idempotent?: boolean }> {
   const now = params.nowUtcMs ?? Date.now(), resaleOrderId = params.resaleOrderId.trim();
   if (!resaleOrderId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "重售补付尾款须提供新订单号 resaleOrderId");
+  const hasCorrectFrom = params.correctFromResaleOrderId !== undefined;
+  const correctFrom = hasCorrectFrom ? params.correctFromResaleOrderId!.trim() : undefined;
+  if (hasCorrectFrom && !correctFrom) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "纠错原单号 correctFromResaleOrderId 不能为空");
+  if (correctFrom && correctFrom === resaleOrderId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `纠错新重售订单号 ${resaleOrderId} 不得与原错误单号相同`);
+  const note = params.reason?.trim() || undefined;
   const ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(params.refundId));
   if (!ref) throw new AppError(ERROR_CODES.NOT_FOUND, `退货记录不存在：${params.refundId}`);
   if (ref.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道退货单（当前渠道：${ref.channel}）`);
-  if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== "received_at_station") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`);
+  const expectedStationStatus = correctFrom ? "resold" : "received_at_station";
+  if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== expectedStationStatus) {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      correctFrom
+        ? `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售纠错改绑`
+        : `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`,
+    );
+  }
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
   if (!pkg || !pkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
   if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道包裹（当前渠道：${pkg.channel}）`);
@@ -114,37 +166,72 @@ export async function completeReturnStationResale(
   if ((await findExternalOrderIndicesByParent(db, [resaleOrderId], "non_resale")).length > 0) {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${resaleOrderId} 为已入库多SKU主订单号，请使用具体子单号登记重售，避免遮蔽活跃子单`);
   }
-  const resalePriceFen = params.resalePriceFen !== undefined ? asNonNegativeFen(params.resalePriceFen) : undefined, balanceFen = ref.returnBalanceFen ? asNonNegativeFen(ref.returnBalanceFen) : ZERO_FEN;
+  const resalePriceFen = params.resalePriceFen !== undefined ? asNonNegativeFen(params.resalePriceFen) : undefined;
   const dupConflict = `关联重复${PKG_CAS_ERR_RETRY}`;
+
+  if (correctFrom) {
+    const out = await db.transaction(async (tx): Promise<{ refund: RefundDoc; idempotent: boolean }> => {
+      const freshRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, ref._id);
+      if (!freshRef || freshRef.trigger !== "buyer_return_7d" || freshRef.returnStationStatus !== "resold") {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "退货站点重售状态竞争冲突，请刷新重试");
+      }
+      const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+      if (!freshPkg || !freshPkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
+      if (freshPkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道包裹（当前渠道：${freshPkg.channel}）`);
+      if (freshRef.resaleOrderId === resaleOrderId) {
+        await verifyResaleDedupExternalOrderIndexTx(tx, {
+          externalOrderId: resaleOrderId, expectedRefundId: freshRef._id, expectedPackageId: freshPkg._id, releasedExternalOrderId: correctFrom,
+        });
+        await resolveResaleMismatchTicketTx(tx, correctFrom, resaleOrderId, freshRef._id, params.adminUserId, note, now);
+        return { refund: freshRef, idempotent: true };
+      }
+      if (!freshRef.resaleOrderId) {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退货单 ${freshRef._id} 缺少原重售单号，不可执行重售纠错改绑`);
+      }
+      if (freshRef.resaleOrderId !== correctFrom) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, `退货单 ${freshRef._id} 当前重售单号为 ${freshRef.resaleOrderId}，与待纠错原单号 ${correctFrom} 不符，请刷新重试`);
+      }
+      await releaseResaleDedupExternalOrderIndexTx(tx, {
+        externalOrderId: correctFrom, expectedRefundId: freshRef._id, expectedPackageId: freshPkg._id,
+      });
+      const expectedItem = summarizeSingleSkuPackageItems(freshPkg.itemsSnapshot);
+      await claimResaleDedupExternalOrderIndexTx(tx, {
+        externalOrderId: resaleOrderId, orderId: freshRef.orderId, packageId: freshPkg._id, resaleRefundId: freshRef._id,
+        ...(expectedItem ? { resaleExpectedSkuCode: expectedItem.skuCode, resaleExpectedQty: expectedItem.qty } : {}),
+        createdAt: now,
+        onExistingFulfillment: (existingResaleIdx) => handleExistingFulfillmentOnResaleTx(tx, existingResaleIdx, freshPkg, resaleOrderId, freshRef._id, now, dupConflict),
+      });
+      const upd = await atomicPatchStateDoc(
+        tx, COLLECTIONS.REFUNDS, freshRef._id,
+        (cur) => cur.version === freshRef.version && cur.returnStationStatus === "resold" && cur.resaleOrderId === correctFrom,
+        (cur) => ({
+          resaleOrderId,
+          ...(resalePriceFen !== undefined ? { resalePriceFen } : {}),
+          operatorId: params.adminUserId,
+          ...(note ? { reason: cur.reason ? `${cur.reason}；[重售纠错 ${correctFrom}->${resaleOrderId}] ${note}` : `[重售纠错 ${correctFrom}->${resaleOrderId}] ${note}` } : {}),
+          version: cur.version + 1,
+        }),
+      );
+      if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "退货站点重售纠错状态竞争冲突，请刷新重试");
+      await resolveResaleMismatchTicketTx(tx, correctFrom, resaleOrderId, freshRef._id, params.adminUserId, note, now);
+      return { refund: upd.doc, idempotent: false };
+    });
+    return { refund: out.refund, paidBalanceFen: ZERO_FEN, correctedFromResaleOrderId: correctFrom, idempotent: out.idempotent };
+  }
+
+  const balanceFen = ref.returnBalanceFen ? asNonNegativeFen(ref.returnBalanceFen) : ZERO_FEN;
   const updatedRef = await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg || !freshPkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
     if (freshPkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道包裹（当前渠道：${freshPkg.channel}）`);
     const upd = await atomicPatchStateDoc(tx, COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.returnStationStatus === "received_at_station", (cur) => ({ returnStationStatus: "resold" as const, resaleOrderId, resalePriceFen, resoldAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
     if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "退货站点状态竞争冲突，请刷新重试");
+    const expectedItem = summarizeSingleSkuPackageItems(freshPkg.itemsSnapshot);
     await claimResaleDedupExternalOrderIndexTx(tx, {
-      externalOrderId: resaleOrderId, orderId: ref.orderId, packageId: freshPkg._id, resaleRefundId: ref._id, createdAt: now,
-      onExistingFulfillment: async (existingResaleIdx) => {
-        const dupPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, existingResaleIdx.packageId);
-        const dupOrd = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, existingResaleIdx.orderId);
-        if (dupPkg && dupPkg._id === freshPkg._id) {
-          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 属于原退货包裹 ${freshPkg._id}，不可重复核销为重售单`);
-        }
-        if (dupPkg && dupPkg._id !== freshPkg._id) {
-          if (dupPkg.status === "confirming" || dupPkg.status === "waiting_dispatch") {
-            await detachOrCancelPreDispatchResaleOrderTx(tx, {
-              dupPkg, dupOrd, expectedOrderId: existingResaleIdx.orderId, externalOrderId: resaleOrderId,
-              returnedItems: freshPkg.itemsSnapshot, refundId: ref._id, nowUtcMs: now, conflictMsg: dupConflict,
-            });
-          } else if (dupPkg.status !== "cancelled_full" && dupPkg.status !== "cancelled_made" && dupPkg.status !== "returned") {
-            throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${resaleOrderId} 已进入履约包裹 ${dupPkg._id}（当前状态 ${dupPkg.status}），请先拦截或取消原包裹后再登记重售`);
-          } else if (dupOrd) {
-            assertReturnedItemsMatchResaleOrder(freshPkg.itemsSnapshot, dupOrd, resaleOrderId);
-          }
-        } else if (dupOrd) {
-          assertReturnedItemsMatchResaleOrder(freshPkg.itemsSnapshot, dupOrd, resaleOrderId);
-        }
-      },
+      externalOrderId: resaleOrderId, orderId: ref.orderId, packageId: freshPkg._id, resaleRefundId: ref._id,
+      ...(expectedItem ? { resaleExpectedSkuCode: expectedItem.skuCode, resaleExpectedQty: expectedItem.qty } : {}),
+      createdAt: now,
+      onExistingFulfillment: (existingResaleIdx) => handleExistingFulfillmentOnResaleTx(tx, existingResaleIdx, freshPkg, resaleOrderId, ref._id, now, dupConflict),
     });
     if (balanceFen > 0) {
       await postLedgerPair(tx, { _id: ledgerKeyReturnResaleBalance(freshPkg._id), eventType: "return_resale_balance", bizId: freshPkg._id, legalEntityId: freshPkg.legalEntityId, payeeId: freshPkg.assignedWeaverId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: freshPkg.assignedWeaverId, amountFen: balanceFen, memo: `退货站点二次售出 (${resaleOrderId}) 补付织女剩余工价尾款`, createdAt: now });
