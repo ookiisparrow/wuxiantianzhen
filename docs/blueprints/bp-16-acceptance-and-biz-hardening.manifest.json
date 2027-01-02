@@ -107,9 +107,12 @@
       "id": "BP16-07",
       "title": "#385 验收回执身份绑定、P3 禁自动标绿与历史脏运行反例拦截",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 396,
+      "netProdLines": 78,
+      "cloudBundleBytes": 974919,
       "dependsOn": [],
       "touchPaths": [
         "scripts/acceptance/receipt.ts"

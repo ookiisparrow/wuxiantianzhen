@@ -107,6 +107,7 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
   assert(typeof raw.runId === "string" && raw.runId.length > 0 && !raw.runId.includes(".."), `${fileLabel}: invalid runId`);
   assert(raw.outcome === "passed" || raw.outcome === "failed", `${fileLabel}: invalid outcome`);
   assert(typeof raw.gitHead === "string" && /^[0-9a-f]{7,40}$/.test(raw.gitHead), `${fileLabel}: invalid gitHead`);
+  assert(typeof raw.watchedWorktreeClean === "boolean", `${fileLabel}: invalid watchedWorktreeClean`);
   assert(typeof raw.watchedTreeHash === "string" && /^[0-9a-f]{64}$/.test(raw.watchedTreeHash), `${fileLabel}: invalid watchedTreeHash`);
   assert(typeof raw.validatorDigest === "string" && /^[0-9a-f]{64}$/.test(raw.validatorDigest), `${fileLabel}: invalid validatorDigest`);
   assert(typeof raw.receiptDigest === "string" && /^[0-9a-f]{64}$/.test(raw.receiptDigest), `${fileLabel}: invalid receiptDigest`);
@@ -133,10 +134,14 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
 
   const receipt = raw as unknown as AcceptanceReceipt;
   const spec = getScenarioSpec(receipt.scenarioId);
+  if (receipt.receiptKind === "milestone") {
+    assert.equal(receipt.outcome, "passed", `${fileLabel}: milestone receipt must have outcome="passed"`);
+    assert.equal(receipt.watchedWorktreeClean, true, `${fileLabel}: passed milestone receipt requires watchedWorktreeClean=true`);
+  }
   if (receipt.outcome === "passed") {
     assert(
-      spec.hasDedicatedValidator,
-      `${fileLabel}: scenario ${receipt.scenarioId} has no dedicated domain validator and cannot hold a passed receipt`,
+      !spec.manualOnly && spec.hasDedicatedValidator,
+      `${fileLabel}: scenario ${receipt.scenarioId} is manual-only or has no dedicated domain validator and cannot hold a passed receipt`,
     );
     assert.equal(receipt.failureClass, null, `${fileLabel}: passed receipt must have failureClass=null`);
     assert.equal(receipt.firstBreakpoint, null, `${fileLabel}: passed receipt must have firstBreakpoint=null`);
@@ -507,7 +512,7 @@ function verifyArtifactVersionBinding(params: {
   summary: Record<string, unknown>;
   liveTree: WatchedTreeState;
   commitMilestone: boolean;
-}): { gitHead: string; shortCommit: string } {
+}): { gitHead: string; shortCommit: string; runWorktreeClean: boolean } {
   const { repoRoot, summary, liveTree, commitMilestone } = params;
   const rawGitHead = typeof summary.gitHead === "string" ? summary.gitHead.trim() : "";
   assert(
@@ -515,7 +520,21 @@ function verifyArtifactVersionBinding(params: {
     `ARTIFACT_MISSING_RUN_VERSION: summary.json must declare a valid gitHead (got "${rawGitHead}")`,
   );
 
+  if (summary.watchedWorktreeClean !== undefined) {
+    assert(
+      typeof summary.watchedWorktreeClean === "boolean",
+      "ARTIFACT_INVALID_RUN_CLEAN_FLAG: summary.watchedWorktreeClean must be a boolean",
+    );
+  }
+  if (commitMilestone) {
+    assert(
+      summary.watchedWorktreeClean !== false,
+      "ARTIFACT_DIRTY_RUN_FOR_MILESTONE: cannot promote a run executed on a dirty watched worktree",
+    );
+  }
+
   const runCommitTree = computeCommittedWatchedTreeState(repoRoot, rawGitHead);
+  let matchesRunCommitTree = true;
 
   if (summary.watchedTreeHash !== undefined) {
     const runTreeHash = typeof summary.watchedTreeHash === "string" ? summary.watchedTreeHash.trim() : "";
@@ -523,14 +542,10 @@ function verifyArtifactVersionBinding(params: {
       /^[0-9a-f]{64}$/.test(runTreeHash),
       `ARTIFACT_INVALID_RUN_TREE_HASH: invalid summary.watchedTreeHash "${runTreeHash}"`,
     );
-    if (commitMilestone) {
+    matchesRunCommitTree = runTreeHash === runCommitTree.watchedTreeHash;
+    if (commitMilestone || summary.watchedWorktreeClean === true) {
       assert(
-        summary.watchedWorktreeClean !== false,
-        "ARTIFACT_DIRTY_RUN_FOR_MILESTONE: cannot promote a run executed on a dirty watched worktree",
-      );
-      assert.equal(
-        runTreeHash,
-        runCommitTree.watchedTreeHash,
+        matchesRunCommitTree,
         `ARTIFACT_COMMIT_TREE_MISMATCH: summary.watchedTreeHash (${runTreeHash.slice(0, 8)}) does not match summary.gitHead ${runCommitTree.shortCommit} (${runCommitTree.watchedTreeHash.slice(0, 8)})`,
       );
     }
@@ -558,7 +573,11 @@ function verifyArtifactVersionBinding(params: {
     }
   }
 
-  return { gitHead: runCommitTree.gitHead, shortCommit: runCommitTree.shortCommit };
+  return {
+    gitHead: runCommitTree.gitHead,
+    shortCommit: runCommitTree.shortCommit,
+    runWorktreeClean: summary.watchedWorktreeClean !== false && matchesRunCommitTree,
+  };
 }
 
 export async function recordRunFromDirectory(params: {
@@ -622,7 +641,7 @@ export async function recordRunFromDirectory(params: {
     recordedAtCst: formatCstDateTimeMs(nowMs),
     gitHead: boundRunCommit.gitHead,
     shortCommit: boundRunCommit.shortCommit,
-    watchedWorktreeClean: treeState.watchedWorktreeClean,
+    watchedWorktreeClean: boundRunCommit.runWorktreeClean && treeState.watchedWorktreeClean,
     watchedTreeHash: treeState.watchedTreeHash,
     packageTreeHashes: treeState.packageTreeHashes,
     validatorDigest: treeState.validatorDigest,
@@ -689,11 +708,27 @@ export async function recordRunFromDirectory(params: {
   return { receipt: returnedReceipt, localPath: localOut, milestonePath: milestoneOut };
 }
 
-function loadReceiptSafe(filePath: string): { exists: false } | { exists: true; ok: true; receipt: AcceptanceReceipt } | { exists: true; ok: false; error: string } {
-  if (!fs.existsSync(filePath)) return { exists: false };
+function loadReceiptSafe(
+  filePath: string,
+  expectedScenarioId: ScenarioId,
+  expectedKind: AcceptanceReceipt["receiptKind"],
+): { exists: false } | { exists: true; ok: true; receipt: AcceptanceReceipt } | { exists: true; ok: false; error: string } {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  if (!fs.existsSync(dir)) return { exists: false };
+  const entries = fs.readdirSync(dir);
+  if (!entries.includes(base)) {
+    const ciMatch = entries.find((e) => e.toLowerCase() === base.toLowerCase());
+    return ciMatch
+      ? { exists: true, ok: false, error: `${ciMatch}: filename case does not match expected "${base}"` }
+      : { exists: false };
+  }
   try {
+    assert(fs.lstatSync(filePath).isFile(), `${base}: receipt path must be a regular file`);
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    const receipt = validateReceiptIntegrity(parsed, path.basename(filePath));
+    const receipt = validateReceiptIntegrity(parsed, base);
+    assert.equal(receipt.scenarioId, expectedScenarioId, `${base}: receipt scenarioId "${receipt.scenarioId}" does not match expected "${expectedScenarioId}"`);
+    assert.equal(receipt.receiptKind, expectedKind, `${base}: receipt receiptKind "${receipt.receiptKind}" does not match expected "${expectedKind}"`);
     return { exists: true, ok: true, receipt };
   } catch (err) {
     return { exists: true, ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -706,8 +741,8 @@ export function evaluateScenarioStatus(
   liveState: WatchedTreeState,
 ): ScenarioEvaluation {
   const spec = getScenarioSpec(scenarioId);
-  const milestoneLoaded = loadReceiptSafe(milestoneReceiptPath(repoRoot, scenarioId));
-  const localLoaded = loadReceiptSafe(localReceiptPath(repoRoot, scenarioId));
+  const milestoneLoaded = loadReceiptSafe(milestoneReceiptPath(repoRoot, scenarioId), scenarioId, "milestone");
+  const localLoaded = loadReceiptSafe(localReceiptPath(repoRoot, scenarioId), scenarioId, "local");
 
   if (milestoneLoaded.exists && !milestoneLoaded.ok) {
     return {
@@ -821,7 +856,48 @@ export function evaluateScenarioStatus(
     };
   }
 
+  if (spec.manualOnly || !spec.hasDedicatedValidator) {
+    return {
+      scenarioId,
+      phase: spec.phase,
+      title: spec.title,
+      status: "blocked",
+      source,
+      receiptCommit: active.shortCommit,
+      runId: active.runId,
+      failureClass: "harness_bug",
+      firstBreakpoint: {
+        stepId: "receipt_integrity",
+        reason: `scenario ${scenarioId} is manual-only or has no dedicated domain validator and cannot be marked verified`,
+        issueRef: null,
+      },
+      lastPassedStep: active.lastPassedStep,
+      changedPackages,
+      validatorChanged,
+      detail: `manual_or_unvalidated_scenario_cannot_be_verified (${scenarioId})`,
+      nextCommand: spec.runCommand,
+    };
+  }
+
   if (treeMatches && !validatorChanged) {
+    if (active.watchedWorktreeClean !== true) {
+      return {
+        scenarioId,
+        phase: spec.phase,
+        title: spec.title,
+        status: "stale",
+        source,
+        receiptCommit: active.shortCommit,
+        runId: active.runId,
+        failureClass: null,
+        firstBreakpoint: null,
+        lastPassedStep: active.lastPassedStep,
+        changedPackages: [],
+        validatorChanged: false,
+        detail: `receipt_recorded_on_dirty_worktree (run=${active.runId})`,
+        nextCommand: spec.runCommand,
+      };
+    }
     if (source === "milestone") {
       const finSummary = active.financialSummary
         ? `, debit=credit=${active.financialSummary.ledgerTotalDebitFen}f`
@@ -934,9 +1010,11 @@ export function verifyCommittedReceipts(repoRoot: string): { checked: number; re
   const dir = path.join(repoRoot, MILESTONE_RECEIPTS_REL_DIR);
   if (!fs.existsSync(dir)) return { checked: 0, receipts: [] };
   const receipts: AcceptanceReceipt[] = [];
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+  const files = fs.readdirSync(dir).filter((f) => /\.json$/i.test(f)).sort();
   for (const f of files) {
-    const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as unknown;
+    const fullPath = path.join(dir, f);
+    assert(fs.lstatSync(fullPath).isFile(), `Committed receipt ${f} must be a regular file`);
+    const parsed = JSON.parse(fs.readFileSync(fullPath, "utf8")) as unknown;
     const valid = validateReceiptIntegrity(parsed, path.join(MILESTONE_RECEIPTS_REL_DIR, f));
     assert.equal(`${valid.scenarioId}.json`, f, `Committed receipt filename ${f} must match scenarioId ${valid.scenarioId}`);
     assert.equal(valid.receiptKind, "milestone", `Committed receipt ${f} must have receiptKind="milestone"`);
