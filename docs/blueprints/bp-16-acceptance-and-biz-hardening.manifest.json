@@ -356,9 +356,12 @@
       "id": "BP16-06",
       "title": "#377 留存入库审照多态展示与微信订阅消息文案/跳转目标同步修复",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 405,
+      "netProdLines": 235,
+      "cloudBundleBytes": 981472,
       "dependsOn": [
         "BP16-03",
         "BP16-04",

@@ -8,6 +8,7 @@ type PhotoSlotKey = "frontOnScaleCard" | "sidePlumpness" | "sealedPhotoFileId";
 type ToggleFlag = "usePaperFallback" | "showManualBag" | "showManualDouyinTrack" | "manualTrackingOpen";
 
 const ALLOWED_SLOTS = new Set<PhotoSlotKey>(["frontOnScaleCard", "sidePlumpness", "sealedPhotoFileId"]);
+const SHIPPING_STEPS = new Set<SubmitStep>(["seal", "pickup", "self_ship", "douyin_wait", "done"]);
 const INPUT_FIELDS = new Set(["bagStickerCode", "douyinScanInput", "selfDropoffTrackingNo"]);
 const TOGGLE_FLAGS = new Set<ToggleFlag>(["usePaperFallback", "showManualBag", "showManualDouyinTrack", "manualTrackingOpen"]);
 const isToggleFlag = (flag: string): flag is ToggleFlag => TOGGLE_FLAGS.has(flag as ToggleFlag);
@@ -223,10 +224,10 @@ createWeaverPage({
           } else {
             return this.setStep("front", patch);
           }
-        } else if (this.data.step === "seal") {
+        } else if (SHIPPING_STEPS.has(this.data.step)) {
           return stockStatus === "pending" || stockStatus === "needs_admin"
-            ? this.setStep("photo_wait", { ...patch, photoState: "waiting" as const, photoManualCheck: stockStatus === "needs_admin" })
-            : this.setStep("front", patch);
+            ? this.setStep("photo_wait", { ...patch, photoState: "waiting" as const, photoManualCheck: stockStatus === "needs_admin", inlineError: "" })
+            : this.setStep("front", { ...patch, inlineError: "" });
         } else if (this.data.step === "front" && !this.data.frontOnScaleCard && !this.data.sidePlumpness && (stockStatus === "pending" || stockStatus === "needs_admin")) {
           return this.setStep("photo_wait", { ...patch, photoState: "waiting" as const, photoManualCheck: stockStatus === "needs_admin" });
         }
@@ -469,10 +470,11 @@ createWeaverPage({
         : null;
       if (this._unloaded) return;
       const nextStatus = (workRes?.nextStatus ?? sealRes?.status) || (needsSeal ? "ready_to_ship" : "photo_review");
+      const becameKeptStockQc = isKeptStockQc || nextStatus === "cancelled_made";
       const boundBagQrCode = (workRes?.bagQrCode ?? sealRes?.bagQrCode) || d.bagStickerCode;
       const expectedPickupText = workRes?.expectedPickupText ?? sealRes?.expectedPickupText;
       const nextStep: SubmitStep =
-        nextStatus === "photo_review" || isKeptStockQc ? "photo_wait"
+        nextStatus === "photo_review" || becameKeptStockQc ? "photo_wait"
           : nextStatus === "awaiting_seal" ? "seal"
           : nextStatus === "manual_hold" ? "done"
           : d.channel === "douyin_online" ? "douyin_wait" : "done";
@@ -481,25 +483,28 @@ createWeaverPage({
         : "approved" as const;
       this.setStep(nextStep, {
         status: nextStatus,
-        isKeptStockQc,
+        isKeptStockQc: becameKeptStockQc,
         ...(boundBagQrCode ? { bagStickerCode: boundBagQrCode, bagShortDisplay: shortBagTail(boundBagQrCode) } : {}),
         ...(resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
         ...(expectedPickupText ? { expectedPickupText } : {}),
         ...(nextStep === "photo_wait"
           ? {
-              photoState: isKeptStockQc && !workRes?.reviewId ? ("approved" as const) : ("waiting" as const),
+              photoState: becameKeptStockQc && !workRes?.reviewId ? ("approved" as const) : ("waiting" as const),
               photoManualCheck: Boolean(workRes?.duplicateFlagged),
-              stockQcReviewStatus: isKeptStockQc ? keptStockSubmittedStatus : "",
+              stockQcReviewStatus: becameKeptStockQc ? keptStockSubmittedStatus : "",
             }
           : {}),
       });
-      if (isKeptStockQc && workRes?.reviewId && !workRes?.duplicateFlagged && d.reviewMode !== "required") {
+      if (becameKeptStockQc && workRes?.reviewId && !workRes?.duplicateFlagged && d.reviewMode !== "required") {
         await this.hydrateContext({ useCache: false });
       }
     }, { startPatch: { shipWay }, fallbackErr: kind === "work" ? "提交失败，已保留照片请重试。" : "提交失败，请重试。" });
   },
 
-  _submitShipment(way: "pickup" | "self") { return this._submitPackage(this.data.status === "making" && this.data.reviewMode === "skip" ? "work" : "seal", way); },
+  _submitShipment(way: "pickup" | "self") {
+    if (this.data.status === "cancelled_made") return this._submitPackage("work", way);
+    return this._submitPackage(this.data.status === "making" && this.data.reviewMode === "skip" ? "work" : "seal", way);
+  },
   onSubmitBareWorkOrMerged(e?: WxEvent) { return this._submitPackage("work", e); },
   onConfirmShip(e: WxEvent) { return this._submitShipment(e?.currentTarget?.dataset?.way === "self" ? "self" : "pickup"); },
 

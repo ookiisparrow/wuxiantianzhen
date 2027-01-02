@@ -1139,4 +1139,48 @@ test("BP16-06 (#377): mp-weaver format and submit page handle kept-stock needs_a
   sub.onFinishToWork();
   assert.deepEqual(rt.navLog.at(-1), { fn: "switchTab", url: "/pages/work/index" });
   sub.onUnload();
+
+  // 4) Interrogate MP F1 & F2: stale-making -> kept-stock submit routes to photo_wait (never douyin_wait/done); hydrateContext exits pickup/self_ship when converted to kept-stock
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: asOrderId("ord_377_mp_stale"), channel: "douyin_online", skuCode: asSkuCode("SKU-377"), qty: 1,
+    totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_377_mp_stale", now, {
+    channel: "douyin_online", orderIds: [asOrderId("ord_377_mp_stale")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, reviewMode: "skip", itemsSnapshot: item,
+  }));
+  const subStale = await rt.loadW("submit", {
+    packageId: "pkg_377_mp_stale",
+    channel: "douyin_online",
+    status: "making",
+    reviewMode: "skip",
+    step: "side",
+    frontOnScaleCard: "cloud://377/stale-f.jpg",
+    sidePlumpness: "cloud://377/stale-s.jpg",
+    frontImageHash: "hash_377_stale_f",
+    sideImageHash: "hash_377_stale_s",
+  });
+  await subStale.onSubmitBareWorkOrMerged();
+  assert.deepEqual(
+    [subStale.data.step, subStale.data.photoState, subStale.data.isKeptStockQc, subStale.data.stockQcReviewStatus],
+    ["photo_wait", "approved", true, "approved"],
+  );
+  subStale.onUnload();
+
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: asOrderId("ord_377_mp_pickup"), channel: "mp_wechat", skuCode: asSkuCode("SKU-377"), qty: 1,
+    totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_377_mp_pickup", now, {
+    channel: "mp_wechat", orderIds: [asOrderId("ord_377_mp_pickup")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, reviewMode: "skip", itemsSnapshot: item,
+  }));
+  const subPickup = await rt.loadW("submit", {
+    packageId: "pkg_377_mp_pickup",
+    channel: "mp_wechat",
+    status: "making",
+    reviewMode: "skip",
+    step: "pickup",
+  });
+  await subPickup.hydrateContext({ useCache: false });
+  assert.deepEqual([subPickup.data.step, subPickup.data.isKeptStockQc, subPickup.data.inlineError], ["front", true, ""]);
+  subPickup.onUnload();
 });

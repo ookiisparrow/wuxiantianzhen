@@ -6,7 +6,7 @@ import {
 } from "@wxtz/shared";
 import {
   CircuitBreaker, adminArbitratePhotoReview, applyShippedWeaverStatsBatch, bagStickerId, handleKuaidi100Webhook, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
-  paymentId, recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin, scheduleMpPickupForShipment,
+  paymentId, recruitFunnelId, registerCancelledPackageToWeaverStock, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin, reverseCancelledPackageWeaverStock, scheduleMpPickupForShipment,
   sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, sweepExpiredUnpaidOrders,
   sweepOverdueMpPickups, sweepOverdueSelfShipAutoConfirm, sweepPendingWeChatShippingUploads, sweepPhotoReviewSla,
   upsertReviewerAccount, weaverReportCourierNoShow, type DbAdapter, type NotificationPort,
@@ -888,7 +888,7 @@ test("BP16-06 (#377): kept-stock QC subscribe notifications and weaver.dashboard
     assert.equal(notifNorm?.page, `pages/submit/index?packageId=${encodeURIComponent(pkgNormal._id)}`);
     assert.equal(notifNorm?.data.thing1?.value, "成品审核已通过，请装袋封签");
 
-    // 5) recentCompletedStockQc 7-day window & max-10 cap without polluting active packages
+    // 5) recentCompletedStockQc 7-day window, net WEAVER_STOCK guard (F1), and max-10 cap without polluting active packages
     const nowCap = T0 + 10 * DAY_MS;
     for (let i = 0; i < 12; i++) {
       const ts = nowCap - (i + 1) * HOUR_MS;
@@ -915,7 +915,21 @@ test("BP16-06 (#377): kept-stock QC subscribe notifications and weaver.dashboard
         decidedAt: ts,
       };
       await putMany(h.db, [[COLLECTIONS.ORDER_PACKAGES, p], [COLLECTIONS.PHOTO_REVIEWS, r]]);
+      await registerCancelledPackageToWeaverStock(h.db, p, ts);
     }
+    // Non-restocked (0 units in WEAVER_STOCK) & clawed-back packages must NEVER appear in recentCompletedStockQc
+    const nonRestockPkg = mkPkg("pkg_377_non_restock", { assignedWeaverId: weaver._id, status: "cancelled_made", updatedAt: nowCap - 10 * MINUTE_MS });
+    const nonRestockRev: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_377_non_restock"), scene: "shipment_qc", targetId: nonRestockPkg._id, weaverId: weaver._id,
+      photoFileIds: ["f", "s"], imageHashes: ["hc_nr"], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,
+      slaDeadlineAt: nowCap, voteCount: 1, status: "approved", version: 2, createdAt: nowCap - 15 * MINUTE_MS, decidedAt: nowCap - 10 * MINUTE_MS,
+    };
+    const clawedPkg = mkPkg("pkg_377_clawed", { assignedWeaverId: weaver._id, status: "cancelled_made", aftersaleState: "resolved", updatedAt: nowCap - 5 * MINUTE_MS });
+    const clawedRev: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_377_clawed"), scene: "shipment_qc", targetId: clawedPkg._id, weaverId: weaver._id,
+      photoFileIds: ["f", "s"], imageHashes: ["hc_cl"], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,
+      slaDeadlineAt: nowCap, voteCount: 1, status: "approved", version: 2, createdAt: nowCap - 15 * MINUTE_MS, decidedAt: nowCap - 5 * MINUTE_MS,
+    };
     const oldTs = nowCap - 8 * DAY_MS;
     const oldPkg = mkPkg("pkg_377_cap_old", { assignedWeaverId: weaver._id, status: "cancelled_made", updatedAt: oldTs });
     const oldRev: PhotoReviewDoc = {
@@ -935,14 +949,60 @@ test("BP16-06 (#377): kept-stock QC subscribe notifications and weaver.dashboard
       createdAt: oldTs - 1000,
       decidedAt: oldTs,
     };
-    await putMany(h.db, [[COLLECTIONS.ORDER_PACKAGES, oldPkg], [COLLECTIONS.PHOTO_REVIEWS, oldRev]]);
+    await putMany(h.db, [
+      [COLLECTIONS.ORDER_PACKAGES, nonRestockPkg], [COLLECTIONS.PHOTO_REVIEWS, nonRestockRev],
+      [COLLECTIONS.ORDER_PACKAGES, clawedPkg], [COLLECTIONS.PHOTO_REVIEWS, clawedRev],
+      [COLLECTIONS.ORDER_PACKAGES, oldPkg], [COLLECTIONS.PHOTO_REVIEWS, oldRev],
+    ]);
+    await registerCancelledPackageToWeaverStock(h.db, clawedPkg, nowCap - 8 * MINUTE_MS);
+    await reverseCancelledPackageWeaverStock(h.db, clawedPkg, nowCap - 5 * MINUTE_MS);
+    await registerCancelledPackageToWeaverStock(h.db, oldPkg, oldTs);
 
     const dashCap = await h.weaver<WeaverDashboardResponse>("oid_w_377", "weaver.dashboard", {}, nowCap);
     assert.equal(dashCap.recentCompletedStockQc.length, 10, "recentCompletedStockQc must cap at 10 entries");
     assert.equal(dashCap.recentCompletedStockQc[0]?.packageId, "pkg_377_cap_00");
     assert.equal(dashCap.recentCompletedStockQc.at(-1)?.packageId, "pkg_377_cap_09");
+    assert.equal(dashCap.recentCompletedStockQc.some((e) => e.packageId === "pkg_377_non_restock"), false, "non-restocked package with 0 WEAVER_STOCK must be excluded");
+    assert.equal(dashCap.recentCompletedStockQc.some((e) => e.packageId === "pkg_377_clawed"), false, "clawed-back cancelled package must be excluded");
     assert.equal(dashCap.recentCompletedStockQc.some((e) => e.packageId === "pkg_377_cap_old"), false, "entries older than 7 days must be excluded");
     assert.equal(dashCap.packages.some((p) => p._id.startsWith("pkg_377_cap_")), false, "completed stock QC packages must not pollute active packages");
+
+    // 6) Interrogate F2 & F3: refund-closed pre-cancel reviews never leak as rejected; unclosed pre-cancel review rejected after pendingStockQcAt surfaces as rejected
+    const pkgRefundClosedDy = mkPkg("pkg_377_f2_dy", { assignedWeaverId: weaver._id, status: "cancelled_made", pendingStockQcAt: nowCap, reviewMode: "required" });
+    const revRefundClosedDy: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_377_f2_dy"), scene: "shipment_qc", targetId: pkgRefundClosedDy._id, weaverId: weaver._id,
+      photoFileIds: ["f", "s"], imageHashes: ["h_f2_dy"], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,
+      slaDeadlineAt: nowCap + 2 * HOUR_MS, voteCount: 0, status: "rejected", finalDecisionBy: "system_douyin_refund", rejectReason: "抖店退单取消",
+      version: 2, createdAt: nowCap, decidedAt: nowCap,
+    };
+    const pkgRefundClosedMp = mkPkg("pkg_377_f2_mp", { assignedWeaverId: weaver._id, status: "cancelled_made", pendingStockQcAt: nowCap, reviewMode: "required" });
+    const revRefundClosedMp: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_377_f2_mp"), scene: "shipment_qc", targetId: pkgRefundClosedMp._id, weaverId: weaver._id,
+      photoFileIds: ["f", "s"], imageHashes: ["h_f2_mp"], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,
+      slaDeadlineAt: nowCap + 2 * HOUR_MS, voteCount: 0, status: "rejected", finalDecisionBy: "usr_admin", rejectReason: "买家退款取消订单",
+      version: 2, createdAt: nowCap, decidedAt: nowCap,
+    };
+    const pkgCarriedOpen = mkPkg("pkg_377_f3_carried", { assignedWeaverId: weaver._id, status: "cancelled_made", pendingStockQcAt: nowCap, reviewMode: "required" });
+    const revCarriedOpen: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_377_f3_carried"), scene: "shipment_qc", targetId: pkgCarriedOpen._id, weaverId: weaver._id,
+      photoFileIds: ["f", "s"], imageHashes: ["h_f3_car"], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,
+      slaDeadlineAt: nowCap + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: nowCap - 2000,
+    };
+    await putMany(h.db, [
+      [COLLECTIONS.ORDER_PACKAGES, pkgRefundClosedDy], [COLLECTIONS.PHOTO_REVIEWS, revRefundClosedDy],
+      [COLLECTIONS.ORDER_PACKAGES, pkgRefundClosedMp], [COLLECTIONS.PHOTO_REVIEWS, revRefundClosedMp],
+      [COLLECTIONS.ORDER_PACKAGES, pkgCarriedOpen], [COLLECTIONS.PHOTO_REVIEWS, revCarriedOpen],
+    ]);
+    await submitReviewerDecision(h.db, {
+      reviewId: revCarriedOpen._id, reviewerId: reviewer._id, verdict: "reject", partTags: ["五官歪斜"], dwellMs: 2500, notifyPort, nowUtcMs: nowCap + 2000,
+    });
+    const dashEdge = await h.weaver<WeaverDashboardResponse>("oid_w_377", "weaver.dashboard", {}, nowCap + 3000);
+    const dyF2View = dashEdge.packages.find((p) => p._id === pkgRefundClosedDy._id);
+    const mpF2View = dashEdge.packages.find((p) => p._id === pkgRefundClosedMp._id);
+    const f3View = dashEdge.packages.find((p) => p._id === pkgCarriedOpen._id);
+    assert.deepEqual([dyF2View?.stockQcReviewStatus, dyF2View?.stockQcRejectReason], [undefined, undefined]);
+    assert.deepEqual([mpF2View?.stockQcReviewStatus, mpF2View?.stockQcRejectReason], [undefined, undefined]);
+    assert.deepEqual([f3View?.stockQcReviewStatus, f3View?.stockQcRejectReason, f3View?.stockQcRejectPartTags], ["rejected", "五官歪斜", ["五官歪斜"]]);
   } finally {
     if (prevTmpl === undefined) delete process.env.WXTZ_WX_TMPL_QC_RESULT;
     else process.env.WXTZ_WX_TMPL_QC_RESULT = prevTmpl;

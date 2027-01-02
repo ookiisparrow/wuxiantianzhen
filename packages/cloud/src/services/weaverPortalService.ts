@@ -1,11 +1,11 @@
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, asPackageId, asPhotoReviewId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
-import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RefundDoc, RegionCode, ShipmentDoc, ShippingMode, UserDoc, UserId, WeaverCompletedStockQcView, WeaverDashboardFunnelView, WeaverIncomeEntryView, WeaverReturnPayoutStage, WeaverStarterKitView, WeaverStockQcReviewStatus, YarnCatalogDoc, YarnClaimDoc, YarnClaimId } from "@wxtz/shared";
+import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RefundDoc, RegionCode, ShipmentDoc, ShippingMode, UserDoc, UserId, WeaverCompletedStockQcView, WeaverDashboardFunnelView, WeaverIncomeEntryView, WeaverReturnPayoutStage, WeaverStarterKitView, WeaverStockDoc, WeaverStockQcReviewStatus, YarnCatalogDoc, YarnClaimDoc, YarnClaimId } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress, saveUserAddressNormalized } from "../kit/address.ts";
 import { getDefaultSampleWarehouseAddress, getTypedConfig, type KnownSystemConfigMap, type WarehouseAddressValue } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds } from "../kit/db.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
-import { dispatchOfferId, recruitFunnelId, shipmentId, weaverAccountId } from "../kit/ids.ts";
+import { dispatchOfferId, recruitFunnelId, shipmentId, weaverAccountId, weaverStockId } from "../kit/ids.ts";
 import { hasActiveAftersaleFreeze, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 
@@ -38,6 +38,22 @@ const WEAVER_MONTH_POST_SIGNED_AND_RETURNED_STATUSES = ["settled_ready", "settle
 const WEAVER_INCOME_DISPLAY_LIMIT = 12;
 const RECENT_COMPLETED_STOCK_QC_WINDOW_MS = 7 * DAY_MS;
 const RECENT_COMPLETED_STOCK_QC_LIMIT = 10;
+const SYSTEM_CANCEL_REVIEW_DECIDERS = new Set(["system_pkg_cancelled", "system_douyin_refund"]);
+const PRE_CANCEL_CLOSE_REVIEW_REASONS = new Set(["关联订单包已取消", "抖店退单取消", "买家退款取消订单"]);
+const isKeptStockQcRejection = (rev: Rev, pendingStockQcAt: number): boolean => {
+  if (rev.status !== "rejected") return false;
+  if (rev.finalDecisionBy && SYSTEM_CANCEL_REVIEW_DECIDERS.has(rev.finalDecisionBy)) return false;
+  if (!rev.rejectPartTags?.length && rev.rejectReason && PRE_CANCEL_CLOSE_REVIEW_REASONS.has(rev.rejectReason)) return false;
+  if (rev.decidedAt !== undefined && rev.decidedAt > pendingStockQcAt) return true;
+  return rev.createdAt >= pendingStockQcAt && (rev.decidedAt ?? rev.createdAt) >= pendingStockQcAt;
+};
+const hasNetRestockedUnitsForPkg = (stockDoc: WeaverStockDoc | undefined, pkgId: PackageId): boolean => {
+  if (!stockDoc) return false;
+  const credited = stockDoc.creditedByPkg?.[pkgId] ?? stockDoc.items.filter((i) => i.sourcePkgId === pkgId).length;
+  const clawed = stockDoc.clawedBackByPkg?.[pkgId] ?? 0;
+  const debt = stockDoc.clawbackDebtByPkg?.[pkgId] ?? 0;
+  return credited > clawed + debt;
+};
 const formatPkgTitle = (p: OrderPackageDoc): string =>
   p.itemsSnapshot.length > 1
     ? p.itemsSnapshot.map((it) => `${it.skuName || it.skuCode || "手工挂件"}${it.qty > 1 ? `×${it.qty}` : ""}`).join(" + ")
@@ -201,7 +217,7 @@ export async function loadWeaverDashboardData(
     if (p.status === "signed") allSignedPkgs.push(p);
     else if (p.status === "cancelled_made") {
       if (p.pendingStockQcAt) keptStockPkgs.push(p);
-      else if (p.updatedAt >= completedStockCutoff) completedStockCandidatePkgs.push(p);
+      else if (p.updatedAt >= completedStockCutoff && (!p.aftersaleState || p.aftersaleState === "resolved")) completedStockCandidatePkgs.push(p);
     } else if (WEAVER_PRE_SHIP_ACTIVE_SET.has(p.status)) rawPackages.push(p);
   }
   const monthPostSignedPkgs: OrderPackageDoc[] = [], monthUpdatedReturnedPkgs: OrderPackageDoc[] = [];
@@ -260,10 +276,19 @@ export async function loadWeaverDashboardData(
     const prev = latestApprovedAtByCompletedPkgId.get(rev.targetId);
     if (prev === undefined || approvedAt > prev) latestApprovedAtByCompletedPkgId.set(rev.targetId, approvedAt);
   }
-  const recentCompletedStockQc: WeaverCompletedStockQcView[] = completedStockCandidatePkgs
+  const completedStockApprovedPkgs = completedStockCandidatePkgs.filter((p) => latestApprovedAtByCompletedPkgId.has(p._id));
+  const completedStockDocIds = [...new Set(
+    completedStockApprovedPkgs.flatMap((p) => p.itemsSnapshot.map((it) => weaverStockId(u._id, it.skuCode))),
+  )];
+  const completedStockMap = completedStockDocIds.length > 0
+    ? await getManyByIds<WeaverStockDoc>(db, COLLECTIONS.WEAVER_STOCK, completedStockDocIds)
+    : new Map<string, WeaverStockDoc>();
+  const recentCompletedStockQc: WeaverCompletedStockQcView[] = completedStockApprovedPkgs
     .flatMap((p) => {
       const approvedAt = latestApprovedAtByCompletedPkgId.get(p._id);
       if (approvedAt === undefined) return [];
+      const hasNetStock = p.itemsSnapshot.some((it) => hasNetRestockedUnitsForPkg(completedStockMap.get(weaverStockId(u._id, it.skuCode)), p._id));
+      if (!hasNetStock) return [];
       return [{
         packageId: p._id,
         title: formatPkgTitle(p),
@@ -292,7 +317,7 @@ export async function loadWeaverDashboardData(
         stockQcReviewStatus = openRev.status === "needs_admin" ? "needs_admin" : "pending";
       } else {
         const latestStockRej = pkgRevs
-          .filter((r) => r.status === "rejected" && r.createdAt >= p.pendingStockQcAt! && r.finalDecisionBy !== "system_pkg_cancelled")
+          .filter((r) => isKeptStockQcRejection(r, p.pendingStockQcAt!))
           .sort((a, b) => (b.decidedAt ?? b.createdAt) - (a.decidedAt ?? a.createdAt) || b.createdAt - a.createdAt || compareAsciiId(b._id, a._id))[0];
         if (latestStockRej) {
           stockQcReviewStatus = "rejected";
