@@ -983,3 +983,204 @@ test("BP16-04 (#379): mp-weaver submit reject screen unifies two-photo retake co
   );
   subFreeOnly.onUnload();
 });
+
+test("BP16-06 (#377): mp-weaver format and submit page handle kept-stock needs_admin, rejected retake, and recentCompletedStockQc approval without seal/ship prompts", async () => {
+  const { formatPackageForV10 } = await importMpModule("../../../mp-weaver/utils/format.ts");
+  const submitWxml = fs.readFileSync(path.join(ROOT, "packages/mp-weaver/pages/submit/index.wxml"), "utf8");
+  assert.equal(submitWxml.includes("照片正在由工作人员核对，请稍等通知"), true, "submit/index.wxml must display kept-stock/manual-check waiting copy");
+  assert.equal(submitWxml.includes("照片已通过，成品已入库"), true, "submit/index.wxml must display kept-stock approved copy");
+  const approvedBlockMatch = submitWxml.match(/wx:if="\{\{photoState === 'approved'\}\}">([\s\S]*?)<\/block>/);
+  assert.ok(approvedBlockMatch, "submit/index.wxml must render photoState === 'approved' block");
+  assert.match(approvedBlockMatch[1]!, /isKeptStockQc/);
+  assert.match(approvedBlockMatch[1]!, /回到「干活」页/);
+  assert.match(submitWxml, /sidePlumpness && reviewMode === 'skip' && !isKeptStockQc/);
+
+  const fmtNeedsAdmin = formatPackageForV10({
+    _id: "pkg_fmt_377_na",
+    channel: "douyin_online",
+    status: "cancelled_made",
+    pendingStockQcAt: 1000,
+    stockQcReviewStatus: "needs_admin",
+    itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1, craftFeeFen: 2800 }],
+  });
+  assert.deepEqual(
+    [fmtNeedsAdmin.photoManualCheck, fmtNeedsAdmin.stockQcReviewStatus, fmtNeedsAdmin.statusText, fmtNeedsAdmin.stepIndex],
+    [true, "needs_admin", "人工核对中", 2],
+  );
+  const fmtRejected = formatPackageForV10({
+    _id: "pkg_fmt_377_rej",
+    channel: "douyin_online",
+    status: "cancelled_made",
+    pendingStockQcAt: 1000,
+    stockQcReviewStatus: "rejected",
+    stockQcRejectPartTags: ["五官歪斜"],
+    stockQcRejectReason: "眼睛偏斜请重拍",
+    itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1, craftFeeFen: 2800 }],
+  });
+  assert.deepEqual(
+    [fmtRejected.photoManualCheck, fmtRejected.stockQcReviewStatus, fmtRejected.hasRejectionHint, fmtRejected.rejectTagsText, fmtRejected.rejectReasonText],
+    [false, "rejected", true, "五官歪斜", "眼睛偏斜请重拍"],
+  );
+
+  const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.UTC(2026, 11, 20, 4, 0, 0);
+  await db.insert(COLLECTIONS.STYLES, {
+    _id: asSkuCode("SKU-377"), name: "奶油小熊377", riskClass: "core", standardMin: 90, patternId: asPatternId("pat_377"),
+    yarnBom: [], wasteRateBp: 0, extraAccessoryCostFen: ZERO_FEN, materialCostFen: ZERO_FEN,
+    yarnPoolAccrualFen: ZERO_FEN, craftFeeFen: asFen(2800), weaverShipShareFen: ZERO_FEN, ownerType: "platform", qcOwner: "reviewer_or_admin",
+    royaltyFen: ZERO_FEN, creatorQcFeeFen: ZERO_FEN, trafficCommissionBp: 0, requiresEnrollment: false, status: "active",
+  });
+  const wId = await loginUser(db, ports, "mp-weaver", "oid_w_377_mp", "13637700001", now, {
+    funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26377", pool: "live",
+  });
+  const otherWId = await loginUser(db, ports, "mp-weaver", "oid_w_377_other", "13637700002", now, {
+    funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26378", pool: "live",
+  });
+  const item = mkItem("SKU-377", "奶油小熊377");
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: asOrderId("ord_377_mp_1"), channel: "douyin_online", skuCode: asSkuCode("SKU-377"), qty: 1,
+    totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_377_mp_1", now, {
+    channel: "douyin_online", orderIds: [asOrderId("ord_377_mp_1")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, reviewMode: "required", itemsSnapshot: item,
+  }));
+  await db.insert(COLLECTIONS.PHOTO_REVIEWS, {
+    _id: "rev_377_seed_dup" as any,
+    scene: "shipment_qc",
+    targetId: asPackageId("pkg_377_other_seed"),
+    weaverId: otherWId,
+    photoFileIds: ["cloud://seed-f.jpg", "cloud://seed-s.jpg"],
+    imageHashes: ["hash_377_mp_dup"],
+    duplicateFlag: false,
+    isCalibrationSample: false,
+    requiredVotes: 1,
+    slaDeadlineAt: now + 7200_000,
+    voteCount: 1,
+    status: "approved",
+    version: 1,
+    createdAt: now - 3600_000,
+    decidedAt: now - 1800_000,
+  });
+
+  const adminToken = signAdminJwt({ sub: "usr_admin_377", role: "admin", exp: now + 600_000 }, SECRET);
+  const rt = createMockMpRuntime({ db, ports, now, openid: "oid_w_377_mp" });
+
+  // 1) Duplicate submit -> first display shows manual check; refresh & re-entry retain photoManualCheck === true
+  const sub = await rt.loadW("submit");
+  sub.onLoad({ packageId: "pkg_377_mp_1", status: "cancelled_made", channel: "douyin_online", step: "front" });
+  await sub.hydrateContext({ useCache: false });
+  sub.setData({
+    frontOnScaleCard: "cloud://377/f1.jpg",
+    sidePlumpness: "cloud://377/s1.jpg",
+    frontImageHash: "hash_377_mp_dup",
+    sideImageHash: "hash_377_mp_s1",
+  });
+  await sub.onSubmitBareWorkOrMerged();
+  assert.deepEqual(
+    [sub.data.step, sub.data.photoState, sub.data.photoManualCheck, sub.data.isKeptStockQc, sub.data.stockQcReviewStatus],
+    ["photo_wait", "waiting", true, true, "needs_admin"],
+  );
+  await sub.hydrateContext({ useCache: false });
+  assert.deepEqual(
+    [sub.data.step, sub.data.photoState, sub.data.photoManualCheck, sub.data.stockQcReviewStatus, sub.data.inlineError],
+    ["photo_wait", "waiting", true, "needs_admin", ""],
+  );
+
+  const subReenter = await rt.loadW("submit");
+  subReenter.onLoad({ packageId: "pkg_377_mp_1", status: "cancelled_made", channel: "douyin_online", step: "front" });
+  await subReenter.hydrateContext({ useCache: false });
+  assert.deepEqual(
+    [subReenter.data.step, subReenter.data.photoState, subReenter.data.photoManualCheck, subReenter.data.isKeptStockQc],
+    ["photo_wait", "waiting", true, true],
+  );
+  subReenter.onUnload();
+
+  // 2) Admin arbitrates reject -> refresh transitions photoState to rejected & unlocks 2-photo retake
+  const openRevs = await db.find(COLLECTIONS.PHOTO_REVIEWS, (r: any) => r.targetId === "pkg_377_mp_1" && r.status === "needs_admin");
+  assert.equal(openRevs.length, 1);
+  const rejRes = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now + 5000 },
+    "admin.arbitratePhotoReview",
+    { reviewId: openRevs[0]!._id, approve: false, rejectPartTags: ["五官歪斜"], rejectReason: "眼睛偏斜请重拍" },
+  );
+  assert.equal(rejRes.ok, true);
+
+  await sub.hydrateContext({ useCache: false });
+  assert.deepEqual(
+    [sub.data.step, sub.data.photoState, sub.data.photoManualCheck, sub.data.stockQcReviewStatus, sub.data.rejectPartTagsText, sub.data.rejectReasonText, sub.data.inlineError],
+    ["photo_wait", "rejected", false, "rejected", "五官歪斜", "眼睛偏斜请重拍", ""],
+  );
+  sub.onRetakeSide();
+  assert.deepEqual([sub.data.step, sub.data.frontOnScaleCard, sub.data.sidePlumpness, sub.data.hasRejectHint], ["front", "", "", true]);
+
+  // 3) Retake fresh 2 photos -> admin approves -> package leaves packages & appears in recentCompletedStockQc -> approved kept-stock screen jumps to /pages/work/index
+  sub.setData({
+    frontOnScaleCard: "cloud://377/f2.jpg",
+    sidePlumpness: "cloud://377/s2.jpg",
+    frontImageHash: "hash_377_mp_f2_fresh",
+    sideImageHash: "hash_377_mp_s2_fresh",
+  });
+  await sub.onSubmitBareWorkOrMerged();
+  assert.deepEqual([sub.data.step, sub.data.photoState, sub.data.photoManualCheck, sub.data.stockQcReviewStatus], ["photo_wait", "waiting", false, "pending"]);
+
+  const pendingRevs = await db.find(COLLECTIONS.PHOTO_REVIEWS, (r: any) => r.targetId === "pkg_377_mp_1" && r.status === "pending");
+  assert.equal(pendingRevs.length, 1);
+  const appRes = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now + 10_000 },
+    "admin.arbitratePhotoReview",
+    { reviewId: pendingRevs[0]!._id, approve: true },
+  );
+  assert.equal(appRes.ok, true);
+
+  await sub.hydrateContext({ useCache: false });
+  assert.deepEqual(
+    [sub.data.step, sub.data.photoState, sub.data.isKeptStockQc, sub.data.stockQcReviewStatus, sub.data.inlineError],
+    ["photo_wait", "approved", true, "approved", ""],
+  );
+  sub.onFinishToWork();
+  assert.deepEqual(rt.navLog.at(-1), { fn: "switchTab", url: "/pages/work/index" });
+  sub.onUnload();
+
+  // 4) Interrogate MP F1 & F2: stale-making -> kept-stock submit routes to photo_wait (never douyin_wait/done); hydrateContext exits pickup/self_ship when converted to kept-stock
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: asOrderId("ord_377_mp_stale"), channel: "douyin_online", skuCode: asSkuCode("SKU-377"), qty: 1,
+    totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_377_mp_stale", now, {
+    channel: "douyin_online", orderIds: [asOrderId("ord_377_mp_stale")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, reviewMode: "skip", itemsSnapshot: item,
+  }));
+  const subStale = await rt.loadW("submit", {
+    packageId: "pkg_377_mp_stale",
+    channel: "douyin_online",
+    status: "making",
+    reviewMode: "skip",
+    step: "side",
+    frontOnScaleCard: "cloud://377/stale-f.jpg",
+    sidePlumpness: "cloud://377/stale-s.jpg",
+    frontImageHash: "hash_377_stale_f",
+    sideImageHash: "hash_377_stale_s",
+  });
+  await subStale.onSubmitBareWorkOrMerged();
+  assert.deepEqual(
+    [subStale.data.step, subStale.data.photoState, subStale.data.isKeptStockQc, subStale.data.stockQcReviewStatus],
+    ["photo_wait", "approved", true, "approved"],
+  );
+  subStale.onUnload();
+
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: asOrderId("ord_377_mp_pickup"), channel: "mp_wechat", skuCode: asSkuCode("SKU-377"), qty: 1,
+    totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_377_mp_pickup", now, {
+    channel: "mp_wechat", orderIds: [asOrderId("ord_377_mp_pickup")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, reviewMode: "skip", itemsSnapshot: item,
+  }));
+  const subPickup = await rt.loadW("submit", {
+    packageId: "pkg_377_mp_pickup",
+    channel: "mp_wechat",
+    status: "making",
+    reviewMode: "skip",
+    step: "pickup",
+  });
+  await subPickup.hydrateContext({ useCache: false });
+  assert.deepEqual([subPickup.data.step, subPickup.data.isKeptStockQc, subPickup.data.inlineError], ["front", true, ""]);
+  subPickup.onUnload();
+});

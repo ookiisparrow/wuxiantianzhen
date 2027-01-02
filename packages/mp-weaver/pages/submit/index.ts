@@ -8,6 +8,7 @@ type PhotoSlotKey = "frontOnScaleCard" | "sidePlumpness" | "sealedPhotoFileId";
 type ToggleFlag = "usePaperFallback" | "showManualBag" | "showManualDouyinTrack" | "manualTrackingOpen";
 
 const ALLOWED_SLOTS = new Set<PhotoSlotKey>(["frontOnScaleCard", "sidePlumpness", "sealedPhotoFileId"]);
+const SHIPPING_STEPS = new Set<SubmitStep>(["seal", "pickup", "self_ship", "douyin_wait", "done"]);
 const INPUT_FIELDS = new Set(["bagStickerCode", "douyinScanInput", "selfDropoffTrackingNo"]);
 const TOGGLE_FLAGS = new Set<ToggleFlag>(["usePaperFallback", "showManualBag", "showManualDouyinTrack", "manualTrackingOpen"]);
 const isToggleFlag = (flag: string): flag is ToggleFlag => TOGGLE_FLAGS.has(flag as ToggleFlag);
@@ -81,7 +82,7 @@ createWeaverPage({
   data: {
     submitting: false, isLocalDev: false, packageId: "", channel: "mp_wechat" as "mp_wechat" | "douyin_online",
     status: "making", reviewMode: "required", step: "front" as SubmitStep, photoState: "waiting" as "waiting" | "approved" | "rejected",
-    photoManualCheck: false,
+    photoManualCheck: false, isKeptStockQc: false, stockQcReviewStatus: "" as "" | "pending" | "needs_admin" | "rejected" | "approved",
     subscribed: false, usePaperFallback: false, showManualBag: false, bagRefillRequested: false, manualTrackingOpen: false,
     showManualDouyinTrack: false, codeCopied: false, weaverShortCode: "", packageTitle: "手工挂件", bagShortDisplay: "待贴号",
     boundTrackingNo: "", trackingLast4: "", shipmentStatus: "", pickupCode: "", expectedPickupText: "", douyinSealEtaText: "", courierName: "", courierPhone: "",
@@ -105,6 +106,7 @@ createWeaverPage({
     const winState = computeDynamicPickupWindows();
     this.setData({
       isLocalDev, packageId: safeDecodeQueryParam(query?.packageId), channel, status,
+      isKeptStockQc: status === "cancelled_made",
       reviewMode: safeDecodeQueryParam(query?.reviewMode) || "required", step,
       weaverShortCode: isLocalDev ? "609205" : "", pickupAddrText: isLocalDev ? "浙江省嘉兴市南湖区南湖大道 188 号" : "请先选择取件地址",
       destArea: isLocalDev ? "江苏省苏州市" : "以快递面单为准", douyinSealEtaText: computeLocalDouyinPickupEtaText(), inlineError: "",
@@ -136,13 +138,20 @@ createWeaverPage({
       if (isStale()) return;
       const user = data.user, pkgs = data.packages || [];
       const curPkg = pkgs.find((p) => p._id === this.data.packageId);
+      const completedStockHit = !curPkg
+        ? (data.recentCompletedStockQc || []).find((it) => it.packageId === this.data.packageId) || null
+        : null;
       const fmt = curPkg ? formatPackageForV10(curPkg) : null;
+      const isPendingStockQc = Boolean(curPkg && curPkg.status === "cancelled_made" && curPkg.pendingStockQcAt);
       const nextMaking = pkgs.find((p) => p._id !== this.data.packageId && p.status === "making");
       const rawNo = String(user?.weaverNo || "").trim(), digits = rawNo.replace(/\D+/g, "");
       const weaverShortCode = /^[A-Z]{2}\d{5}$/i.test(rawNo) ? rawNo.toUpperCase() : digits ? digits.padStart(6, "6").slice(-6) : this.data.weaverShortCode;
       const channel: "mp_wechat" | "douyin_online" = fmt ? fmt.channel : this.data.channel;
       const bagCode = fmt?.bagQrCode || String(this.data.bagStickerCode || "").trim();
-      const rejectTags = (curPkg?.latestRejectPartTags || []).map((t) => String(t || "").trim()).filter(Boolean);
+      const rejectTags = (isPendingStockQc
+        ? (curPkg?.stockQcRejectPartTags || curPkg?.latestRejectPartTags || [])
+        : (curPkg?.latestRejectPartTags || [])
+      ).map((t) => String(t || "").trim()).filter(Boolean);
       const rawRejectReason = fmt?.rejectReasonText || "";
       const rejectReasonText = isTagOnlyRejectReason(rawRejectReason, rejectTags)
         ? RETAKE_BOTH_PHOTOS_HINT
@@ -157,7 +166,7 @@ createWeaverPage({
       const starterKitPending = data.starterKit?.status === "pending_pack" || data.starterKit?.status === "shipped";
       const patch: Record<string, unknown> = {
         channel, shippingMode: user?.shippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup", weaverShortCode,
-        packageTitle: fmt?.title || this.data.packageTitle, bagShortDisplay: shortBagTail(bagCode),
+        packageTitle: fmt?.title || completedStockHit?.title || this.data.packageTitle, bagShortDisplay: shortBagTail(bagCode),
         ...(starterKitPending && !bagCode ? { showManualBag: true } : {}),
         pickupAddrText: formatAddrLine(data.defaultAddress) || this.data.pickupAddrText,
         destArea: fmt && (fmt.buyerProvince || fmt.buyerCity) ? `${fmt.buyerProvince}${fmt.buyerCity}` : this.data.destArea,
@@ -182,16 +191,61 @@ createWeaverPage({
               status: fmt?.status || this.data.status,
               reviewMode: fmt?.reviewMode || this.data.reviewMode,
               photoManualCheck: Boolean(fmt?.photoManualCheck),
+              isKeptStockQc: isPendingStockQc,
+              stockQcReviewStatus: isPendingStockQc ? (curPkg.stockQcReviewStatus || "") : "",
             }
-          : {}),
+          : completedStockHit
+            ? {
+                status: "cancelled_made",
+                isKeptStockQc: true,
+                stockQcReviewStatus: "approved",
+                photoState: "approved" as const,
+                photoManualCheck: false,
+                inlineError: "",
+              }
+            : {}),
       };
+      if (completedStockHit) {
+        if (this.data.step !== "photo_wait") return this.setStep("photo_wait", patch);
+        this.setData(patch);
+        return;
+      }
+      if (isPendingStockQc) {
+        const stockStatus = curPkg!.stockQcReviewStatus;
+        if (this.data.step === "photo_wait") {
+          if (stockStatus === "rejected") {
+            patch.photoState = "rejected";
+            patch.photoManualCheck = false;
+            patch.inlineError = "";
+          } else if (stockStatus === "pending" || stockStatus === "needs_admin") {
+            patch.photoState = "waiting";
+            patch.photoManualCheck = stockStatus === "needs_admin";
+            patch.inlineError = "";
+          } else {
+            return this.setStep("front", patch);
+          }
+        } else if (SHIPPING_STEPS.has(this.data.step)) {
+          return stockStatus === "pending" || stockStatus === "needs_admin"
+            ? this.setStep("photo_wait", { ...patch, photoState: "waiting" as const, photoManualCheck: stockStatus === "needs_admin", inlineError: "" })
+            : this.setStep("front", { ...patch, inlineError: "" });
+        } else if (this.data.step === "front" && !this.data.frontOnScaleCard && !this.data.sidePlumpness && (stockStatus === "pending" || stockStatus === "needs_admin")) {
+          return this.setStep("photo_wait", { ...patch, photoState: "waiting" as const, photoManualCheck: stockStatus === "needs_admin" });
+        }
+        this.setData(patch);
+        return;
+      }
       if (this.data.step === "photo_wait") {
         if (!curPkg) {
           patch.inlineError = "该订单状态已变更或已取消，请返回「干活」页查看最新状态。";
         } else if (curPkg.status === "awaiting_seal") {
           patch.photoState = "approved";
+          patch.inlineError = "";
         } else if (curPkg.status === "making") {
           patch.photoState = "rejected";
+          patch.inlineError = "";
+        } else if (curPkg.status === "photo_review") {
+          patch.photoState = "waiting";
+          patch.inlineError = "";
         }
       }
       if (channel === "douyin_online" && curPkg?.status === "ready_to_ship" && ["front", "done", "pickup"].includes(this.data.step)) return this.setStep("douyin_wait", patch);
@@ -400,11 +454,11 @@ createWeaverPage({
         ? await callWeaverCloud("weaver.submitFinishedWork", {
             packageId: d.packageId, photoSlots: { frontOnScaleCard: d.frontOnScaleCard, sidePlumpness: d.sidePlumpness },
             ...(hashes.length ? { imageHashes: hashes } : {}),
-            bagStickerCode: d.reviewMode === "skip" ? d.bagStickerCode : undefined,
-            sealedPhotoFileId: d.reviewMode === "skip" ? d.sealedPhotoFileId : undefined,
-            pickupWindow: d.pickupWindow,
-            selfDropoffTrackingNo: d.reviewMode === "skip" && shipWay === "self" && tracking ? tracking : undefined,
-            ...(d.reviewMode === "skip" && shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
+            bagStickerCode: !isKeptStockQc && d.reviewMode === "skip" ? d.bagStickerCode : undefined,
+            sealedPhotoFileId: !isKeptStockQc && d.reviewMode === "skip" ? d.sealedPhotoFileId : undefined,
+            pickupWindow: isKeptStockQc ? undefined : d.pickupWindow,
+            selfDropoffTrackingNo: !isKeptStockQc && d.reviewMode === "skip" && shipWay === "self" && tracking ? tracking : undefined,
+            ...(!isKeptStockQc && d.reviewMode === "skip" && shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
           })
         : null;
       const sealRes = kind === "seal"
@@ -416,23 +470,41 @@ createWeaverPage({
         : null;
       if (this._unloaded) return;
       const nextStatus = (workRes?.nextStatus ?? sealRes?.status) || (needsSeal ? "ready_to_ship" : "photo_review");
+      const becameKeptStockQc = isKeptStockQc || nextStatus === "cancelled_made";
       const boundBagQrCode = (workRes?.bagQrCode ?? sealRes?.bagQrCode) || d.bagStickerCode;
       const expectedPickupText = workRes?.expectedPickupText ?? sealRes?.expectedPickupText;
       const nextStep: SubmitStep =
-        nextStatus === "photo_review" || (isKeptStockQc && Boolean(workRes?.reviewId)) ? "photo_wait"
-          : isKeptStockQc ? "done"
+        nextStatus === "photo_review" || becameKeptStockQc ? "photo_wait"
           : nextStatus === "awaiting_seal" ? "seal"
           : nextStatus === "manual_hold" ? "done"
           : d.channel === "douyin_online" ? "douyin_wait" : "done";
+      const keptStockSubmittedStatus = workRes?.reviewId
+        ? (workRes?.duplicateFlagged ? "needs_admin" as const : "pending" as const)
+        : "approved" as const;
       this.setStep(nextStep, {
-        status: nextStatus, ...(boundBagQrCode ? { bagStickerCode: boundBagQrCode, bagShortDisplay: shortBagTail(boundBagQrCode) } : {}),
+        status: nextStatus,
+        isKeptStockQc: becameKeptStockQc,
+        ...(boundBagQrCode ? { bagStickerCode: boundBagQrCode, bagShortDisplay: shortBagTail(boundBagQrCode) } : {}),
         ...(resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
-        ...(expectedPickupText ? { expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const, photoManualCheck: Boolean(workRes?.duplicateFlagged) } : {}),
+        ...(expectedPickupText ? { expectedPickupText } : {}),
+        ...(nextStep === "photo_wait"
+          ? {
+              photoState: becameKeptStockQc && !workRes?.reviewId ? ("approved" as const) : ("waiting" as const),
+              photoManualCheck: Boolean(workRes?.duplicateFlagged),
+              stockQcReviewStatus: becameKeptStockQc ? keptStockSubmittedStatus : "",
+            }
+          : {}),
       });
+      if (becameKeptStockQc && workRes?.reviewId && !workRes?.duplicateFlagged && d.reviewMode !== "required") {
+        await this.hydrateContext({ useCache: false });
+      }
     }, { startPatch: { shipWay }, fallbackErr: kind === "work" ? "提交失败，已保留照片请重试。" : "提交失败，请重试。" });
   },
 
-  _submitShipment(way: "pickup" | "self") { return this._submitPackage(this.data.status === "making" && this.data.reviewMode === "skip" ? "work" : "seal", way); },
+  _submitShipment(way: "pickup" | "self") {
+    if (this.data.status === "cancelled_made") return this._submitPackage("work", way);
+    return this._submitPackage(this.data.status === "making" && this.data.reviewMode === "skip" ? "work" : "seal", way);
+  },
   onSubmitBareWorkOrMerged(e?: WxEvent) { return this._submitPackage("work", e); },
   onConfirmShip(e: WxEvent) { return this._submitShipment(e?.currentTarget?.dataset?.way === "self" ? "self" : "pickup"); },
 
