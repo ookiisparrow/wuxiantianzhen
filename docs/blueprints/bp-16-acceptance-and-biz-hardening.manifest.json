@@ -299,9 +299,12 @@
       "id": "BP16-12",
       "title": "#389 P1-02 返工跨单重图、仲裁审计、新双图、Step 9 必检与 Runner 拆分",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 403,
+      "netProdLines": 431,
+      "cloudBundleBytes": 978027,
       "dependsOn": [
         "BP16-08",
         "BP16-10"

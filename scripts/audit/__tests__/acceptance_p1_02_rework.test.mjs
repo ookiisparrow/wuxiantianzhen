@@ -240,11 +240,31 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
       return step09;
     };
 
+    const makeBaseStep10 = (finalDb) => {
+      const step10 = structuredClone(finalDb);
+      step10.collections.settlementBatches = [];
+      step10.collections.ledgerEntries = step10.collections.ledgerEntries.filter(
+        (e) => e.eventType !== "payout" && !specs.some((s) => e._id === `accrue:${s.pkg}`),
+      );
+      step10.collections.orderPackages = step10.collections.orderPackages.map((p) => {
+        if (specs.some((s) => s.pkg === p._id)) {
+          const next = { ...p, status: "shipped" };
+          delete next.signedAt;
+          delete next.settleEligibleAt;
+          delete next.settledBatchId;
+          return next;
+        }
+        return p;
+      });
+      step10.collections.shipments = step10.collections.shipments.map((sh) => ({ ...sh, status: "in_transit" }));
+      return step10;
+    };
+
     const makeBaseTwinChaos = () => ({
       submittedOnlinePosts: specs.map((s, idx) => ({
         ts: baseMs + 800 + idx * 10,
         carrierCode: "yunda",
-        addressUserName: s.name,
+        addressUserName: `D1-${s.no}-${s.name}`,
         orderIds: [s.ext],
         trackingNos: [s.trk],
       })),
@@ -300,12 +320,9 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
         if (extra.step09Mut) extra.step09Mut(step09);
         fs.writeFileSync(step09Path, JSON.stringify(step09), "utf8");
       }
-      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify({
-        collections: {
-          orderPackages: specs.map((s) => ({ _id: s.pkg, status: "shipped" })),
-          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "in_transit" })),
-        },
-      }), "utf8");
+      const step10 = makeBaseStep10(db);
+      if (extra.step10Mut) extra.step10Mut(step10);
+      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify(step10), "utf8");
       const twinChaos = makeBaseTwinChaos();
       if (extra.twinMut) extra.twinMut(twinChaos);
       fs.writeFileSync(path.join(tmpRun, "twin-chaos-state-final.json"), JSON.stringify(twinChaos), "utf8");
@@ -324,7 +341,7 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
           sameDayOtherBatchInMemo: "rejected: ok",
         },
       }), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify({
+      const bankReceipt = {
         batchId,
         exportedTotalFen: 14400,
         batchCreatedAtUtcMs: batchCreatedAt,
@@ -333,7 +350,9 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
           { weaverId: "usr_w_live_01", payeeName: "林织巧", cardNoOrMask: "621483******8821", amountFen: 6000, status: "RETURNED", returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET" },
           ...specs.map((s, idx) => ({ weaverId: s.w, payeeName: s.name, cardNoOrMask: `621483******${s.cardLast4}`, amountFen: 2800, status: "SUCCESS", bankTxnNo: `CMB202701140${idx + 1}` })),
         ],
-      }), "utf8");
+      };
+      if (extra.receiptMut) extra.receiptMut(bankReceipt);
+      fs.writeFileSync(path.join(tmpRun, "bank-return-receipt-redacted.json"), JSON.stringify(bankReceipt), "utf8");
       fs.writeFileSync(path.join(tmpRun, "mp-console.log"), "[P102_PROBE_1]\n[P102_PROBE_2]\n", "utf8");
       fs.writeFileSync(path.join(tmpRun, "08a-step03-reviewer-card.jpg"), Buffer.concat([makeSolidPng(20, 20, [10, 20, 30]), Buffer.alloc(600, 1)]));
       fs.writeFileSync(path.join(tmpRun, "08b-step03-preview-front.jpg"), Buffer.concat([makeSolidPng(22, 22, [40, 50, 60]), Buffer.alloc(600, 2)]));
@@ -382,6 +401,49 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
       ["step09 rework accrue_craft balanced at 1 fen instead of 2800 while account & final stay 2800 (#389)", undefined, undefined, undefined, { step09Mut: (s9) => { const e = s9.collections.ledgerEntries.find((x) => x._id === "accrue:pkg_r"); e.lines[0].debitFen = 1; e.lines[1].creditFen = 1; } }, /ledger lines mismatch on accrue:pkg_r|2800/],
       ["control accrue_craft createdAt earlier than signMs / D+7 in step09 and final (#389)", (db) => { db.collections.ledgerEntries.find((x) => x._id === "accrue:pkg_c").createdAt = signMs - 1000; }, undefined, undefined, undefined, /settleEligibleAt|D\+7|createdAt/],
       ["step09 only control accrue_craft createdAt earlier than D+7 (#389)", undefined, undefined, undefined, { step09Mut: (s9) => { s9.collections.ledgerEntries.find((x) => x._id === "accrue:pkg_c").createdAt = signMs - 1000; } }, /settleEligibleAt|D\+7|createdAt/],
+      ["dup rev1 decoy non-shipment_qc same-weaver null-createdAt collision (#389 interrogate)", (db) => {
+        db.collections.photoReviews.find((r) => r._id === "rev_dup_1").imageHashes = ["h_decoy", "h_dup1_s"];
+        db.collections.photoReviews.push({ _id: "rev_decoy", scene: "funnel_portfolio", weaverId: "usr_d", status: "approved", imageHashes: ["h_decoy"], createdAt: null });
+      }, undefined, undefined, undefined, /cross-package/i],
+      ["rework rev1 reuses control photos with duplicateFlag=false (#389 interrogate)", (db) => {
+        const r1 = db.collections.photoReviews.find((r) => r._id === "rev_rew_1");
+        r1.photoSlots = { frontOnScaleCard: "cloud://c/f1.png", sidePlumpness: "cloud://c/s1.png" };
+        r1.photoFileIds = ["cloud://c/f1.png", "cloud://c/s1.png"];
+        r1.imageHashes = ["h_ctrl_f", "h_ctrl_s"];
+      }, undefined, undefined, undefined, /disjoint/],
+      ["corrupted photoFileIds / imageHashes with blank or non-string entries (#389 interrogate)", (db) => {
+        db.collections.photoReviews.find((r) => r._id === "rev_ctrl_1").imageHashes = ["h_ctrl_f", "h_ctrl_s", "", null];
+      }, undefined, undefined, undefined, /must be a non-empty trimmed string|must be a string/],
+      ["non-branch weaver acts as dupRev1 admin arbiter (#389 interrogate)", (db) => {
+        db.collections.photoReviews.find((r) => r._id === "rev_dup_1").finalDecisionBy = "usr_w_live_01";
+        db.collections.auditLog.find((a) => a.action === "arbitratePhotoReview").actorUserId = "usr_w_live_01";
+      }, undefined, undefined, undefined, /cannot be a weaver or blind reviewer/],
+      ["empty reviewers collection disables blind reviewer check (#389 interrogate)", (db) => { db.collections.reviewers = []; }, undefined, undefined, undefined, /Expected 1 active reviewer account/],
+      ["claimedBy set to reviewer account bound to branch weaver (#389 interrogate)", (db) => {
+        db.collections.reviewers.push({ _id: "revacc_bound", username: "rev_bound", status: "active", boundUserId: "usr_c" });
+        db.collections.photoReviews.find((r) => r._id === "rev_ctrl_1").claimedBy = "revacc_bound";
+      }, undefined, undefined, undefined, /Self-review forbidden/],
+      ["forged arbitratePhotoReview summary with uppercase APPROVED or wrong reviewId (#389 interrogate)", (db) => {
+        db.collections.auditLog.find((a) => a.action === "arbitratePhotoReview").summary = "10秒仲裁审照单 rev_other -> APPROVED (not rejected)";
+      }, undefined, undefined, undefined, /summary must prove rejection/],
+      ["dupRev1 verdict mutated to exquisite while rejected (#389 interrogate)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_1").verdict = "exquisite"; }, undefined, undefined, undefined, /verdict must be undefined or reject/],
+      ["step10 empty tickets hides stale needs_admin photoReview (#389 interrogate)", undefined, undefined, undefined, { step10Mut: (s10) => { s10.collections.tickets = []; s10.collections.photoReviews.find((r) => r._id === "rev_dup_1").status = "needs_admin"; } }, /0 pending\/needs_admin photoReviews/],
+      ["step09 contradicts final photoReviews & auditLog (#389 interrogate)", undefined, undefined, undefined, { step09Mut: (s9) => { s9.collections.photoReviews.find((r) => r._id === "rev_rew_2").weaverId = "usr_c"; } }, /diverge from final snapshot/],
+      ["step09 extra ship_fee + disguised premature bank payout (#389 interrogate)", undefined, undefined, undefined, { step09Mut: (s9) => {
+        s9.collections.ledgerEntries.push(
+          { _id: "disburse:usr_c", eventType: "bank_transfer", bizId: "early_pay", payeeId: "usr_c", createdAt: baseMs + 8 * 86_400_000, lines: [{ accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 2800, creditFen: 0, subAccountId: "usr_c" }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 2800 }] },
+        );
+      } }, /0 payout\/disbursement ledger entries/],
+      ["step09 forged order totalPaidFen != 5800 (#389 interrogate)", undefined, undefined, undefined, { step09Mut: (s9) => { s9.collections.orders[0].totalPaidFen = 1; } }, /order\.totalPaidFen/],
+      ["twin non-array cancelledTrackingNos (#389 interrogate)", undefined, undefined, undefined, { twinMut: (tw) => { tw.cancelledTrackingNos = "YD101"; } }, /missing cancelledTrackingNos array/],
+      ["twin empty auditLog skipped (#389 interrogate)", undefined, undefined, undefined, { twinMut: (tw) => { tw.auditLog = []; } }, /missing non-empty auditLog array/],
+      ["twin cancel_online_send_track_nos audit present (#389 interrogate)", undefined, undefined, undefined, { twinMut: (tw) => { tw.auditLog.push({ ts: baseMs + 950, method: "POST", pathname: "/api/order/cancel_online_send_track_nos", query: "", status: 200 }); } }, /0 cancel_online_send_track_nos audits/],
+      ["twin submittedOnlinePosts bogus carrierCode or negative ts (#389 interrogate)", undefined, undefined, undefined, { twinMut: (tw) => { tw.submittedOnlinePosts[0].carrierCode = "bogus"; } }, /unexpected carrierCode/],
+      ["summary.chain omits returnedPayeeWeaverId instead of silent default (#389 interrogate)", undefined, undefined, (s) => { delete s.chain.returnedPayeeWeaverId; }, undefined, /returnedPayeeWeaverId must be a string/],
+      ["summary.chain string returnedPayeeRetainedFen rejected (#389 interrogate)", undefined, undefined, (s) => { s.chain.returnedPayeeRetainedFen = "6000"; }, undefined, /returnedPayeeRetainedFen/],
+      ["final payout.createdAt forged to 1970 (#389 interrogate)", (db) => { db.collections.ledgerEntries.find((e) => e._id === `payout:${batchId}:usr_c`).createdAt = 1; }, undefined, undefined, undefined, /final payout\.createdAt/],
+      ["final shipment.labelVerifiedAt forged before finalReview.decidedAt (#389 interrogate)", (db) => { db.collections.shipments[0].labelVerifiedAt = 1; }, undefined, undefined, undefined, /labelVerifiedAt/],
+      ["final settlementBatch.paidAt string coerced (#389 interrogate)", (db) => { db.collections.settlementBatches[0].paidAt = String(batchPaidAt); }, undefined, undefined, undefined, /settlementBatch.*paidAt/],
     ];
 
     for (const [label, dbMut, s6Mut, sumMut, extra, pattern] of mutations) {
