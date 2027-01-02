@@ -1,11 +1,17 @@
-import { AppError, COLLECTIONS, ERROR_CODES, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type StyleDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type StyleDoc, type UserDoc } from "@wxtz/shared";
 import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { isKeptStockQcPkg, mustCasPatchDoc } from "../../kit/orderLifecycle.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../../kit/stockLock.ts";
 import { insertPhotoReviewTx } from "../../kit/transition.ts";
 
-const isOpenKeptStockReview = (rev: PhotoReviewDoc | null | undefined): boolean =>
-  Boolean(rev && (rev.status === "pending" || rev.status === "needs_admin"));
+const isMatchingKeptStockReview = (rev: PhotoReviewDoc | null | undefined, pkgId: OrderPackageDoc["_id"]): rev is PhotoReviewDoc =>
+  Boolean(rev && rev.scene === "shipment_qc" && rev.targetId === pkgId);
+
+const isOpenKeptStockReview = (rev: PhotoReviewDoc | null | undefined, pkgId: OrderPackageDoc["_id"]): boolean =>
+  isMatchingKeptStockReview(rev, pkgId) && (rev.status === "pending" || rev.status === "needs_admin");
+
+const isApprovedKeptStockReview = (rev: PhotoReviewDoc | null | undefined, pkgId: OrderPackageDoc["_id"]): boolean =>
+  isMatchingKeptStockReview(rev, pkgId) && (rev.status === "approved" || rev.status === "archived_skip");
 
 export async function submitKeptStockQcWork(
   db: DbAdapter,
@@ -28,15 +34,26 @@ export async function submitKeptStockQcWork(
   }
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-    if (!freshPkg || !isKeptStockQcPkg(freshPkg) || freshPkg.assignedWeaverId !== reviewDoc.weaverId) {
+    if (
+      !freshPkg
+      || !isKeptStockQcPkg(freshPkg)
+      || freshPkg.assignedWeaverId !== reviewDoc.weaverId
+      || freshPkg.version !== pkg.version
+    ) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "入库审核状态冲突");
+    }
+    if (isSkip) {
+      const freshWeaver = await tx.get<UserDoc>(COLLECTIONS.USERS, reviewDoc.weaverId);
+      if ((freshWeaver?.qcRejectCooldownOrders ?? 0) > 0) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "入库审核状态冲突");
+      }
     }
     if (freshPkg.pendingStockQcReviewId) {
       const boundRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, freshPkg.pendingStockQcReviewId);
-      if (isOpenKeptStockReview(boundRev)) {
+      if (isOpenKeptStockReview(boundRev, freshPkg._id)) {
         throw new AppError(ERROR_CODES.CAS_CONFLICT, "该包裹已有进行中的入库审照单，请等待审核完成后再提交");
       }
-      if (boundRev && (boundRev.status === "approved" || boundRev.status === "archived_skip")) {
+      if (isApprovedKeptStockReview(boundRev, freshPkg._id)) {
         throw new AppError(ERROR_CODES.CAS_CONFLICT, "该包裹入库审照已通过，请勿重复提交");
       }
     }
@@ -66,7 +83,10 @@ export async function finalizeKeptStockQcApprovalTx(
   expectedReviewId?: PhotoReviewId,
 ): Promise<void> {
   if (expectedReviewId && pkg.pendingStockQcReviewId && pkg.pendingStockQcReviewId !== expectedReviewId) {
-    throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹当前绑定的入库审照单已变更，请刷新后重试");
+    const boundRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, pkg.pendingStockQcReviewId);
+    if (isOpenKeptStockReview(boundRev, pkg._id) || isApprovedKeptStockReview(boundRev, pkg._id)) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹当前绑定的入库审照单已变更，请刷新后重试");
+    }
   }
   const styleMap = preloadedStyleMap ?? (await getManyByIds<StyleDoc>(tx, COLLECTIONS.STYLES, [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))]));
   await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
@@ -77,6 +97,6 @@ export async function finalizeKeptStockQcApprovalTx(
     { pendingStockQcAt: undefined, pendingStockQcReviewId: undefined },
     now,
     "入库审核状态并发变更，请重试",
-    (cur) => isKeptStockQcPkg(cur) && (!expectedReviewId || !cur.pendingStockQcReviewId || cur.pendingStockQcReviewId === expectedReviewId),
+    (cur) => isKeptStockQcPkg(cur) && cur.pendingStockQcReviewId === pkg.pendingStockQcReviewId,
   );
 }

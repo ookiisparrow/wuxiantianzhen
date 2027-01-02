@@ -173,7 +173,7 @@ async function dispatchReviewOutcomeTx(
     if (isKeptStockQcPkg(pkg)) {
       if (approved) {
         await finalizeKeptStockQcApprovalTx(tx, pkg!, now, undefined, rev._id);
-      } else if (pkg!.pendingStockQcReviewId === rev._id) {
+      } else if (!pkg!.pendingStockQcReviewId || pkg!.pendingStockQcReviewId === rev._id) {
         await mustCasPatchDoc(
           tx,
           COLLECTIONS.ORDER_PACKAGES,
@@ -181,7 +181,7 @@ async function dispatchReviewOutcomeTx(
           { pendingStockQcReviewId: undefined },
           now,
           "入库审核状态并发变更，请重试",
-          (cur) => isKeptStockQcPkg(cur) && cur.pendingStockQcReviewId === rev._id,
+          (cur) => isKeptStockQcPkg(cur) && cur.pendingStockQcReviewId === pkg!.pendingStockQcReviewId,
         );
       }
       return undefined;

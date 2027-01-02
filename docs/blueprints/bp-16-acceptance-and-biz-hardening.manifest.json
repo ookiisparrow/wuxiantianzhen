@@ -235,9 +235,12 @@
       "id": "BP16-05",
       "title": "#376 留存入库审照 pendingStockQcReviewId 事务单飞防并发重交",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "prNumber": 401,
+      "netProdLines": 86,
+      "cloudBundleBytes": 978027,
       "dependsOn": [
         "BP16-01",
         "BP16-02"
