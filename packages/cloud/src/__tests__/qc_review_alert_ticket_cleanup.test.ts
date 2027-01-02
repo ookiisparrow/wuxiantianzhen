@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, asPackageId, asPhotoReviewId, asTicketId,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asOrderId, asPackageId, asPhotoReviewId, asTicketId,
   type OrderPackageDoc, type PhotoReviewDoc, type TicketDoc,
 } from "@wxtz/shared";
 import {
-  adminArbitratePhotoReview, ensureAlertTicketForOpenReview, ensureIdempotentAlertTicket, submitFinishedWork, submitReviewerDecision, sweepPhotoReviewSla, upsertReviewerAccount,
+  InMemoryDb, WxCloudDbAdapter, adminArbitratePhotoReview, ensureAlertTicketForOpenReview, ensureIdempotentAlertTicket,
+  replyAndResolveTicket, submitFinishedWork, submitReviewerDecision, sweepPhotoReviewSla, upsertReviewerAccount,
 } from "../index.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { closeOpenQcReviewsTx } from "../kit/orderLifecycle.ts";
 import { sweepStaleStates } from "../kit/stateWatch.ts";
-import { T0, createHarness, mkPkg, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
+import { T0, createHarness, makeMockWxDb, mkOrder, mkPkg, mkRefund, mkShipment, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
 
 test("#350: terminal photo review decision auto-resolves per-review QC alert tickets across duplicate, SLA, needs_admin watch, and cancellation paths", async () => {
   const h = createHarness({ now: T0 });
@@ -434,7 +435,7 @@ test("#375 structural guard: non-tx ensureIdempotentAlertTicket rejects QC alert
   });
   assert.ok(dupSub.reviewId);
 
-  for (const prefix of ["tkt_qc_dup_", "tkt_qc_sla_", "tkt_watch_qc_needs_admin_"]) {
+  for (const prefix of ["tkt_qc_dup_", "tkt_qc_sla_", "tkt_watch_qc_needs_admin_", " tkt_qc_dup_", " tkt_watch_qc_needs_admin_"]) {
     await assert.rejects(
       () => ensureIdempotentAlertTicket(h.db, {
         _id: `${prefix}${dupSub.reviewId}`,
@@ -448,6 +449,35 @@ test("#375 structural guard: non-tx ensureIdempotentAlertTicket rejects QC alert
       (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
     );
   }
+
+  await assert.rejects(
+    () => ensureAlertTicketForOpenReview(h.db, {
+      reviewId: dupSub.reviewId!,
+      _id: "tkt_watch_qc_needs_admin_rev_other_closed",
+      userId: w2._id,
+      role: "weaver",
+      type: "order_issue",
+      relatedId: "pkg_375c_2",
+      content: "mismatched review id",
+      nowUtcMs: T0 + 14 * HOUR_MS,
+    }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+
+  await assert.rejects(
+    () => ensureAlertTicketForOpenReview(h.db, {
+      reviewId: dupSub.reviewId!,
+      allowedStatuses: ["approved" as never],
+      _id: `tkt_qc_sla_${dupSub.reviewId}`,
+      userId: w2._id,
+      role: "weaver",
+      type: "order_issue",
+      relatedId: "pkg_375c_2",
+      content: "terminal status disallowed",
+      nowUtcMs: T0 + 14 * HOUR_MS,
+    }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
 
   const createdWhileOpen = await ensureAlertTicketForOpenReview(h.db, {
     reviewId: dupSub.reviewId,
@@ -484,4 +514,123 @@ test("#375 structural guard: non-tx ensureIdempotentAlertTicket rejects QC alert
   });
   assert.equal(createdAfterArb, false);
   assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_watch_qc_needs_admin_${dupSub.reviewId}`)))?.status, "resolved");
+});
+
+test("#375 interrogate regression: concurrent CAS_CONFLICT on one needs_admin review never aborts sweepStaleStates or drops sibling and downstream alerts", async () => {
+  const backing = new InMemoryDb();
+  await seedCatalog(backing, { now: T0 });
+  const wBase = mkWeaver("usr_w_375d_base", { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" });
+  await putMany(backing, [
+    [COLLECTIONS.USERS, wBase],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pkg_375d_base")],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_375d_base", { assignedWeaverId: wBase._id, status: "making", queueSeq: 1 })],
+  ]);
+  await submitFinishedWork(backing, {
+    packageId: "pkg_375d_base",
+    weaverId: wBase._id,
+    photoSlots: { frontOnScaleCard: "cloud://375d/b-f.png", sidePlumpness: "cloud://375d/b-s.png" },
+    imageHashes: ["hash_375d_shared", "hash_375d_b_s"],
+    nowUtcMs: T0,
+  });
+
+  const reviewIds: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const w = mkWeaver(`usr_w_375d_${i}`, { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" });
+    await putMany(backing, [
+      [COLLECTIONS.USERS, w],
+      [COLLECTIONS.ORDERS, mkOrder(`ord_pkg_375d_${i}`)],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_375d_${i}`, { assignedWeaverId: w._id, status: "making", queueSeq: 1 })],
+    ]);
+    const sub = await submitFinishedWork(backing, {
+      packageId: `pkg_375d_${i}`,
+      weaverId: w._id,
+      photoSlots: { frontOnScaleCard: `cloud://375d/f_${i}.png`, sidePlumpness: `cloud://375d/s_${i}.png` },
+      imageHashes: ["hash_375d_shared", `hash_375d_s_${i}`],
+      nowUtcMs: T0 + 1000 + i,
+    });
+    assert.ok(sub.reviewId);
+    reviewIds.push(sub.reviewId);
+  }
+  await putMany(backing, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_pkg_375d_ready")],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_375d_ready", { assignedWeaverId: wBase._id, status: "ready_to_ship", updatedAt: T0 - 48 * HOUR_MS })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_375d_ready", { status: "ready_to_ship" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pkg_375d_signed")],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_375d_signed", { assignedWeaverId: wBase._id, status: "signed", signedAt: T0 - 30 * DAY_MS, updatedAt: T0 - 30 * DAY_MS })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_375d_signed", { status: "signed" })],
+    [COLLECTIONS.REFUNDS, mkRefund("ref_375d_signed", asOrderId("ord_pkg_375d_signed"), asPackageId("pkg_375d_signed"), { status: "pending_review" })],
+  ]);
+
+  const rawWx = makeMockWxDb(backing);
+  const t14h = T0 + 14 * HOUR_MS + 5000;
+  let injected = false;
+  const concurrentWx = {
+    command: rawWx.command,
+    collection: rawWx.collection.bind(rawWx),
+    async runTransaction<T>(fn: (tx: typeof rawWx) => Promise<T>): Promise<T> {
+      const staged = new Map<string, Record<string, unknown> | null>();
+      const txDb = {
+        command: rawWx.command,
+        collection(name: string) {
+          const realCol = rawWx.collection(name);
+          return {
+            doc(id: string) {
+              const k = `${name}/${id}`;
+              return {
+                async get() { return staged.has(k) ? { data: structuredClone(staged.get(k)) } : realCol.doc(id).get(); },
+                async set(arg: { data: Record<string, unknown> }) { staged.set(k, { ...structuredClone(arg.data), _id: id }); return { stats: { updated: 1 } }; },
+                async remove() { staged.set(k, null); return { stats: { removed: 1 } }; },
+              };
+            },
+            async add(arg: { data: Record<string, unknown> }) {
+              const doc = structuredClone(arg.data);
+              const docId = String(doc._id);
+              staged.set(`${name}/${docId}`, doc);
+              if (!injected && name === COLLECTIONS.TICKETS && docId === `tkt_watch_qc_needs_admin_${reviewIds[0]}`) {
+                injected = true;
+                await adminArbitratePhotoReview(backing, { reviewId: reviewIds[0]!, adminUserId: "usr_admin_375d", approve: true, nowUtcMs: t14h + 100 });
+              }
+              return { _id: docId };
+            },
+            where: realCol.where.bind(realCol),
+          };
+        },
+        runTransaction: <U>(inner: (t: typeof rawWx) => Promise<U>) => inner(txDb as unknown as typeof rawWx),
+      };
+      const res = await fn(txDb as unknown as typeof rawWx);
+      for (const [k, val] of staged) {
+        const [col, id] = k.split("/") as [keyof typeof COLLECTIONS extends never ? never : string, string];
+        if (val === null) await rawWx.collection(col).doc(id).remove();
+        else {
+          const cur = await backing.get(col as never, id as never);
+          if (!cur) await rawWx.collection(col).add({ data: val });
+          else {
+            const { _id: _omit, ...rest } = val;
+            await rawWx.collection(col).doc(id).set({ data: rest });
+          }
+        }
+      }
+      return res;
+    },
+  };
+
+  const wxDb = new WxCloudDbAdapter(concurrentWx as unknown as ConstructorParameters<typeof WxCloudDbAdapter>[0]);
+  const res = await sweepStaleStates(wxDb, t14h);
+  assert.equal(injected, true);
+  assert.equal(res.staleNeedsAdminQcAlerted, 9);
+  assert.equal(await backing.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_watch_qc_needs_admin_${reviewIds[0]}`)), null);
+  assert.equal((await backing.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_watch_qc_needs_admin_${reviewIds[8]}`)))?.status, "open");
+  assert.equal((await backing.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_watch_qc_needs_admin_${reviewIds[9]}`)))?.status, "open");
+  assert.equal((await backing.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_watch_ready_to_ship_pkg_375d_ready")))?.status, "open");
+  assert.equal((await backing.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_watch_signed_refund_pkg_375d_signed")))?.status, "open");
+
+  const tkt1 = asTicketId(`tkt_watch_qc_needs_admin_${reviewIds[1]}`);
+  await replyAndResolveTicket(backing, { ticketId: tkt1, handlerId: "usr_admin_375d", reply: "处理中", nextStatus: "processing", nowUtcMs: t14h + 1000 });
+  const t20h = T0 + 20 * HOUR_MS;
+  const [sweepRes, resolveRes] = await Promise.allSettled([
+    sweepStaleStates(backing, t20h),
+    replyAndResolveTicket(backing, { ticketId: tkt1, handlerId: "usr_admin_375d", reply: "已处理", nextStatus: "resolved", nowUtcMs: t20h + 10 }),
+  ]);
+  assert.equal(sweepRes.status, "fulfilled");
+  assert.equal(resolveRes.status, "fulfilled");
 });

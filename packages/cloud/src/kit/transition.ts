@@ -355,8 +355,13 @@ export async function insertPhotoReviewTx(tx: TxDbAdapter, doc: PhotoReviewDoc, 
   if (!(await tx.insert(COLLECTIONS.PHOTO_REVIEWS, doc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
 }
 export const QC_REVIEW_ALERT_TICKET_PREFIXES = ["tkt_qc_dup_", "tkt_qc_sla_", "tkt_watch_qc_needs_admin_"] as const;
-export const isQcReviewAlertTicketId = (ticketId: string): boolean =>
-  QC_REVIEW_ALERT_TICKET_PREFIXES.some((prefix) => ticketId.startsWith(prefix));
+export function extractQcReviewIdFromAlertTicketId(ticketId: string): string | null {
+  for (const prefix of QC_REVIEW_ALERT_TICKET_PREFIXES) {
+    if (ticketId.startsWith(prefix)) return ticketId.slice(prefix.length);
+  }
+  return null;
+}
+export const isQcReviewAlertTicketId = (ticketId: string): boolean => extractQcReviewIdFromAlertTicketId(ticketId) !== null;
 
 async function resolveQcReviewAlertTicketsTx(
   tx: TxDbAdapter,
