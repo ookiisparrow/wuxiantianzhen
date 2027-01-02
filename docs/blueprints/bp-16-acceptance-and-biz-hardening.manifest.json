@@ -75,8 +75,9 @@
       "requiresHumanGate": false,
       "specRef": "docs/17-十八项验收与业务缺陷收口蓝图.md §3 Wave 1 · BP16-03（Closes #378）",
       "acceptanceSummary": "TDD 先红后绿（先在 returned_income_payout_status.test.ts 写失败回归并实跑红灯，再修复并验证，PR 关联 Closes #378）：(1) 回归测试覆盖两类超 200 笔场景——织女当月普通 signed/settled 包裹 > 220 笔时 pendingConfirmFen 与 monthEarnedFen 必须精确等于全量之和（绝不在 200 笔处截断）且 incomeEntries 仍保持前 12 条展示上限；织女超过 205 笔新单之外的旧 returned 包裹本月收到 return_resale_balance 补款时，monthEarnedFen 与前 12 条 incomeEntries 同样准确计入；(2) 在 weaverPortalService.ts 彻底解耦汇总统计与前 12 条分页展示，严格仅按已有索引 idx_weaver_status_updatedAt_id（assignedWeaverId, status, -updatedAt, _id）查询（严禁在 findWhere 过滤未建索引的 signedAt）：pendingConfirmFen 无 limit 查询全部 { assignedWeaverId, status: 'signed' } 求和；monthEarnedFen 分两部分——非退货收入状态 ['signed','settled_ready','settled','lost_compensated'] 无 limit 查询 updatedAt >= monthStart（按 _id 并入 allSignedPkgs 与近期分页切片覆盖 updatedAt < signedAt 边界，按 signedAt ?? updatedAt 落入 [monthStart, nextMonthStart) 汇总），叠加织女 LEDGER_ENTRIES（payeeId + subAccountIds）当月 return_advance 与 return_resale_balance（经 getManyByIds 核验 pkg.status === 'returned'）；incomeEntries 合并近期分页包裹、allSignedPkgs 与最新 12 条退货账本 bizId 对应包裹按有效时间降序截前 12 条。跑通全量 14 道 verify。",
-      "netProdLines": 42,
-      "cloudBundleBytes": 974176
+      "prNumber": 394,
+      "netProdLines": 84,
+      "cloudBundleBytes": 974919
     },
     {
       "id": "BP16-04",

@@ -365,3 +365,97 @@ test("#378: old returned package behind >205 newer packages still counts current
   assert.equal(dash.incomeEntries[0]?.returnPayoutStage, "partial_paid");
   assert.equal(dash.incomeEntries[1]?.packageId, "pkg_378_new_205");
 });
+
+test("#378 /interrogate: safe bizId handling, invalid return bizId backfill, updatedAt>latestAt returned pkg, and equal-timestamp ASCII tie-break", async () => {
+  const prevMonthTs = Date.parse("2026-11-10T10:00:00+08:00");
+  const now = Date.parse("2026-12-25T18:00:00+08:00");
+
+  // 1) Unsafe/blank/padded bizIds + invalid return bizIds never crash or crowd out valid returned entries, and updatedAt>latestAt returned pkg ranks #1
+  const h1 = createHarness({ now });
+  await seedCatalog(h1.db, { now: prevMonthTs, products: true });
+  const w1 = mkWeaver("usr_w_378_edge1", { weaverNo: "ZJ26376", pool: "live", doudianAddrSyncState: "synced", weaverOpenid: "oid_w_378_edge1" });
+  await h1.db.put(COLLECTIONS.USERS, w1);
+
+  for (let i = 0; i < 13; i++) {
+    const pid = `pkg_378_ret_${String(i).padStart(2, "0")}`;
+    const ts = prevMonthTs + i * 60_000;
+    await putMany(h1.db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1._id,
+        status: "returned", updatedAt: i === 0 ? now - 1000 : ts,
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: ts - DAY_MS })],
+    ]);
+    await postLedgerPair(h1.db, {
+      _id: asLedgerEntryId(`ret_adv:${pid}`),
+      eventType: "return_advance",
+      bizId: i === 1 ? ` ${pid} ` : pid,
+      payeeId: w1._id,
+      debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+      creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+      creditSubAccountId: w1._id,
+      amountFen: asFen(1400),
+      memo: "历史退货预付",
+      createdAt: ts,
+    });
+  }
+  // Unsafe & non-returned newer return ledgers that must be skipped without crashing or consuming valid top-12 slots
+  for (const [idx, badBizId] of ["   ", "legacy/unsafe_pkg", "pkg_378_missing_99"].entries()) {
+    await postLedgerPair(h1.db, {
+      _id: asLedgerEntryId(`ret_adv:bad_${idx}`),
+      eventType: "return_advance",
+      bizId: badBizId,
+      payeeId: w1._id,
+      debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+      creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+      creditSubAccountId: w1._id,
+      amountFen: asFen(1400),
+      memo: "脏退货bizId",
+      createdAt: now - 5000 + idx,
+    });
+  }
+  await postLedgerPair(h1.db, {
+    _id: asLedgerEntryId("accrue:legacy_unsafe_norm"),
+    eventType: "pkg_accrue",
+    bizId: "legacy/unsafe_norm",
+    payeeId: w1._id,
+    debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+    creditSubAccountId: w1._id,
+    amountFen: asFen(2800),
+    memo: "历史非法bizId普通单",
+    createdAt: prevMonthTs,
+  });
+
+  const dash1 = await h1.weaver<WeaverDashboardResponse>("oid_w_378_edge1", "weaver.dashboard", {}, now);
+  assert.equal(dash1.incomeEntries.length, 12);
+  assert.equal(dash1.incomeEntries[0]?.packageId, "pkg_378_ret_00", "returned package updated this month (updatedAt > latestAt) must rank #1");
+  assert.equal(dash1.incomeEntries[1]?.packageId, "pkg_378_ret_12", "invalid bizIds must not crowd out valid returned packages");
+  assert.equal(dash1.incomeEntries[11]?.packageId, "pkg_378_ret_02");
+
+  // 2) Equal updatedAt batch settlement (>12 pkgs inserted in reverse order) sorts deterministically by ASCII _id asc
+  const h2 = createHarness({ now });
+  await seedCatalog(h2.db, { now: prevMonthTs, products: true });
+  const w2 = mkWeaver("usr_w_378_edge2", { weaverNo: "ZJ26375", pool: "live", doudianAddrSyncState: "synced", weaverOpenid: "oid_w_378_edge2" });
+  const sameTs = Date.parse("2026-12-15T12:00:00+08:00");
+  const batchItems: Array<readonly [typeof COLLECTIONS.USERS | typeof COLLECTIONS.ORDER_PACKAGES | typeof COLLECTIONS.SHIPMENTS, unknown]> = [[COLLECTIONS.USERS, w2]];
+  for (let i = 14; i >= 0; i--) {
+    const pid = `pkg_378_eq_${String(i).padStart(2, "0")}`;
+    batchItems.push(
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "douyin_online", poolTarget: "live", assignedWeaverId: w2._id,
+        status: "settled", shippedAt: sameTs - 8 * DAY_MS, signedAt: sameTs - 7 * DAY_MS,
+        settleEligibleAt: sameTs, updatedAt: sameTs,
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: sameTs - 8 * DAY_MS })],
+    );
+  }
+  await putMany(h2.db, batchItems as Parameters<typeof putMany>[1]);
+
+  const dash2 = await h2.weaver<WeaverDashboardResponse>("oid_w_378_edge2", "weaver.dashboard", {}, now);
+  assert.equal(dash2.incomeEntries.length, 12);
+  assert.deepEqual(
+    dash2.incomeEntries.map((e) => e.packageId),
+    Array.from({ length: 12 }, (_, i) => `pkg_378_eq_${String(i).padStart(2, "0")}`),
+  );
+});

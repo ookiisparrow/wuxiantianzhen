@@ -31,7 +31,17 @@ const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500), DEFAULT_YARN_SHIP_FEE_FEN: 
 const WEAVER_ACTIVE_AND_SIGNED_STATUSES = [...PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE, "cancelled_made", "signed"] as const;
 const WEAVER_PRE_SHIP_ACTIVE_SET: ReadonlySet<OrderPackageDoc["status"]> = new Set(PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE);
 const WEAVER_POST_SIGNED_INCOME_STATUSES = ["settled_ready", "settled", "lost_compensated"] as const;
+const WEAVER_MONTH_POST_SIGNED_AND_RETURNED_STATUSES = ["settled_ready", "settled", "lost_compensated", "returned"] as const;
 const WEAVER_INCOME_DISPLAY_LIMIT = 12;
+const compareAsciiId = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const UNSAFE_PKG_ID_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
+const FORBIDDEN_PKG_IDS = new Set([".", "..", "__proto__", "constructor", "prototype"]);
+function tryAsPackageId(raw: string | undefined): PackageId | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || FORBIDDEN_PKG_IDS.has(trimmed) || UNSAFE_PKG_ID_RE.test(trimmed)) return null;
+  return asPackageId(trimmed);
+}
 const sumCraft = (list: readonly OrderPackageDoc[]): Fen => list.reduce((s, p) => addFen(s, sumPackageCraftFen(p)), ZERO_FEN);
 function sumLedgerPayableCredit(entry: LedgerEntryDoc | undefined, weaverId: string): number {
   if (!entry) return 0;
@@ -165,14 +175,14 @@ export async function loadWeaverDashboardData(
   const { startUtcMs: monthStart, endUtcMs: nextMonthStart } = cstMonthBounds(now);
   const [
     account, funnel, activeAndSignedPkgs, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress,
-    monthPostSignedPkgs, payeeLedgers, subLedgers,
+    monthPostSignedAndReturnedPkgs, payeeLedgers, subLedgers,
   ] = await Promise.all([
     db.get(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)), db.get(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
     db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: WEAVER_ACTIVE_AND_SIGNED_STATUSES } }),
     db.findWhere(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 }),
     db.findWhere(COLLECTIONS.YARN_CATALOG, { status: "active" }),
     getSkeinUnitFen(db, defaultSkeinUnitFen), readInt(db, "yarn", "minShipSkeins", 3, 1, 100), resolveDefaultWeaverSendAddress(db, u),
-    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: WEAVER_POST_SIGNED_INCOME_STATUSES }, updatedAt: { $gte: monthStart } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" } }),
+    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: WEAVER_MONTH_POST_SIGNED_AND_RETURNED_STATUSES }, updatedAt: { $gte: monthStart } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" } }),
     db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { payeeId: u._id }),
     db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { subAccountIds: u._id }),
   ]);
@@ -182,8 +192,13 @@ export async function loadWeaverDashboardData(
     else if (p.status === "cancelled_made") { if (p.pendingStockQcAt) keptStockPkgs.push(p); }
     else if (WEAVER_PRE_SHIP_ACTIVE_SET.has(p.status)) rawPackages.push(p);
   }
+  const monthPostSignedPkgs: OrderPackageDoc[] = [], monthUpdatedReturnedPkgs: OrderPackageDoc[] = [];
+  for (const p of monthPostSignedAndReturnedPkgs) {
+    if (p.status === "returned") monthUpdatedReturnedPkgs.push(p);
+    else monthPostSignedPkgs.push(p);
+  }
   const recentPostSignedPkgs = monthPostSignedPkgs.length >= WEAVER_INCOME_DISPLAY_LIMIT
-    ? monthPostSignedPkgs.slice(0, WEAVER_INCOME_DISPLAY_LIMIT)
+    ? monthPostSignedPkgs
     : await db.findWhere(
         COLLECTIONS.ORDER_PACKAGES,
         { assignedWeaverId: u._id, status: { $in: WEAVER_POST_SIGNED_INCOME_STATUSES } },
@@ -229,31 +244,58 @@ export async function loadWeaverDashboardData(
   });
   const dedupWeaverLedgers = new Map<string, LedgerEntryDoc>();
   for (const e of [...payeeLedgers, ...subLedgers]) dedupWeaverLedgers.set(e._id, e);
-  const returnLedgerAggByPkgId = new Map<string, { totalFen: number; monthFen: number; hasResaleBalance: boolean; latestAt: number }>();
+  const returnLedgerAggByPkgId = new Map<PackageId, { totalFen: number; monthFen: number; hasResaleBalance: boolean; latestAt: number }>();
   for (const entry of dedupWeaverLedgers.values()) {
-    if ((entry.eventType !== "return_advance" && entry.eventType !== "return_resale_balance") || !entry.bizId) continue;
+    if (entry.eventType !== "return_advance" && entry.eventType !== "return_resale_balance") continue;
+    const pid = tryAsPackageId(entry.bizId);
+    if (!pid) continue;
     const credit = sumLedgerPayableCredit(entry, u._id);
     if (credit <= 0) continue;
-    const cur = returnLedgerAggByPkgId.get(entry.bizId) ?? { totalFen: 0, monthFen: 0, hasResaleBalance: false, latestAt: 0 };
+    const cur = returnLedgerAggByPkgId.get(pid) ?? { totalFen: 0, monthFen: 0, hasResaleBalance: false, latestAt: 0 };
     cur.totalFen += credit;
     if (entry.createdAt >= monthStart && entry.createdAt < nextMonthStart) cur.monthFen += credit;
     if (entry.eventType === "return_resale_balance") cur.hasResaleBalance = true;
     if (entry.createdAt > cur.latestAt) cur.latestAt = entry.createdAt;
-    returnLedgerAggByPkgId.set(entry.bizId, cur);
+    returnLedgerAggByPkgId.set(pid, cur);
   }
-  const recentReturnPkgIds = [...returnLedgerAggByPkgId.entries()]
-    .sort((a, b) => b[1].latestAt - a[1].latestAt || a[0].localeCompare(b[0]))
-    .slice(0, WEAVER_INCOME_DISPLAY_LIMIT)
-    .map(([pid]) => asPackageId(pid));
-  const targetReturnPkgIds = [...new Set<PackageId>([
-    ...recentReturnPkgIds,
-    ...[...returnLedgerAggByPkgId.entries()].filter(([, agg]) => agg.monthFen > 0).map(([pid]) => asPackageId(pid)),
-  ])];
-  const targetReturnPkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, targetReturnPkgIds);
-  const validReturnPkgs: OrderPackageDoc[] = [];
-  for (const pkg of targetReturnPkgMap.values()) {
-    if (pkg.status === "returned" && pkg.assignedWeaverId === u._id) validReturnPkgs.push(pkg);
+  const sortedReturnEntries = [...returnLedgerAggByPkgId.entries()]
+    .sort((a, b) => b[1].latestAt - a[1].latestAt || compareAsciiId(a[0], b[0]));
+  const validReturnById = new Map<PackageId, OrderPackageDoc>();
+  const checkedReturnIds = new Set<PackageId>();
+  for (const p of monthUpdatedReturnedPkgs) {
+    if (returnLedgerAggByPkgId.has(p._id)) {
+      validReturnById.set(p._id, p);
+      checkedReturnIds.add(p._id);
+    }
   }
+  const initialFetchIds = [...new Set<PackageId>([
+    ...sortedReturnEntries.slice(0, WEAVER_INCOME_DISPLAY_LIMIT).map(([pid]) => pid),
+    ...sortedReturnEntries.filter(([, agg]) => agg.monthFen > 0).map(([pid]) => pid),
+  ])].filter((pid) => !checkedReturnIds.has(pid));
+  const recordReturnBatch = (ids: readonly PackageId[], fetched: ReadonlyMap<string, OrderPackageDoc>) => {
+    for (const pid of ids) {
+      checkedReturnIds.add(pid);
+      const pkg = fetched.get(pid);
+      if (pkg && pkg.status === "returned" && pkg.assignedWeaverId === u._id) validReturnById.set(pkg._id, pkg);
+    }
+  };
+  if (initialFetchIds.length > 0) recordReturnBatch(initialFetchIds, await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, initialFetchIds));
+  let validRecentCount = 0;
+  for (let idx = 0; idx < sortedReturnEntries.length && validRecentCount < WEAVER_INCOME_DISPLAY_LIMIT; ) {
+    const pid = sortedReturnEntries[idx]![0];
+    if (checkedReturnIds.has(pid)) {
+      if (validReturnById.has(pid)) validRecentCount++;
+      idx++;
+      continue;
+    }
+    const batch: PackageId[] = [];
+    for (let j = idx; j < sortedReturnEntries.length && batch.length < WEAVER_INCOME_DISPLAY_LIMIT; j++) {
+      const cand = sortedReturnEntries[j]![0];
+      if (!checkedReturnIds.has(cand)) batch.push(cand);
+    }
+    recordReturnBatch(batch, await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, batch));
+  }
+  const validReturnPkgs = [...validReturnById.values()];
   const nonReturnMonthById = new Map<string, OrderPackageDoc>();
   for (const p of [...monthPostSignedPkgs, ...allSignedPkgs, ...recentPostSignedPkgs]) nonReturnMonthById.set(p._id, p);
   let monthEarnedFen: Fen = ZERO_FEN;
@@ -270,7 +312,7 @@ export async function loadWeaverDashboardData(
   const effectiveIncomeTs = (p: OrderPackageDoc): number =>
     p.status === "returned" ? Math.max(p.updatedAt, returnLedgerAggByPkgId.get(p._id)?.latestAt ?? 0) : p.updatedAt;
   const topIncomePkgs = [...incomeCandidateById.values()]
-    .sort((a, b) => effectiveIncomeTs(b) - effectiveIncomeTs(a) || a._id.localeCompare(b._id))
+    .sort((a, b) => effectiveIncomeTs(b) - effectiveIncomeTs(a) || compareAsciiId(a._id, b._id))
     .slice(0, WEAVER_INCOME_DISPLAY_LIMIT);
   const topReturnedIds = topIncomePkgs.filter((p) => p.status === "returned").map((p) => p._id);
   const refundByPkgId = new Map<string, RefundDoc>();
@@ -281,9 +323,9 @@ export async function loadWeaverDashboardData(
     for (const p of validReturnPkgs) pkgStatusById.set(p._id, p.status);
     const missingNormalIds: PackageId[] = [];
     for (const e of dedupWeaverLedgers.values()) {
-      if ((e.eventType === "pkg_accrue" || e.eventType === "loss_comp") && e.bizId && !pkgStatusById.has(e.bizId)) {
-        missingNormalIds.push(asPackageId(e.bizId));
-      }
+      if (e.eventType !== "pkg_accrue" && e.eventType !== "loss_comp") continue;
+      const pid = tryAsPackageId(e.bizId);
+      if (pid && !pkgStatusById.has(pid)) missingNormalIds.push(pid);
     }
     const [extraPkgMap, returnRefunds] = await Promise.all([
       missingNormalIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, missingNormalIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
