@@ -317,6 +317,15 @@ export function assertScenarioStepAndBundleEvidence(params: {
   }
 }
 
+export const PRIMARY_BRANCH_BY_SCENARIO: Readonly<Partial<Record<ScenarioId, string>>> = Object.freeze({
+  "P1-01-reassign": "control",
+  "P1-02-rework": "control",
+  "P1-03-cancel-restock": "control",
+  "P1-04-return-resale": "control",
+  "P1-05-yarn-claim": "control",
+  "P2-stability-soak": "walCrashBranch",
+});
+
 interface BranchOwnershipTuple {
   label: string;
   orderId: string;
@@ -331,6 +340,13 @@ function readJsonObjectStrict(filePath: string): Record<string, unknown> {
   return parsed;
 }
 
+function requireExactNonEmptyString(value: unknown, label: string): string {
+  assert(typeof value === "string", `${label} must be a non-empty string`);
+  const trimmed = value.trim();
+  assert(trimmed.length > 0 && trimmed === value, `${label} must be a non-empty trimmed string`);
+  return value;
+}
+
 function assertHexGitHeadPrefix(actual: unknown, expected: string, label: string): void {
   const act = typeof actual === "string" ? actual.trim().toLowerCase() : "";
   const exp = expected.trim().toLowerCase();
@@ -342,33 +358,77 @@ function assertHexGitHeadPrefix(actual: unknown, expected: string, label: string
 }
 
 function extractBranchOwnershipTuples(scenarioId: ScenarioId, summary: Record<string, unknown>): BranchOwnershipTuple[] {
-  if (isRecord(summary.branches)) {
+  const primaryBranchKey = Object.hasOwn(PRIMARY_BRANCH_BY_SCENARIO, scenarioId)
+    ? PRIMARY_BRANCH_BY_SCENARIO[scenarioId]
+    : undefined;
+  if (primaryBranchKey !== undefined) {
+    assert(isRecord(summary.branches), `${scenarioId}: summary.json missing branches object`);
     const out: BranchOwnershipTuple[] = [];
+    let primaryTuple: BranchOwnershipTuple | null = null;
     for (const [label, raw] of Object.entries(summary.branches)) {
       assert(isRecord(raw), `${scenarioId}: summary.branches.${label} must be an object`);
-      const orderId = String(raw.orderId ?? "").trim();
-      const packageId = String(raw.packageId ?? "").trim();
-      const externalOrderId = String(raw.externalOrderId ?? "").trim();
-      const fulfillWeaverId = String(raw.fulfillWeaverId ?? "").trim();
-      assert(
-        orderId && packageId && externalOrderId && fulfillWeaverId,
-        `${scenarioId}: summary.branches.${label} missing orderId/packageId/externalOrderId/fulfillWeaverId`,
+      const orderId = requireExactNonEmptyString(raw.orderId, `${scenarioId}: summary.branches.${label}.orderId`);
+      const packageId = requireExactNonEmptyString(raw.packageId, `${scenarioId}: summary.branches.${label}.packageId`);
+      const externalOrderId = requireExactNonEmptyString(
+        raw.externalOrderId,
+        `${scenarioId}: summary.branches.${label}.externalOrderId`,
       );
-      out.push({ label, orderId, packageId, externalOrderId, fulfillWeaverId });
+      const fulfillWeaverId = requireExactNonEmptyString(
+        raw.fulfillWeaverId,
+        `${scenarioId}: summary.branches.${label}.fulfillWeaverId`,
+      );
+      const tuple: BranchOwnershipTuple = { label, orderId, packageId, externalOrderId, fulfillWeaverId };
+      if (label === primaryBranchKey) primaryTuple = tuple;
+      out.push(tuple);
     }
     assert(out.length > 0, `${scenarioId}: summary.branches cannot be empty`);
+    assert(
+      primaryTuple !== null,
+      `${scenarioId}: summary.branches missing required primary branch "${primaryBranchKey}"`,
+    );
+
+    const chain = isRecord(summary.chain) ? summary.chain : null;
+    assert(chain, `${scenarioId}: summary.json missing chain object`);
+    assert.equal(
+      summary.externalOrderId,
+      primaryTuple.externalOrderId,
+      `${scenarioId}: summary.externalOrderId must equal summary.branches.${primaryBranchKey}.externalOrderId`,
+    );
+    assert.equal(
+      chain.orderId,
+      primaryTuple.orderId,
+      `${scenarioId}: summary.chain.orderId must equal summary.branches.${primaryBranchKey}.orderId`,
+    );
+    assert.equal(
+      chain.packageId,
+      primaryTuple.packageId,
+      `${scenarioId}: summary.chain.packageId must equal summary.branches.${primaryBranchKey}.packageId`,
+    );
+    if (chain.weaverId !== undefined) {
+      assert.equal(
+        chain.weaverId,
+        primaryTuple.fulfillWeaverId,
+        `${scenarioId}: summary.chain.weaverId must equal summary.branches.${primaryBranchKey}.fulfillWeaverId`,
+      );
+    }
     return out;
   }
+
+  assert.equal(
+    scenarioId,
+    "P0-single-order",
+    `${scenarioId}: unsupported scenario for cross-snapshot ownership check`,
+  );
+  assert(
+    summary.branches === undefined,
+    `${scenarioId}: single-chain scenario must not declare summary.branches`,
+  );
   const chain = isRecord(summary.chain) ? summary.chain : null;
   assert(chain, `${scenarioId}: summary.json missing chain object`);
-  const orderId = String(chain.orderId ?? "").trim();
-  const packageId = String(chain.packageId ?? "").trim();
-  const externalOrderId = String(summary.externalOrderId ?? "").trim();
-  const fulfillWeaverId = String(chain.weaverId ?? "").trim();
-  assert(
-    orderId && packageId && externalOrderId && fulfillWeaverId,
-    `${scenarioId}: summary.chain missing orderId/packageId/weaverId or externalOrderId`,
-  );
+  const orderId = requireExactNonEmptyString(chain.orderId, `${scenarioId}: summary.chain.orderId`);
+  const packageId = requireExactNonEmptyString(chain.packageId, `${scenarioId}: summary.chain.packageId`);
+  const externalOrderId = requireExactNonEmptyString(summary.externalOrderId, `${scenarioId}: summary.externalOrderId`);
+  const fulfillWeaverId = requireExactNonEmptyString(chain.weaverId, `${scenarioId}: summary.chain.weaverId`);
   return [{ label: "chain", orderId, packageId, externalOrderId, fulfillWeaverId }];
 }
 

@@ -161,9 +161,11 @@
       "id": "BP16-08",
       "title": "#386 多分支验收主订单号强制绑定与 P0 禁止注入 branches",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 60,
+      "cloudBundleBytes": 976279,
       "dependsOn": [
         "BP16-07"
       ],
