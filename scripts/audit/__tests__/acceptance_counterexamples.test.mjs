@@ -2667,3 +2667,222 @@ test("P0 12-step verifyRunArtifacts rejects all 7 domain blind spots (#387)", as
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }
 });
+
+test("failed runs allow empty externalOrderId and filtered allowedOrderIds while passed receipts strictly require 16-19 digit order IDs (#383)", async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-fail-no-oid-repo-"));
+  const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-fail-no-oid-run-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmpRepo, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
+  try {
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@wxtz.local"]);
+    git(["config", "user.name", "wxtz-test"]);
+    const seedFiles = [
+      "packages/shared/src/index.ts",
+      "packages/cloud/src/index.ts",
+      "packages/workstation/src/index.ts",
+      "packages/admin/src/index.js",
+      "packages/mp-weaver/app.ts",
+      ...VALIDATOR_HASH_FILES,
+    ];
+    for (const rel of seedFiles) {
+      const abs = path.join(tmpRepo, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, `export const v = 1;\n`, "utf8");
+    }
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "chore: seed"]);
+    const liveTree = computeWatchedTreeState(tmpRepo);
+
+    const logContent = "TAP version 13\nnot ok 1 - fuzz failed\n";
+    fs.writeFileSync(path.join(tmpRun, "01-fuzz-500.tap.log"), logContent, "utf8");
+    const logHash = sha256Hex(Buffer.from(logContent, "utf8"));
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: liveTree.gitHead,
+        shortCommit: liveTree.shortCommit,
+        watchedTreeHash: liveTree.watchedTreeHash,
+        watchedWorktreeClean: true,
+        packageTreeHashes: liveTree.packageTreeHashes,
+        runId: "p2-stage1-no-oid",
+        externalOrderId: "",
+        allowedOrderIds: [],
+        failedStep: "1　模糊测试500轮",
+        failureClass: "product_bug",
+        lastPassedStep: null,
+        errorMessage: "fuzz suite exited 1",
+        failureDetail: { failedStep: "1　模糊测试500轮", lastPassedStep: null, error: "fuzz suite exited 1" },
+        evidenceHashes: { "01-fuzz-500.tap.log": logHash },
+        steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+      }),
+      "utf8",
+    );
+
+    const verified = await verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun });
+    assert.equal(verified.outcome, "failed");
+    assert.deepEqual(verified.allowedOrderIds, []);
+
+    const rec = await recordRunFromDirectory({
+      repoRoot: tmpRepo,
+      scenarioId: "P2-stability-soak",
+      runDir: tmpRun,
+      commitMilestone: false,
+    });
+    assert.equal(rec.receipt.outcome, "failed");
+    assert.equal(rec.receipt.receiptKind, "local");
+    assert.equal(rec.receipt.orderRef.externalOrderId, "");
+    assert.deepEqual(rec.receipt.redactionAudit.allowedOrderIds, []);
+    assert.equal(rec.receipt.failureClass, "product_bug");
+    assert.equal(rec.receipt.firstBreakpoint?.stepId, "1　模糊测试500轮");
+    assert.equal(rec.receipt.lastPassedStep, null);
+    assert.equal(validateReceiptIntegrity(rec.receipt, "p2-stage1-local-fail").outcome, "failed");
+
+    const evalRes = evaluateScenarioStatus(tmpRepo, "P2-stability-soak", liveTree);
+    assert.equal(evalRes.status, "blocked");
+    assert.equal(evalRes.source, "local");
+    assert.equal(evalRes.firstBreakpoint?.stepId, "1　模糊测试500轮");
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: liveTree.gitHead,
+        watchedTreeHash: liveTree.watchedTreeHash,
+        watchedWorktreeClean: true,
+        packageTreeHashes: liveTree.packageTreeHashes,
+        runId: "p2-mixed-allowed",
+        externalOrderId: "",
+        allowedOrderIds: ["", "invalid-token", "6926200087248621581"],
+        failedStep: "1　模糊测试500轮",
+        failureClass: "harness_bug",
+        lastPassedStep: null,
+        errorMessage: "HARNESS_BUG_timeout",
+        evidenceHashes: { "01-fuzz-500.tap.log": logHash },
+        steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+      }),
+      "utf8",
+    );
+    const mixedVerified = await verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun });
+    assert.deepEqual(mixedVerified.allowedOrderIds, ["6926200087248621581"]);
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: liveTree.gitHead,
+        runId: "p2-bad-nonempty-oid",
+        externalOrderId: "not-a-valid-order",
+        failedStep: "1　模糊测试500轮",
+        failureClass: "product_bug",
+        lastPassedStep: null,
+        errorMessage: "failed",
+        steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+      }),
+      "utf8",
+    );
+    await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }), /Invalid externalOrderId/);
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: true,
+        gitHead: liveTree.gitHead,
+        runId: "p2-pass-empty-oid",
+        externalOrderId: "",
+        steps: [{ step: "1　模糊测试500轮", verdict: "通过", evidence: "01-fuzz-500.tap.log" }],
+      }),
+      "utf8",
+    );
+    await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }), /Invalid externalOrderId/);
+
+    const forgedPassedEmptyOid = makeMinimalValidReceipt(REPO_ROOT, "P0-single-order", {
+      orderRef: { externalOrderId: "", orderId: "ord_syn_01", packageId: "pkg_syn_01", settlementBatchId: "batch_20270114" },
+    });
+    assert.throws(() => validateReceiptIntegrity(forgedPassedEmptyOid, "passed-empty-oid"), /externalOrderId/);
+
+    const forgedFailedBadOid = makeMinimalValidReceipt(REPO_ROOT, "P2-stability-soak", {
+      receiptKind: "local",
+      outcome: "failed",
+      failureClass: "product_bug",
+      firstBreakpoint: { stepId: "1　模糊测试500轮", reason: "boom", issueRef: null },
+      lastPassedStep: null,
+      financialSummary: null,
+      orderRef: { externalOrderId: "not-16-digits", orderId: null, packageId: null, settlementBatchId: null },
+      redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] },
+    });
+    assert.throws(() => validateReceiptIntegrity(forgedFailedBadOid, "failed-bad-oid"), /externalOrderId/);
+
+    for (const [label, extVal] of [
+      ["empty_array", []],
+      ["single_elem_array", ["6926200087248621581"]],
+      ["whitespace_only", "   "],
+    ]) {
+      fs.writeFileSync(
+        path.join(tmpRun, "summary.json"),
+        JSON.stringify({
+          ok: false,
+          verdict: "失败",
+          gitHead: liveTree.gitHead,
+          runId: `p2-bad-ext-${label}`,
+          externalOrderId: extVal,
+          allowedOrderIds: [],
+          failedStep: "1　模糊测试500轮",
+          failureClass: "product_bug",
+          errorMessage: "boom",
+          evidenceHashes: { "01-fuzz-500.tap.log": logHash },
+          steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+        }),
+        "utf8",
+      );
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }), /Invalid externalOrderId/, `expected rejection for ${label}`);
+    }
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: liveTree.gitHead,
+        watchedTreeHash: liveTree.watchedTreeHash,
+        watchedWorktreeClean: true,
+        packageTreeHashes: liveTree.packageTreeHashes,
+        runId: "p2-empty-detail-err",
+        externalOrderId: "",
+        allowedOrderIds: [],
+        failedStep: "1　模糊测试500轮",
+        errorMessage: "ENV_BLOCKED_port_busy",
+        failureDetail: { failedStep: "1　模糊测试500轮", error: "" },
+        evidenceHashes: { "01-fuzz-500.tap.log": logHash },
+        steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+      }),
+      "utf8",
+    );
+    const envBlockedRec = await recordRunFromDirectory({
+      repoRoot: tmpRepo,
+      scenarioId: "P2-stability-soak",
+      runDir: tmpRun,
+      commitMilestone: false,
+    });
+    assert.equal(envBlockedRec.receipt.failureClass, "env_blocked");
+    assert.equal(envBlockedRec.receipt.firstBreakpoint?.reason, "ENV_BLOCKED_port_busy");
+
+    for (const [label, overrides, pattern] of [
+      ["passed_non_array_allowedOrderIds", { redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: "not-an-array" } }, /allowedOrderIds must be an array/],
+      ["passed_nested_array_allowedOrderIds", { redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [["6926123287248621582"]] } }, /invalid allowedOrderId/],
+      ["failed_invalid_failureClass", { receiptKind: "local", outcome: "failed", failureClass: "forged_class", firstBreakpoint: { stepId: "1", reason: "r", issueRef: null }, lastPassedStep: null, financialSummary: null, orderRef: { externalOrderId: "", orderId: null, packageId: null, settlementBatchId: null }, redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] } }, /valid failureClass/],
+      ["failed_empty_breakpoint", { receiptKind: "local", outcome: "failed", failureClass: "product_bug", firstBreakpoint: {}, lastPassedStep: null, financialSummary: null, orderRef: { externalOrderId: "", orderId: null, packageId: null, settlementBatchId: null }, redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] } }, /valid firstBreakpoint/],
+      ["failed_numeric_lastPassedStep", { receiptKind: "local", outcome: "failed", failureClass: "product_bug", firstBreakpoint: { stepId: "1", reason: "r", issueRef: null }, lastPassedStep: 123, financialSummary: null, orderRef: { externalOrderId: "", orderId: null, packageId: null, settlementBatchId: null }, redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] } }, /invalid lastPassedStep/],
+    ]) {
+      const forged = makeMinimalValidReceipt(REPO_ROOT, "P0-single-order", overrides);
+      assert.throws(() => validateReceiptIntegrity(forged, label), pattern, `expected rejection for ${label}`);
+    }
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+});

@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runP2StabilitySoakAcceptance } from "../../acceptance/p2StabilitySoakRunner.ts";
 import {
   P2_FORMAL_MODELS,
   P2_FUZZ_SUITES,
   P2_SOAK_INVARIANTS,
   validateP2StabilitySoakArtifacts,
 } from "../../acceptance/p2StabilitySoakValidators.ts";
-import { computeReceiptDigest, validateReceiptIntegrity, verifyRunArtifacts } from "../../acceptance/receipt.ts";
+import { computeReceiptDigest, evaluateScenarioStatus, localReceiptPath, validateReceiptIntegrity, verifyRunArtifacts } from "../../acceptance/receipt.ts";
 import { sha256Hex } from "../../acceptance/redaction.ts";
 import { getScenarioEvidenceContract } from "../../acceptance/stepContracts.ts";
 import { computeWatchedTreeState } from "../../acceptance/treeHash.ts";
+import { VALIDATOR_HASH_FILES } from "../../acceptance/types.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 
@@ -441,5 +444,370 @@ test("P2-stability-soak dedicated validator accepts clean bundle and rejects 47 
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function createTempAcceptanceRepo() {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-p2-runner-repo-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmpRepo, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
+  git(["init", "-q"]);
+  git(["config", "user.email", "test@wxtz.local"]);
+  git(["config", "user.name", "wxtz-test"]);
+  const seedFiles = [
+    "packages/shared/src/index.ts",
+    "packages/cloud/src/index.ts",
+    "packages/workstation/src/index.ts",
+    "packages/admin/src/index.js",
+    "packages/mp-weaver/app.ts",
+    ...VALIDATOR_HASH_FILES,
+  ];
+  for (const rel of seedFiles) {
+    const abs = path.join(tmpRepo, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, `export const v = 1;\n`, "utf8");
+  }
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "chore: seed"]);
+  return tmpRepo;
+}
+
+function createStubP2Deps(bundle, overrides = {}) {
+  const ext1 = "6926200087248621581";
+  const ext2 = "6926200087248621582";
+  const ext3 = "6926200087248621583";
+  const batchId = "batch_20270116";
+  const totalBytes = overrides.cloudTotalBytes ?? 998400;
+  const maxBytes = 1013760;
+  const headroomBytes = maxBytes - totalBytes;
+
+  return {
+    getFreePort: async () => 39999,
+    runSubprocess: (cmd, args) => {
+      if (overrides.onSubprocess) {
+        const custom = overrides.onSubprocess(cmd, args);
+        if (custom) return custom;
+      }
+      if (args[0] === "--test") {
+        return { status: 0, stdout: bundle.fuzzTap, stderr: "" };
+      }
+      if (args[0] === "scripts/sim/run-unattended-soak.ts") {
+        const outIdx = args.indexOf("--out");
+        fs.writeFileSync(args[outIdx + 1], JSON.stringify(bundle.soakJson), "utf8");
+        return { status: 0, stdout: "ok\n", stderr: "" };
+      }
+      if (args[0] === "scripts/sim/run-plan-b-30day.ts") {
+        const outIdx = args.indexOf("--out");
+        const dbIdx = args.indexOf("--save-redacted-db");
+        fs.writeFileSync(args[outIdx + 1], JSON.stringify(bundle.planBJson), "utf8");
+        fs.writeFileSync(args[dbIdx + 1], JSON.stringify(bundle.makePlanBDb()), "utf8");
+        return { status: 0, stdout: "ok\n", stderr: "" };
+      }
+      if (cmd === "npm" && args[1] === "check:formal-drift") {
+        return {
+          status: 0,
+          stdout: P2_FORMAL_MODELS.map((s) => `=== ${s} ===\nClean: SANY passed.`).join("\n"),
+          stderr: "",
+        };
+      }
+      if (cmd === "npm" && typeof args[1] === "string" && args[1].startsWith("formal:")) {
+        return {
+          status: 0,
+          stdout: [
+            "  [PASS] All 3 invariants hold, 0 deadlocks [2000 generated, 1000 distinct, 00s]",
+            "=== Mutants (4) ===",
+            "  [PASS] mut_1: caught (Inv)",
+            "  [PASS] mut_2: caught (Inv)",
+            "  [PASS] mut_3: caught (Inv)",
+            "  [PASS] mut_4: caught (Inv)",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (cmd === "npm" && args[1] === "build:cloud") {
+        const payload = {
+          ok: true,
+          totalBytes,
+          totalKb: Number((totalBytes / 1024).toFixed(2)),
+          maxBytes,
+          headroomBytes,
+          headroomKb: Number((headroomBytes / 1024).toFixed(2)),
+          coldStartMs: 20,
+          routeChunks: bundle.formalBundleJson.cloudBuild.routeChunks,
+        };
+        return { status: 0, stdout: `building...\n${JSON.stringify(payload, null, 2)}\n`, stderr: "" };
+      }
+      if (cmd === "npm" && args[1] === "smoke:cloud") {
+        const payload = { ok: true, nodeVersion: "v20.19.0", mjsCount: 9, coldStartMs: 25 };
+        return { status: 0, stdout: `smoking...\n${JSON.stringify(payload, null, 2)}\n`, stderr: "" };
+      }
+      throw new Error(`Unexpected subprocess: ${cmd} ${args.join(" ")}`);
+    },
+    runWalStage: async ({ runId, outDir, gitHead }) => {
+      const preSnap = { ...bundle.makePreWalSnap(), runId, gitHead };
+      const finalSnap = { ...bundle.mkLedgerSnap(), runId, gitHead };
+      fs.writeFileSync(path.join(outDir, "00-doctor.json"), JSON.stringify({ runId, gitHead, strictAuth: true, allowedOrderIds: [ext1, ext2, ext3] }), "utf8");
+      fs.writeFileSync(path.join(outDir, "04-wal-crash-recovery.json"), JSON.stringify(bundle.walJson), "utf8");
+      fs.writeFileSync(path.join(outDir, "db-snapshot-step04-pre-recovery.json"), JSON.stringify(preSnap), "utf8");
+      fs.writeFileSync(path.join(outDir, "db-snapshot-final.json"), JSON.stringify(finalSnap), "utf8");
+      fs.writeFileSync(path.join(outDir, "twin-chaos-state-final.json"), JSON.stringify(bundle.twinChaos), "utf8");
+      fs.writeFileSync(path.join(outDir, "cloud.log"), "ok\n", "utf8");
+      fs.writeFileSync(path.join(outDir, "twin.log"), "ok\n", "utf8");
+      fs.writeFileSync(path.join(outDir, "workstation.log"), "ok\n", "utf8");
+      fs.writeFileSync(path.join(outDir, "webhook-alerts.json"), JSON.stringify({ alerts: [] }), "utf8");
+      return {
+        allowedOrderIds: [ext1, ext2, ext3],
+        settlementBatchId: batchId,
+        walReport: bundle.walJson,
+        branches: {
+          walCrashBranch: { externalOrderId: ext1, orderId: "ord_1", packageId: "pkg_1", fulfillWeaverId: "usr_1", reviewId: "rev_1", bagCode: "BAG-1", trackingNo: "YD001" },
+          dupCallbackBranch: { externalOrderId: ext2, orderId: "ord_2", packageId: "pkg_2", fulfillWeaverId: "usr_2", reviewId: "rev_2", bagCode: "BAG-2", trackingNo: "YD002" },
+          concurrentSettleBranch: { externalOrderId: ext3, orderId: "ord_3", packageId: "pkg_3", fulfillWeaverId: "usr_3", reviewId: "rev_3", bagCode: "BAG-3", trackingNo: "YD003" },
+        },
+        finalDailyReconcile: { failedCount: 0, settledReadyCount: 0, reconciledWeavers: 3, mismatches: [] },
+      };
+    },
+  };
+}
+
+test("runP2StabilitySoakAcceptance validates artifacts under --no-record, clears stale summary.json, and writes stage-1 failure summary + local failed receipt (#383)", async () => {
+  const tmpRepo = createTempAcceptanceRepo();
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-p2-runner-out-"));
+  try {
+    const templateDir = path.join(tmpBase, "tpl");
+    fs.mkdirSync(templateDir, { recursive: true });
+    const bundle = buildSyntheticP2Bundle(templateDir);
+
+    const overBudgetDir = path.join(tmpBase, "over-budget-norecord");
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-overbudget-norecord",
+          outDir: overBudgetDir,
+          recordReceipt: false,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, { cloudTotalBytes: 998401 }),
+        }),
+      /headroomBytes 15359 < 15360|15 KiB/,
+    );
+    const overSummary = JSON.parse(fs.readFileSync(path.join(overBudgetDir, "summary.json"), "utf8"));
+    assert.equal(overSummary.ok, false);
+    assert.equal(overSummary.failedStep, "6　形式化与包体红线");
+    assert.equal(overSummary.failureClass, "product_bug");
+    assert.equal(overSummary.lastPassedStep, "5　账本与库存核验");
+    assert.match(overSummary.errorMessage, /15359|15 KiB/);
+    assert.equal(fs.existsSync(localReceiptPath(tmpRepo, "P2-stability-soak")), false);
+
+    const controlOkDir = path.join(tmpBase, "control-ok-norecord");
+    await runP2StabilitySoakAcceptance({
+      runId: "p2-control-ok-norecord",
+      outDir: controlOkDir,
+      recordReceipt: false,
+      commitReceipt: false,
+      repoRoot: tmpRepo,
+      deps: createStubP2Deps(bundle, { cloudTotalBytes: 998400 }),
+    });
+    const okSummary = JSON.parse(fs.readFileSync(path.join(controlOkDir, "summary.json"), "utf8"));
+    assert.equal(okSummary.ok, true);
+    assert.equal(okSummary.steps.length, 6);
+    assert.equal(fs.existsSync(localReceiptPath(tmpRepo, "P2-stability-soak")), false);
+
+    const stage1FailDir = path.join(tmpBase, "stage1-fail-stale");
+    fs.mkdirSync(stage1FailDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(stage1FailDir, "summary.json"),
+      JSON.stringify({ ok: true, runId: "stale-old-pass", verdict: "stale green" }),
+      "utf8",
+    );
+    let sawSummaryClearedBeforeStage1 = false;
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-stage1-fail-01",
+          outDir: stage1FailDir,
+          recordReceipt: true,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, {
+            onSubprocess: (_cmd, args) => {
+              if (args[0] === "--test") {
+                sawSummaryClearedBeforeStage1 = !fs.existsSync(path.join(stage1FailDir, "summary.json"));
+                return {
+                  status: 1,
+                  stdout: "TAP version 13\nnot ok 1 - phone=13812345678 card=6214830099887761\n",
+                  stderr: "fuzz failed for phone=13812345678 card=6214830099887761",
+                };
+              }
+              return null;
+            },
+          }),
+        }),
+      /fuzz suite exited 1/,
+    );
+    assert.equal(sawSummaryClearedBeforeStage1, true, "stale summary.json must be removed before stage 1 runs");
+
+    const failSummaryRaw = fs.readFileSync(path.join(stage1FailDir, "summary.json"), "utf8");
+    const failTapRaw = fs.readFileSync(path.join(stage1FailDir, "01-fuzz-500.tap.log"), "utf8");
+    assert.equal(failSummaryRaw.includes("13812345678"), false, "summary.json must redact mobile phone");
+    assert.equal(failSummaryRaw.includes("6214830099887761"), false, "summary.json must redact bank card");
+    assert.equal(failTapRaw.includes("13812345678"), false, "tap log must redact mobile phone");
+    assert.equal(failTapRaw.includes("6214830099887761"), false, "tap log must redact bank card");
+
+    const failSummary = JSON.parse(failSummaryRaw);
+    assert.equal(failSummary.ok, false);
+    assert.equal(failSummary.runId, "p2-stage1-fail-01");
+    assert.equal(failSummary.externalOrderId, "");
+    assert.deepEqual(failSummary.allowedOrderIds, []);
+    assert.equal(failSummary.failedStep, "1　模糊测试500轮");
+    assert.equal(failSummary.failureClass, "product_bug");
+    assert.equal(failSummary.lastPassedStep, null);
+    assert.match(failSummary.errorMessage, /fuzz suite exited 1/);
+
+    const localRecPath = localReceiptPath(tmpRepo, "P2-stability-soak");
+    assert.equal(fs.existsSync(localRecPath), true, "stage-1 failure with recordReceipt=true must write local failed receipt");
+    const localRec = validateReceiptIntegrity(JSON.parse(fs.readFileSync(localRecPath, "utf8")), "p2-stage1-local");
+    assert.equal(localRec.outcome, "failed");
+    assert.equal(localRec.receiptKind, "local");
+    assert.equal(localRec.orderRef.externalOrderId, "");
+    assert.deepEqual(localRec.redactionAudit.allowedOrderIds, []);
+    assert.equal(localRec.failureClass, "product_bug");
+    assert.equal(localRec.firstBreakpoint?.stepId, "1　模糊测试500轮");
+    assert.equal(localRec.lastPassedStep, null);
+
+    const stage2FailDir = path.join(tmpBase, "stage2-fail");
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-stage2-fail-01",
+          outDir: stage2FailDir,
+          recordReceipt: true,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, {
+            onSubprocess: (_cmd, args) => {
+              if (args[0] === "scripts/sim/run-unattended-soak.ts") {
+                return { status: 1, stdout: "", stderr: "ENV_BLOCKED_soak_port" };
+              }
+              return null;
+            },
+          }),
+        }),
+      /sim:soak exited 1/,
+    );
+    const stage2Summary = JSON.parse(fs.readFileSync(path.join(stage2FailDir, "summary.json"), "utf8"));
+    assert.equal(stage2Summary.ok, false);
+    assert.equal(stage2Summary.externalOrderId, "");
+    assert.equal(stage2Summary.failedStep, "2　72小时浸泡");
+    assert.equal(stage2Summary.failureClass, "env_blocked");
+    assert.equal(stage2Summary.lastPassedStep, "1　模糊测试500轮");
+    const stage2Rec = validateReceiptIntegrity(JSON.parse(fs.readFileSync(localRecPath, "utf8")), "p2-stage2-local");
+    assert.equal(stage2Rec.outcome, "failed");
+    assert.equal(stage2Rec.failureClass, "env_blocked");
+    assert.equal(stage2Rec.lastPassedStep, "1　模糊测试500轮");
+    assert.equal(stage2Rec.firstBreakpoint?.stepId, "2　72小时浸泡");
+
+    const reusedDir = path.join(tmpBase, "reused-dir-stale-artifacts");
+    await runP2StabilitySoakAcceptance({
+      runId: "p2-reused-run1-pass",
+      outDir: reusedDir,
+      recordReceipt: true,
+      commitReceipt: false,
+      repoRoot: tmpRepo,
+      deps: createStubP2Deps(bundle, { cloudTotalBytes: 998400 }),
+    });
+    assert.equal(JSON.parse(fs.readFileSync(localRecPath, "utf8")).outcome, "passed");
+
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-reused-run2-fail",
+          outDir: reusedDir,
+          recordReceipt: true,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, {
+            onSubprocess: (_cmd, args) => {
+              if (args[0] === "--test") {
+                return {
+                  status: 1,
+                  stdout: "TAP version 13\nnot ok 1 - Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c3IifQ.sig1234567890abc\n",
+                  stderr: "auth failed Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c3IifQ.sig1234567890abc wxtz-p2soak-jwt-secret-2026-min32chars",
+                };
+              }
+              return null;
+            },
+          }),
+        }),
+      /fuzz suite exited 1/,
+    );
+    const run2SummaryRaw = fs.readFileSync(path.join(reusedDir, "summary.json"), "utf8");
+    const run2TapRaw = fs.readFileSync(path.join(reusedDir, "01-fuzz-500.tap.log"), "utf8");
+    assert.equal(run2SummaryRaw.includes("eyJhbGciOiJIUzI1NiI"), false, "summary.json must redact JWT");
+    assert.equal(run2SummaryRaw.includes("wxtz-p2soak-jwt-secret"), false, "summary.json must redact secret key");
+    assert.equal(run2TapRaw.includes("eyJhbGciOiJIUzI1NiI"), false, "tap log must redact JWT");
+    const run2Summary = JSON.parse(run2SummaryRaw);
+    assert.equal(Object.hasOwn(run2Summary.evidenceHashes, "00-doctor.json"), false, "stale 00-doctor.json must be cleared before rerun");
+    const run2Rec = validateReceiptIntegrity(JSON.parse(fs.readFileSync(localRecPath, "utf8")), "p2-reused-run2");
+    assert.equal(run2Rec.runId, "p2-reused-run2-fail");
+    assert.equal(run2Rec.outcome, "failed");
+    assert.equal(evaluateScenarioStatus(tmpRepo, "P2-stability-soak", computeWatchedTreeState(tmpRepo)).status, "blocked");
+
+    const stage4FailDir = path.join(tmpBase, "stage4-mid-fail");
+    const baseDeps = createStubP2Deps(bundle, { cloudTotalBytes: 998400 });
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-stage4-mid-fail",
+          outDir: stage4FailDir,
+          recordReceipt: true,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: {
+            ...baseDeps,
+            runWalStage: async ({ runId, outDir, gitHead }) => {
+              fs.writeFileSync(
+                path.join(outDir, "00-doctor.json"),
+                JSON.stringify({ runId, gitHead, allowedOrderIds: ["6926200087248621581", "6926200087248621582", "6926200087248621583"] }),
+                "utf8",
+              );
+              fs.writeFileSync(path.join(outDir, "twin.log"), "order=6926200087248621581\n", "utf8");
+              throw new Error("Post-restart patrol sync-orders failed for 6926200087248621581");
+            },
+          },
+        }),
+      /Post-restart patrol sync-orders failed/,
+    );
+    const stage4Summary = JSON.parse(fs.readFileSync(path.join(stage4FailDir, "summary.json"), "utf8"));
+    assert.equal(stage4Summary.ok, false);
+    assert.equal(stage4Summary.externalOrderId, "6926200087248621581");
+    assert.equal(stage4Summary.allowedOrderIds.length, 3);
+    assert.equal(stage4Summary.lastPassedStep, "3　30天压测与尖峰");
+    const stage4Rec = validateReceiptIntegrity(JSON.parse(fs.readFileSync(localRecPath, "utf8")), "p2-stage4-local");
+    assert.equal(stage4Rec.runId, "p2-stage4-mid-fail");
+    assert.equal(stage4Rec.outcome, "failed");
+    assert.equal(stage4Rec.orderRef.externalOrderId, "6926200087248621581");
+
+    const dirtyCommitDir = path.join(tmpBase, "dirty-commit-preserve-pass");
+    fs.rmSync(localRecPath, { force: true });
+    fs.writeFileSync(path.join(tmpRepo, "packages/cloud/src/index.ts"), "export const v = 2;\n", "utf8");
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-dirty-commit",
+          outDir: dirtyCommitDir,
+          recordReceipt: true,
+          commitReceipt: true,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, { cloudTotalBytes: 998400 }),
+        }),
+      /ARTIFACT_DIRTY_RUN_FOR_MILESTONE/,
+    );
+    const dirtySummary = JSON.parse(fs.readFileSync(path.join(dirtyCommitDir, "summary.json"), "utf8"));
+    assert.equal(dirtySummary.ok, true, "passing summary.json must not be overwritten when milestone promotion fails on dirty worktree");
+    assert.equal(dirtySummary.steps.length, 6);
+    assert.equal(fs.existsSync(localRecPath), false, "dirty milestone promotion error must not write a bogus local failed receipt");
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
