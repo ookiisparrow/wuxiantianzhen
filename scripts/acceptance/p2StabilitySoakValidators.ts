@@ -5,6 +5,7 @@ import { percentile, verifyPersistedDoubleEntryLedger, type PersistedDbSnapshot 
 import { assertFinalReconcileResponse } from "./financeValidators.ts";
 import { P2_REQUIRED_CHECKS } from "./receiptScenarioRules.ts";
 import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
+import { assertNoNegativeYarnFloorOverride, readJsonObject } from "./validators.ts";
 
 export interface TapOkTest {
   num: number;
@@ -25,39 +26,56 @@ export interface TapSummary {
   duplicatePlanLines: boolean;
   okTests: TapOkTest[];
   duplicateSummaryBlocks: boolean;
+  malformedSummaryLines: string[];
   skippedLines: string[];
 }
 
 export function parseNodeTapSummary(tapText: string): TapSummary {
-  const normalized = tapText.replace(/\r\n/g, "\n");
+  const normalized = tapText.replace(/\r\n?/g, "\n");
   const allNums = (key: string): number[] =>
     [...normalized.matchAll(new RegExp(`^#\\s+${key}\\s+(\\d+)\\s*$`, "gm"))].map((m) => Number(m[1]));
   const testNums = allNums("tests");
   const passNums = allNums("pass");
+  const failNums = allNums("fail");
+  const cancelledNums = allNums("cancelled");
+  const skippedNums = allNums("skipped");
+  const todoNums = allNums("todo");
   const planNums = [...normalized.matchAll(/^1\.\.(\d+)\s*$/gm)].map((m) => Number(m[1]));
   const sumOrNull = (vals: number[]): number | null =>
     vals.length === 0 ? null : vals.reduce((acc, n) => acc + n, 0);
-  const skippedLines = [...normalized.matchAll(/^\s*(?:ok|not ok)\s+\d+\s+-\s+(.+?#\s*(?:SKIP|TODO).*)$/gm)].map((m) => m[1]!.trim());
+  const malformedSummaryLines = [...normalized.matchAll(/^#\s+(?:tests|pass|fail|cancelled|skipped|todo)\b.*$/gm)]
+    .map((m) => m[0])
+    .filter((line) => !/^#\s+(?:tests|pass|fail|cancelled|skipped|todo)\s+\d+\s*$/.test(line));
+  const skippedLines = [
+    ...normalized.matchAll(/^\s*(?:(?:ok|not ok)(?:\s+\d+)?(?:\s+-)?(?:\s+.*?)?|1\.\.0)\s+#\s*(?:SKIP|TODO)\b.*$/gim),
+  ].map((m) => m[0].trim());
   const okTests: TapOkTest[] = [...normalized.matchAll(/^ok\s+(\d+)\s+-\s+(.+)$/gm)].map((m) => ({
     num: Number(m[1]),
     title: m[2]!.trim(),
   }));
-  const notOkCount = [...normalized.matchAll(/^\s*not ok\s+\d+\b/gm)].length;
+  const notOkCount = [...normalized.matchAll(/^\s*not ok(?:\s|$)/gm)].length;
   const bailOutCount = [...normalized.matchAll(/^\s*Bail out!/gm)].length;
   return {
     tests: testNums.length === 1 ? testNums[0]! : null,
     pass: passNums.length === 1 ? passNums[0]! : null,
-    fail: sumOrNull(allNums("fail")),
-    cancelled: sumOrNull(allNums("cancelled")),
-    skipped: sumOrNull(allNums("skipped")),
-    todo: sumOrNull(allNums("todo")),
+    fail: sumOrNull(failNums),
+    cancelled: sumOrNull(cancelledNums),
+    skipped: sumOrNull(skippedNums),
+    todo: sumOrNull(todoNums),
     okCount: okTests.length,
     notOkCount,
     bailOutCount,
     planCount: planNums.length === 1 ? planNums[0]! : null,
     duplicatePlanLines: planNums.length > 1,
     okTests,
-    duplicateSummaryBlocks: testNums.length > 1 || passNums.length > 1,
+    duplicateSummaryBlocks:
+      testNums.length > 1 ||
+      passNums.length > 1 ||
+      failNums.length > 1 ||
+      cancelledNums.length > 1 ||
+      skippedNums.length > 1 ||
+      todoNums.length > 1,
+    malformedSummaryLines,
     skippedLines,
   };
 }
@@ -234,27 +252,6 @@ export interface P2ValidationResult {
   checksPassed: string[];
   bankNegativeControlsRejected: number;
   consoleProbesVerified: string[];
-}
-
-function readJsonObject(filePath: string): Record<string, unknown> {
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-  assert(isRecord(parsed), `Expected JSON object at ${filePath}`);
-  return parsed;
-}
-
-function assertNoNegativeYarnFloorOverride(node: unknown, label: string, loc: string): void {
-  if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i++) assertNoNegativeYarnFloorOverride(node[i], label, `${loc}[${i}]`);
-    return;
-  }
-  if (!isRecord(node)) return;
-  for (const [k, v] of Object.entries(node)) {
-    if (k === "allowNegativeYarnFloorFen" && v !== undefined) {
-      assert.equal(v, 0, `${label}: F-4 config override detected at ${loc}.${k}=${String(v)}`);
-    } else if (v !== null && typeof v === "object") {
-      assertNoNegativeYarnFloorOverride(v, label, `${loc}.${k}`);
-    }
-  }
 }
 
 export function computePersistedLedgerAndDomainAudit(
@@ -456,14 +453,26 @@ function assertZeroInvariantAudit(audit: PersistedInvariantAudit, label: string)
 }
 
 const FORMAL_CONFLICT_PATTERNS: readonly RegExp[] = [
-  /^\s*\[(?:FAIL|WARN|SIDECAR|PARITY|CONFIG|SANY|CLI)\]/m,
-  /^\s*\[error\]/im,
-  /\bNOT CAUGHT\b|\bDeadlock reached\b|Error:\s+Invariant\s+\w+\s+is\s+violated|TLA\+\s+syntax\/semantic\/config\s+error|unexpected TLC termination|Structural model\/sidecar\/config drift detected/,
+  /\[(?:FAIL|WARN|SIDECAR|PARITY|CONFIG|SANY|CLI|SKIP)\]/,
+  /\[error\]/i,
+  /\bNOT CAUGHT\b|\bDeadlock reached\b|Error:\s+Invariant\s+\w+\s+is\s+violated|Error:\s+TLC threw|TLC threw an unexpected exception|Semantic errors:|Fatal errors|Lexical error|Parsing or semantic analysis failed|TLA\+\s+syntax\/semantic\/config\s+error|unexpected TLC termination|Structural model\/sidecar\/config drift detected|tla2tools\.jar SHA-256 mismatch|\bnpm\s+(?:ERR!|error)\b/,
 ];
+
+const EXACT_DRIFT_CLEAN_RE =
+  /^Clean:\s+covered files present,\s+sidecar\/barrel AST boundary intact,\s+config\/SKILL parity ok,\s+and SANY passed\.\s*$/gm;
+
+const MAIN_PASS_LINE_RE =
+  /^All\s+([1-9]\d*)\s+invariants hold,\s+0 deadlocks\s+\[([1-9]\d*(?:,\d{3})*)\s+generated,\s+([1-9]\d*(?:,\d{3})*)\s+distinct(?:,\s+[^\]=,]+)?\]\s*$/;
+
+const MUTANT_PASS_LINE_RE =
+  /^\s*\[PASS\]\s+([A-Za-z0-9_]+):\s+caught\s+\(([A-Za-z_]\w*(?:,\s*[A-Za-z_]\w*)*)\)\s+\[([1-9]\d*(?:,\d{3})*)\s+distinct(?:,\s+[^\]=,]+)?\]\s*$/;
 
 function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: string): void {
   assert.equal(fuzz.ok, true, "01-fuzz-500.json ok must be true");
-  assert.equal(Number(fuzz.fcNumRuns), P2_FUZZ_MIN_RUNS, `01-fuzz-500.json fcNumRuns must be ${P2_FUZZ_MIN_RUNS}, got ${String(fuzz.fcNumRuns)}`);
+  assert(
+    typeof fuzz.fcNumRuns === "number" && fuzz.fcNumRuns === P2_FUZZ_MIN_RUNS,
+    `01-fuzz-500.json fcNumRuns must be ${P2_FUZZ_MIN_RUNS}, got ${String(fuzz.fcNumRuns)}`,
+  );
   const suites = Array.isArray(fuzz.suites) ? fuzz.suites.map(String) : [];
   for (const reqSuite of P2_FUZZ_SUITES) {
     assert(suites.includes(reqSuite), `01-fuzz-500.json missing fuzz suite "${reqSuite}"`);
@@ -473,6 +482,11 @@ function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: strin
   assert.equal(uniqueSuites.size, P2_FUZZ_SUITES.length, "01-fuzz-500.json suites contains duplicates");
 
   const tap = parseNodeTapSummary(tapText);
+  assert.equal(tap.malformedSummaryLines.length, 0, `01-fuzz-500.tap.log malformed TAP summary line: ${tap.malformedSummaryLines[0] ?? ""}`);
+  assert.equal(tap.fail, 0, `01-fuzz-500.tap.log has fail=${String(tap.fail)}`);
+  assert.equal(tap.cancelled, 0, `01-fuzz-500.tap.log has cancelled=${String(tap.cancelled)}`);
+  assert.equal(tap.skipped, 0, `01-fuzz-500.tap.log has skipped=${String(tap.skipped)}`);
+  assert.equal(tap.todo, 0, `01-fuzz-500.tap.log has todo=${String(tap.todo)}`);
   assert(!tap.duplicateSummaryBlocks, "01-fuzz-500.tap.log contains duplicate TAP summary blocks");
   assert(!tap.duplicatePlanLines, "01-fuzz-500.tap.log contains duplicate TAP plan lines");
   assert.equal(tap.bailOutCount, 0, `01-fuzz-500.tap.log contains Bail out! (${tap.bailOutCount})`);
@@ -481,15 +495,11 @@ function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: strin
   assert.equal(tap.planCount, tap.tests, `01-fuzz-500.tap.log plan 1..${String(tap.planCount)} != tests (${tap.tests})`);
   assert.equal(tap.notOkCount, 0, `01-fuzz-500.tap.log has notOkCount=${tap.notOkCount}`);
   assert.equal(tap.okCount, tap.tests, `01-fuzz-500.tap.log okCount (${tap.okCount}) != tests (${tap.tests})`);
-  assert.equal(Number(fuzz.tests), tap.tests, `01-fuzz-500.json tests (${String(fuzz.tests)}) != TAP (${tap.tests})`);
-  assert.equal(Number(fuzz.pass), tap.pass, `01-fuzz-500.json pass (${String(fuzz.pass)}) != TAP (${tap.pass})`);
-  assert.equal(Number(fuzz.fail), 0, `01-fuzz-500.json fail must be 0, got ${String(fuzz.fail)}`);
-  assert.equal(Number(fuzz.skipped), 0, `01-fuzz-500.json skipped must be 0, got ${String(fuzz.skipped)}`);
-  assert.equal(Number(fuzz.todo), 0, `01-fuzz-500.json todo must be 0, got ${String(fuzz.todo)}`);
-  assert.equal(tap.fail ?? 0, 0, `01-fuzz-500.tap.log has fail=${String(tap.fail)}`);
-  assert.equal(tap.cancelled ?? 0, 0, `01-fuzz-500.tap.log has cancelled=${String(tap.cancelled)}`);
-  assert.equal(tap.skipped ?? 0, 0, `01-fuzz-500.tap.log has skipped=${String(tap.skipped)}`);
-  assert.equal(tap.todo ?? 0, 0, `01-fuzz-500.tap.log has todo=${String(tap.todo)}`);
+  assert(typeof fuzz.tests === "number" && fuzz.tests === tap.tests, `01-fuzz-500.json tests (${String(fuzz.tests)}) != TAP (${tap.tests})`);
+  assert(typeof fuzz.pass === "number" && fuzz.pass === tap.pass, `01-fuzz-500.json pass (${String(fuzz.pass)}) != TAP (${tap.pass})`);
+  assert(typeof fuzz.fail === "number" && fuzz.fail === 0, `01-fuzz-500.json fail must be 0, got ${String(fuzz.fail)}`);
+  assert(typeof fuzz.skipped === "number" && fuzz.skipped === 0, `01-fuzz-500.json skipped must be 0, got ${String(fuzz.skipped)}`);
+  assert(typeof fuzz.todo === "number" && fuzz.todo === 0, `01-fuzz-500.json todo must be 0, got ${String(fuzz.todo)}`);
   assert.equal(tap.skippedLines.length, 0, `01-fuzz-500.tap.log has skippedLines=${tap.skippedLines.length}`);
 
   const seenTitles = new Set<string>();
@@ -510,10 +520,38 @@ function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: strin
 
   const allowedSuiteSet = new Set<string>(P2_FUZZ_SUITES);
   const proofsBySuite = new Map<string, { numRuns: number; executedModelCommands: number }>();
-  const normalizedLines = tapText.replace(/\r\n/g, "\n").split("\n");
+  const normalizedLines = tapText.replace(/\r\n?/g, "\n").split("\n");
+  let inYaml = false;
+  let seenPlan = false;
+  let currentOkTitle: string | null = null;
   for (const line of normalizedLines) {
+    if (!inYaml && /^  ---\s*$/.test(line)) {
+      inYaml = true;
+      continue;
+    }
+    if (inYaml) {
+      assert(!line.includes("[FC_FUZZ_PROOF]"), `01-fuzz-500.tap.log [FC_FUZZ_PROOF] smuggled inside TAP YAML block`);
+      if (/^  \.\.\.\s*$/.test(line)) inYaml = false;
+      continue;
+    }
+    if (/^1\.\.\d+\s*$/.test(line)) {
+      seenPlan = true;
+      currentOkTitle = null;
+      continue;
+    }
+    if (/^# Subtest:/.test(line)) {
+      currentOkTitle = null;
+      continue;
+    }
+    const okMatch = /^ok\s+\d+\s+-\s+(.+)$/.exec(line);
+    if (okMatch) {
+      assert(!line.includes("[FC_FUZZ_PROOF]"), `01-fuzz-500.tap.log malformed [FC_FUZZ_PROOF] line: ${line.slice(0, 120)}`);
+      currentOkTitle = okMatch[1]!.trim();
+      continue;
+    }
     if (!line.includes("[FC_FUZZ_PROOF]")) continue;
-    const match = /^\s*#\s+\[FC_FUZZ_PROOF\]\s+(\{[^\n]*\})\s*$/.exec(line);
+    assert(!seenPlan, "01-fuzz-500.tap.log [FC_FUZZ_PROOF] must appear before TAP plan");
+    const match = /^# \[FC_FUZZ_PROOF\] (\{[^\n]*\})\s*$/.exec(line);
     assert(match, `01-fuzz-500.tap.log malformed [FC_FUZZ_PROOF] line: ${line.slice(0, 120)}`);
     let parsed: unknown;
     try {
@@ -524,6 +562,11 @@ function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: strin
     assert(isRecord(parsed), "01-fuzz-500.tap.log [FC_FUZZ_PROOF] payload must be a JSON object");
     const suite = typeof parsed.suite === "string" ? parsed.suite : "";
     assert(allowedSuiteSet.has(suite), `01-fuzz-500.tap.log [FC_FUZZ_PROOF] unknown suite "${suite}"`);
+    const suiteTests = P2_FUZZ_SUITE_REQUIRED_TESTS[suite as P2FuzzSuite];
+    assert(
+      currentOkTitle !== null && suiteTests.includes(currentOkTitle),
+      `01-fuzz-500.tap.log [FC_FUZZ_PROOF] for "${suite}" must follow that suite's TAP ok test (found after "${currentOkTitle ?? "none"}")`,
+    );
     assert(!proofsBySuite.has(suite), `01-fuzz-500.tap.log duplicate [FC_FUZZ_PROOF] for suite "${suite}"`);
     const numRuns = parsed.numRuns;
     const executedModelCommands = parsed.executedModelCommands;
@@ -550,6 +593,7 @@ function validateP2FuzzTapAndProof(fuzz: Record<string, unknown>, tapText: strin
     }
     proofsBySuite.set(suite, { numRuns, executedModelCommands });
   }
+  assert(!inYaml, "01-fuzz-500.tap.log contains unclosed TAP YAML block");
   assert(
     proofsBySuite.has(P2_FUZZ_PROOF_SUITE),
     `01-fuzz-500.tap.log missing required [FC_FUZZ_PROOF] for "${P2_FUZZ_PROOF_SUITE}"`,
@@ -563,8 +607,15 @@ function assertNoFormalConflictMarkers(body: string, label: string): void {
   }
 }
 
+function assertExactCleanDriftBody(content: string, label: string): void {
+  const cleanHits = [...content.matchAll(EXACT_DRIFT_CLEAN_RE)].length;
+  const sanyHits = [...content.matchAll(/SANY passed\./g)].length;
+  assert.equal(cleanHits, 1, `${label} missing exact Clean SANY passed. line`);
+  assert.equal(sanyHits, 1, `${label} expected 1 "SANY passed.", got ${sanyHits}`);
+}
+
 function splitFormalSubsections(body: string): { preamble: string; blocks: Array<{ heading: string; content: string }> } {
-  const headers = [...body.matchAll(/^===\s+([^\n]+?)\s+===\s*$/gm)];
+  const headers = [...body.matchAll(/^=== ([^\n]+?) ===\s*$/gm)];
   if (headers.length === 0) return { preamble: body, blocks: [] };
   const preamble = body.slice(0, headers[0]!.index!);
   const blocks: Array<{ heading: string; content: string }> = [];
@@ -585,8 +636,18 @@ function validateP2FormalBundleAndLog(formalDoc: Record<string, unknown>, formal
     assert(allowedModelSet.has(key), `06-formal-and-cloud-bundle.json unexpected formal model "${key}"`);
   }
 
-  const normalizedLog = formalLogText.replace(/\r\n/g, "\n");
-  const sectionHeaders = [...normalizedLog.matchAll(/^===\s+([^\s]+)\s+\(exit=([^)\s]+)\)\s+===\s*$/gm)];
+  const normalizedLog = formalLogText.replace(/\r\n?/g, "\n");
+  for (const rawLine of normalizedLog.split("\n")) {
+    if (!/^\s*={3,}/.test(rawLine)) continue;
+    const isTop = /^=== (?:check:formal-drift|formal:[a-z0-9-]+) \(exit=[^)\s]+\) ===$/.test(rawLine);
+    const isSub =
+      /^=== (?:[A-Za-z_]\w* Structural Drift & Syntax Check \([1-9]\d* covered files\)|Main Model \([^)]+\)|Mutants \([1-9]\d*\)) ===$/.test(
+        rawLine,
+      );
+    assert(isTop || isSub, `06-formal-tlc.log malformed or smuggled section header: ${rawLine.slice(0, 120)}`);
+  }
+
+  const sectionHeaders = [...normalizedLog.matchAll(/^=== ([^\s]+) \(exit=([^)\s]+)\) ===$/gm)];
   assert(sectionHeaders.length > 0, "06-formal-tlc.log missing section headers");
   assert.equal(
     normalizedLog.slice(0, sectionHeaders[0]!.index!).trim(),
@@ -616,13 +677,12 @@ function validateP2FormalBundleAndLog(formalDoc: Record<string, unknown>, formal
   const expectedModules = new Set(P2_FORMAL_MODELS.map((s) => P2_FORMAL_MODEL_SPECS[s].moduleName));
   const seenDriftModules = new Set<string>();
   for (const blk of driftSub.blocks) {
-    const m = /^([A-Za-z_]\w*)\s+Structural Drift & Syntax Check\s+\(\d+\s+covered files\)$/.exec(blk.heading);
+    const m = /^([A-Za-z_]\w*)\s+Structural Drift & Syntax Check\s+\(([1-9]\d*)\s+covered files\)$/.exec(blk.heading);
     assert(m, `06-formal-tlc.log check:formal-drift unexpected sub-header "${blk.heading}"`);
     const modName = m[1]!;
     assert(expectedModules.has(modName), `06-formal-tlc.log check:formal-drift unknown module "${modName}"`);
     assert(!seenDriftModules.has(modName), `06-formal-tlc.log check:formal-drift duplicate module "${modName}"`);
-    const modSanyHits = [...blk.content.matchAll(/SANY passed\./g)].length;
-    assert.equal(modSanyHits, 1, `06-formal-tlc.log check:formal-drift module "${modName}" expected 1 "SANY passed.", got ${modSanyHits}`);
+    assertExactCleanDriftBody(blk.content, `06-formal-tlc.log check:formal-drift module "${modName}"`);
     seenDriftModules.add(modName);
   }
   for (const modName of expectedModules) {
@@ -636,15 +696,14 @@ function validateP2FormalBundleAndLog(formalDoc: Record<string, unknown>, formal
     const expectedMutantNames = Object.keys(spec.mutantExpectations);
     const m = isRecord(models[slug]) ? models[slug] : null;
     assert(m, `06-formal-and-cloud-bundle.json missing formal model "${slug}"`);
-    assert.equal(Number(m.exitCode), 0, `formal model ${slug} exitCode must be 0`);
-    assert.equal(Number(m.mainCounterexamples), 0, `formal model ${slug} mainCounterexamples must be 0`);
-    assert(Number.isSafeInteger(Number(m.distinctStates)) && Number(m.distinctStates) > 0, `formal model ${slug} distinctStates must be > 0`);
-    assert.equal(
-      Number(m.mutantsExpected),
-      expectedMutantNames.length,
+    assert(typeof m.exitCode === "number" && m.exitCode === 0, `formal model ${slug} exitCode must be 0`);
+    assert(typeof m.mainCounterexamples === "number" && m.mainCounterexamples === 0, `formal model ${slug} mainCounterexamples must be 0`);
+    assert(typeof m.distinctStates === "number" && Number.isSafeInteger(m.distinctStates) && m.distinctStates > 0, `formal model ${slug} distinctStates must be > 0`);
+    assert(
+      typeof m.mutantsExpected === "number" && m.mutantsExpected === expectedMutantNames.length,
       `formal model ${slug} mutantsExpected (${String(m.mutantsExpected)}) != expected (${expectedMutantNames.length})`,
     );
-    assert.equal(Number(m.mutantsKilled), Number(m.mutantsExpected), `formal model ${slug} mutantsKilled must equal mutantsExpected`);
+    assert(typeof m.mutantsKilled === "number" && m.mutantsKilled === m.mutantsExpected, `formal model ${slug} mutantsKilled must equal mutantsExpected`);
 
     const sec = sections.get(`formal:${slug}`);
     assert(sec && sec.exitCode === 0, `06-formal-tlc.log missing formal:${slug} (exit=0) section`);
@@ -657,11 +716,11 @@ function validateP2FormalBundleAndLog(formalDoc: Record<string, unknown>, formal
     let sawMain = false;
     let sawMutants = false;
     for (const blk of sub.blocks) {
-      const driftM = /^([A-Za-z_]\w*)\s+Structural Drift & Syntax Check\s+\(\d+\s+covered files\)$/.exec(blk.heading);
+      const driftM = /^([A-Za-z_]\w*)\s+Structural Drift & Syntax Check\s+\(([1-9]\d*)\s+covered files\)$/.exec(blk.heading);
       if (driftM) {
         assert(!sawDrift, `06-formal-tlc.log formal:${slug} duplicate drift subsection`);
         assert.equal(driftM[1], spec.moduleName, `06-formal-tlc.log formal:${slug} drift module "${driftM[1]}" != expected "${spec.moduleName}"`);
-        assert.equal([...blk.content.matchAll(/SANY passed\./g)].length, 1, `06-formal-tlc.log formal:${slug} missing SANY passed.`);
+        assertExactCleanDriftBody(blk.content, `06-formal-tlc.log formal:${slug}`);
         assert(!/\[PASS\]/.test(blk.content), `06-formal-tlc.log formal:${slug} stray [PASS] in drift block`);
         sawDrift = true;
         continue;
@@ -670,35 +729,38 @@ function validateP2FormalBundleAndLog(formalDoc: Record<string, unknown>, formal
       if (mainM) {
         assert(!sawMain, `06-formal-tlc.log formal:${slug} duplicate Main Model subsection`);
         assert.equal(mainM[1], spec.mainCfgFilename, `06-formal-tlc.log formal:${slug} Main Model cfg "${mainM[1]}" != expected "${spec.mainCfgFilename}"`);
-        const passLines = [...blk.content.matchAll(/^\s*\[PASS\]\s+([^\n]+)$/gm)];
-        assert.equal(passLines.length, 1, `06-formal-tlc.log formal:${slug} Main Model expected 1 [PASS] line, got ${passLines.length}`);
-        const passMatch = /^All\s+(\d+)\s+invariants hold,\s+0 deadlocks\s+\[[^\]]*?([\d,]+)\s+distinct[^\]]*\]/.exec(passLines[0]![1]!);
+        const nonEmptyLines = blk.content.split("\n").map((l) => l.trim()).filter(Boolean);
+        assert.equal(nonEmptyLines.length, 1, `06-formal-tlc.log formal:${slug} Main Model expected 1 line, got ${nonEmptyLines.length}`);
+        const passLine = /^\[PASS\]\s+(.+)$/.exec(nonEmptyLines[0]!);
+        assert(passLine, `06-formal-tlc.log formal:${slug} Main Model missing [PASS] line`);
+        const passMatch = MAIN_PASS_LINE_RE.exec(passLine[1]!);
         assert(passMatch, `06-formal-tlc.log formal:${slug} missing main-model PASS line with distinct count`);
         const invCount = Number(passMatch[1]);
         assert(invCount >= spec.minMainInvariants, `06-formal-tlc.log formal:${slug} invariants (${invCount}) < ${spec.minMainInvariants}`);
-        const logDistinct = Number(passMatch[2]!.replace(/,/g, ""));
-        assert.equal(logDistinct, Number(m.distinctStates), `06-formal-tlc.log formal:${slug} distinctStates (${logDistinct}) != JSON (${String(m.distinctStates)})`);
+        const logDistinct = Number(passMatch[3]!.replace(/,/g, ""));
+        assert.equal(logDistinct, m.distinctStates, `06-formal-tlc.log formal:${slug} distinctStates (${logDistinct}) != JSON (${String(m.distinctStates)})`);
         sawMain = true;
         continue;
       }
-      const mutM = /^Mutants\s+\((\d+)\)$/.exec(blk.heading);
+      const mutM = /^Mutants\s+\(([1-9]\d*)\)$/.exec(blk.heading);
       if (mutM) {
         assert(!sawMutants, `06-formal-tlc.log formal:${slug} duplicate Mutants subsection`);
         assert.equal(Number(mutM[1]), expectedMutantNames.length, `06-formal-tlc.log formal:${slug} mutants header (${mutM[1]}) != expected (${expectedMutantNames.length})`);
-        const passLines = [...blk.content.matchAll(/^\s*\[PASS\]\s+([^\n]+)$/gm)];
+        const nonEmptyLines = blk.content.split("\n").filter((l) => l.trim().length > 0);
         const seenMutants = new Set<string>();
-        for (const pl of passLines) {
-          const mm = /^([A-Za-z0-9_]+):\s+caught\s+\(([^)]+)\)(?:\s+\[[^\]]*\])?\s*$/.exec(pl[1]!);
-          assert(mm, `06-formal-tlc.log formal:${slug} malformed mutant PASS line: ${pl[1]}`);
+        for (const rawMutLine of nonEmptyLines) {
+          const mm = MUTANT_PASS_LINE_RE.exec(rawMutLine);
+          assert(mm, `06-formal-tlc.log formal:${slug} malformed mutant PASS line: ${rawMutLine.trim()}`);
           const mutName = mm[1]!;
           const allowedInvs = spec.mutantExpectations[mutName];
           assert(allowedInvs, `06-formal-tlc.log formal:${slug} unexpected mutant "${mutName}"`);
           assert(!seenMutants.has(mutName), `06-formal-tlc.log formal:${slug} duplicate mutant "${mutName}"`);
-          const caughtInvs = mm[2]!.split(",").map((x) => x.trim()).filter(Boolean);
-          assert(caughtInvs.length > 0 && caughtInvs.every((inv) => allowedInvs.includes(inv)), `06-formal-tlc.log formal:${slug} mutant "${mutName}" caught unexpected invariant(s): ${mm[2]}`);
+          const caughtInvs = mm[2]!.split(",").map((x) => x.trim());
+          assert.equal(new Set(caughtInvs).size, caughtInvs.length, `06-formal-tlc.log formal:${slug} mutant "${mutName}" duplicate caught invariants`);
+          assert(caughtInvs.every((inv) => allowedInvs.includes(inv)), `06-formal-tlc.log formal:${slug} mutant "${mutName}" caught unexpected invariant(s): ${mm[2]}`);
           seenMutants.add(mutName);
         }
-        assert.equal(seenMutants.size, Number(m.mutantsKilled), `06-formal-tlc.log formal:${slug} caught mutants (${seenMutants.size}) != JSON (${String(m.mutantsKilled)})`);
+        assert.equal(seenMutants.size, m.mutantsKilled, `06-formal-tlc.log formal:${slug} caught mutants (${seenMutants.size}) != JSON (${String(m.mutantsKilled)})`);
         for (const reqMut of expectedMutantNames) {
           assert(seenMutants.has(reqMut), `06-formal-tlc.log formal:${slug} missing expected mutant "${reqMut}"`);
         }

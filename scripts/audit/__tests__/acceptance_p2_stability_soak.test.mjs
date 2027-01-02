@@ -182,13 +182,24 @@ function buildSyntheticP2Bundle(runDir) {
   };
   const fuzzTap = [
     "TAP version 13",
-    ...allFuzzTestTitles.map((title, i) => `ok ${i + 1} - ${title}`),
-    `# [FC_FUZZ_PROOF] ${JSON.stringify({
-      suite: "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts",
-      numRuns: 500,
-      stepsPerRun: 25,
-      executedModelCommands: 12500,
-    })}`,
+    ...allFuzzTestTitles.flatMap((title, i) => [
+      `# Subtest: ${title}`,
+      `ok ${i + 1} - ${title}`,
+      "  ---",
+      "  duration_ms: 1.0",
+      "  type: 'test'",
+      "  ...",
+      ...(title === P2_FUZZ_SUITE_REQUIRED_TESTS["packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts"][0]
+        ? [
+            `# [FC_FUZZ_PROOF] ${JSON.stringify({
+              suite: "packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts",
+              numRuns: 500,
+              stepsPerRun: 25,
+              executedModelCommands: 12500,
+            })}`,
+          ]
+        : []),
+    ]),
     `1..${allFuzzTestTitles.length}`,
     `# tests ${allFuzzTestTitles.length}`,
     `# pass ${allFuzzTestTitles.length}`,
@@ -933,14 +944,14 @@ test("BP16-15 (#381): validator enforces [FC_FUZZ_PROOF], 5 named TAP suites, an
       [
         "FC_FUZZ_PROOF numRuns=60 (< 500)",
         {
-          "01-fuzz-500.tap.log": `${b.fuzzTap.replace(/^.*\[FC_FUZZ_PROOF\].*\n?/gm, "")}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":60,"stepsPerRun":25,"executedModelCommands":1500}\n`,
+          "01-fuzz-500.tap.log": b.fuzzTap.replace('"numRuns":500,"stepsPerRun":25,"executedModelCommands":12500', '"numRuns":60,"stepsPerRun":25,"executedModelCommands":1500'),
         },
         /FC_FUZZ_PROOF/,
       ],
       [
         "FC_FUZZ_PROOF executedModelCommands=4999 (< 5000)",
         {
-          "01-fuzz-500.tap.log": `${b.fuzzTap.replace(/^.*\[FC_FUZZ_PROOF\].*\n?/gm, "")}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"stepsPerRun":25,"executedModelCommands":4999}\n`,
+          "01-fuzz-500.tap.log": b.fuzzTap.replace('"numRuns":500,"stepsPerRun":25,"executedModelCommands":12500', '"numRuns":500,"stepsPerRun":25,"executedModelCommands":4999'),
         },
         /FC_FUZZ_PROOF/,
       ],
@@ -997,9 +1008,137 @@ test("BP16-15 (#381): validator enforces [FC_FUZZ_PROOF], 5 named TAP suites, an
       [
         "duplicate conflicting [FC_FUZZ_PROOF] lines",
         {
-          "01-fuzz-500.tap.log": `${b.fuzzTap}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"stepsPerRun":25,"executedModelCommands":12500}\n`,
+          "01-fuzz-500.tap.log": b.fuzzTap.replace(
+            /(# \[FC_FUZZ_PROOF\] [^\n]+\n)/,
+            "$1$1",
+          ),
         },
         /duplicate \[FC_FUZZ_PROOF\]/,
+      ],
+      [
+        "YAML-smuggled [FC_FUZZ_PROOF] rejected (A1-F1)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap
+            .replace(/^# \[FC_FUZZ_PROOF\][^\n]*\n/m, "")
+            .replace(
+              "  type: 'test'\n  ...",
+              '  type: \'test\'\n  # [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"stepsPerRun":25,"executedModelCommands":12500}\n  ...',
+            ),
+        },
+        /smuggled inside TAP YAML/,
+      ],
+      [
+        "detached [FC_FUZZ_PROOF] after plan rejected (A1-F1)",
+        {
+          "01-fuzz-500.tap.log": `${b.fuzzTap.replace(/^# \[FC_FUZZ_PROOF\][^\n]*\n/m, "")}# [FC_FUZZ_PROOF] {"suite":"packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts","numRuns":500,"stepsPerRun":25,"executedModelCommands":12500}\n`,
+        },
+        /must appear before TAP plan/,
+      ],
+      [
+        "indented subtest [FC_FUZZ_PROOF] rejected (A1-F1)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace(/^# \[FC_FUZZ_PROOF\]/m, "    # [FC_FUZZ_PROOF]"),
+        },
+        /malformed \[FC_FUZZ_PROOF\]/,
+      ],
+      [
+        "unnumbered subtest not ok rejected (A1-F2)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("TAP version 13\n", "TAP version 13\n    not ok - hidden fail\n"),
+        },
+        /notOkCount=1/,
+      ],
+      [
+        "lowercase skip and bare CR skip rejected (A1-F3)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("TAP version 13\n", "TAP version 13\n    ok 1 - sub # skip\n"),
+        },
+        /skippedLines=1/,
+      ],
+      [
+        "subtest 1..0 # SKIP plan rejected (A1-F3)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("TAP version 13\n", "TAP version 13\n    1..0 # SKIP all\n"),
+        },
+        /skippedLines=1/,
+      ],
+      [
+        "bare CR # SKIP rejected (A1-F3)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace(/^(ok 1 - [^\n]+)/m, "$1\r# SKIP"),
+        },
+        /skippedLines=1|missing required TAP ok test/,
+      ],
+      [
+        "omitted # fail summary line rejected (A1-F4)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("# fail 0\n", ""),
+        },
+        /has fail=null/,
+      ],
+      [
+        "annotated # fail 3 # ignored rejected (A1-F4)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("# fail 0", "# fail 3 # ignored"),
+        },
+        /malformed TAP summary line/,
+      ],
+      [
+        "duplicate # fail 0 summary line rejected (A1-F4)",
+        {
+          "01-fuzz-500.tap.log": b.fuzzTap.replace("# fail 0", "# fail 0\n# fail 0"),
+        },
+        /duplicate TAP summary blocks/,
+      ],
+      [
+        "drift 0 covered files or non-clean SANY line rejected (A2-F1)",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            /=== DispatchReship Structural Drift & Syntax Check \(10 covered files\) ===\nClean:[^\n]+/,
+            "=== DispatchReship Structural Drift & Syntax Check (0 covered files) ===\nDRIFT FAILED: only SANY passed.",
+          ),
+        },
+        /malformed or smuggled section header|exact Clean SANY/,
+      ],
+      [
+        "null exitCode in formalModels JSON rejected (A2-F2)",
+        {
+          "06-formal-and-cloud-bundle.json": JSON.stringify({
+            ...b.formalBundleJson,
+            formalModels: {
+              ...b.formalBundleJson.formalModels,
+              "dispatch-reship": { ...b.formalBundleJson.formalModels["dispatch-reship"], exitCode: null },
+            },
+          }),
+        },
+        /exitCode must be 0/,
+      ],
+      [
+        "mid-line [WARN] and real TLC error strings rejected (A2-F3)",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "Clean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed.",
+            "Clean: covered files present, sidecar/barrel AST boundary intact, config/SKILL parity ok, and SANY passed. [WARN] --allow-drift",
+          ),
+        },
+        /conflicting failure\/warning marker/,
+      ],
+      [
+        "forged mutant stats [0 distinct] and extra [SKIP] line rejected (A2-F4)",
+        {
+          "06-formal-tlc.log": b.formalLog.replace(
+            "  [PASS] drop_photo_review_cas: caught (SingleFinalDecisionPerReview) [100 distinct, 00s]",
+            "  [PASS] drop_photo_review_cas: caught (SingleFinalDecisionPerReview) [0 distinct, 00s]",
+          ),
+        },
+        /malformed mutant PASS line/,
+      ],
+      [
+        "indented/trailing smuggled section header rejected (A2-F5)",
+        {
+          "06-formal-tlc.log": `${b.formalLog}\n  === formal:dispatch-reship (exit=1) ===\n`,
+        },
+        /malformed or smuggled section header/,
       ],
       [
         "smuggled [FC_FUZZ_PROOF] inside TAP ok test title",
@@ -1014,7 +1153,7 @@ test("BP16-15 (#381): validator enforces [FC_FUZZ_PROOF], 5 named TAP suites, an
       [
         "single suite replaced by padded dummy ok test (missing workstation suite)",
         {
-          "01-fuzz-500.tap.log": b.fuzzTap.replace(
+          "01-fuzz-500.tap.log": b.fuzzTap.replaceAll(
             P2_FUZZ_SUITE_REQUIRED_TESTS["packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts"][2],
             "Fake padded test title",
           ),

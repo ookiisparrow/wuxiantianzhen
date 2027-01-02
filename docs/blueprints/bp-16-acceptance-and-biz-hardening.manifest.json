@@ -422,9 +422,12 @@
       "id": "BP16-15",
       "title": "#381 P2 500 轮模糊测试实跑绑定、5 套件 TAP 校验与 6 套 TLC 防调包",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 407,
+      "netProdLines": 406,
+      "cloudBundleBytes": 981472,
       "dependsOn": [
         "BP16-09",
         "BP16-14"
