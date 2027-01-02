@@ -1,31 +1,31 @@
 {
   "schemaVersion": 1,
   "scenarioId": "P1-04-return-resale",
-  "runId": "p104-ms-02",
+  "runId": "p1-04-return-resale-1798916689210",
   "runnerVersion": "v2.2-receipt",
   "outcome": "passed",
   "failureClass": null,
   "firstBreakpoint": null,
   "lastPassedStep": "10　第14天银行批次核销、双织女清零与账本审计",
-  "recordedAtUtc": "2027-01-01T16:57:59.686Z",
-  "recordedAtCst": "2027-01-02 00:57:59.686",
-  "gitHead": "f1c0a53199c8a24ebab495c98adfa27d0a6e24b3",
-  "shortCommit": "f1c0a531",
+  "recordedAtUtc": "2027-01-02T19:11:31.568Z",
+  "recordedAtCst": "2027-01-03 03:11:31.568",
+  "gitHead": "fd23df1d3c14796e3093f2e9edfd17771cf06fcd",
+  "shortCommit": "fd23df1d",
   "watchedWorktreeClean": true,
-  "watchedTreeHash": "4a4eca8396e9d94ab6f61bde6e3405ef7d485dd557eff4ca21d80ff20aca5c9d",
+  "watchedTreeHash": "715360c2232f8670d3b5b14f3fe2dd55a024a0888ccd1cdd48a7c39dc29d8967",
   "packageTreeHashes": {
-    "packages/shared/src": "565d10671fb44f64f6284cf666319347147cd2318ef855e524dc50b8ba87d48f",
-    "packages/cloud/src": "58676375958846634cf446a8feb731eb441c37913a89aeda675ffdcb107e3e89",
+    "packages/shared/src": "d698f6b764e62331510f8c02ba1dd197ddc0b63b502b6bc63292c70fcec155a9",
+    "packages/cloud/src": "70fe7779b2d5afe56f1721a74097ce4c7213b8912d56146f0738f5e2bbe71150",
     "packages/workstation/src": "1c25a5b86f8c5357ada3449b056cea9a03d8d51a94c7a4e23e77d5509d149ffe",
     "packages/admin/src": "161c9e1e5ec3ebac8596fb49d4f3a0b7f89e6f558800f72c33a329da5160b42b",
-    "packages/mp-weaver": "ca714c46d409a3d7be7583e7af12ce5bdcd6b74db81146452a940577d2e862fd"
+    "packages/mp-weaver": "044cc1b5b8b3984b80be4302125e4d76c7046112a205383ea8152ffb1bff92b3"
   },
-  "validatorDigest": "26e82eb5194669f14e3ac2bafa997a7ef5300f0da885c5146f6fd94c3b3a2e7c",
+  "validatorDigest": "01d1df7b9e82bb0ca8dc07d63c0f7f55b00b940057718646cc57ec1f33edc7cb",
   "orderRef": {
-    "externalOrderId": "6926124088146022875",
-    "orderId": "ord_0myd2n02z1467d9ae4e",
-    "packageId": "pkg_0myd2n02z1170770aa5",
-    "settlementBatchId": "batch_20270115"
+    "externalOrderId": "6926124089166894056",
+    "orderId": "ord_0myerf3vq1446af7573",
+    "packageId": "pkg_0myerf3vq59d4e8d5ff",
+    "settlementBatchId": "batch_20270117"
   },
   "steps": [
     {
@@ -137,169 +137,169 @@
   ],
   "evidenceDigests": {
     "00-doctor.json": {
-      "sha256": "2689f271089ae2fbeb55f058eeaeb63fde7f116ce947603e709b3e50a1f60fb5",
-      "bytes": 345
+      "sha256": "aaeb3113e3118ce46e496eaf06c7850f868af1df56a956cb5c3a3c756ee1e110",
+      "bytes": 368
     },
     "01-doudian-order.png": {
-      "sha256": "17b92f61b2624ad66276feb718e84fcafe2a11b1ff970ade537041e508a813c0",
-      "bytes": 21604
+      "sha256": "522018b937634c0ade5c347afc731cadfd2c26e88044772578666621b21a4fc5",
+      "bytes": 21784
     },
     "02a-admin-online.png": {
-      "sha256": "d8627296cd5d9eb42adc37da115d1d61f4bff64a9b8781639371798ba5b20a88",
-      "bytes": 133998
+      "sha256": "6d75f0fa04af0bc6564fdc419ec7f2a61acc1617943b9788d226ff8cda9aeb42",
+      "bytes": 135130
     },
     "02b-step01-synced-control.png": {
-      "sha256": "2dd2f95c756106c1abe02b899f23da170563d960c44b96924c262adab7992711",
-      "bytes": 142622
+      "sha256": "9a4f44756f0901987b00538d4383589b545ad8c645bdfc6b5c1332f96c87035f",
+      "bytes": 142923
     },
     "02c-step01-synced-return.png": {
-      "sha256": "8262a57c47bdc2355a00cfbf7623ff1c7f6311dbf67d763e2374ba9fa433a35a",
-      "bytes": 142733
+      "sha256": "47999546c44aeb27fb62b9aa6b49e9f63438bb134b75c7fe6c0ef8df557c80ca",
+      "bytes": 142741
     },
     "03-step01-accepted.jpg": {
-      "sha256": "f777028b2e0f7477968929703038b29750c5bb84ddf8d8ff530555ac4826d920",
-      "bytes": 38562
+      "sha256": "9e45be4564524cfda3163491338ef9737f2f914853e43530f5ceacdfac0ac4af",
+      "bytes": 38364
     },
     "08a-step03-reviewer-card.jpg": {
-      "sha256": "ed4b93b9198946da22c886a119d737dd2cdbbb144f7b1c84c293b0e8de6e487f",
-      "bytes": 49851
+      "sha256": "9d1a127ca7cbbc2be60c2576de0ed0d894c846a815cd7f0e5b7131df64aa441c",
+      "bytes": 49430
     },
     "08b-step03-preview-front.jpg": {
-      "sha256": "9648f29a92822423bae3ef37ace0bb6d9a6b1edf88a29e434fe0142a6d3ca37e",
-      "bytes": 10191
+      "sha256": "840acf97dafc0cf2061d9d3041d7cf41fbc804727cbad3f5998dbebb4881a74a",
+      "bytes": 10113
     },
     "08c-step03-preview-side.jpg": {
-      "sha256": "8af61fd63b69eb417b6ed9b8aec3b1d942ed8be585daf7055cf76bee9c25e00b",
-      "bytes": 10234
+      "sha256": "31154593427953359f60755273dac1d40308d62fb2f67bab5d3b013b68894b70",
+      "bytes": 10204
     },
     "08c2-step03-preview-closed.jpg": {
-      "sha256": "c31d44f247a3a9cf6e570a0badf29262c6e806e2891810cfb4ecd3736de26654",
-      "bytes": 49835
+      "sha256": "8c1bdbb8da2bce823fa7c1706e52fd76f7b1ce1303a3e5770c4c31dd98e077d2",
+      "bytes": 49432
     },
     "08e-step03-reviewer-exit-modal.jpg": {
-      "sha256": "18fae2dd01fc1d41bcde32545b14d7139c38bbc146615238abea3c5efd418c1c",
-      "bytes": 31224
+      "sha256": "27ca8de9f821130db0eaee18396f4bc119cbbbdb99187d007c32361d075c39bf",
+      "bytes": 31099
     },
     "11-step04-admin-ready-to-ship.png": {
-      "sha256": "4d5d559ada89a669de55ca60dbb483aca4ef846833c7dffd55acd062a618c034",
-      "bytes": 130875
+      "sha256": "2fbe50ac206ae2fef5f4016b247545796dbd305c2a07c47d58efcbdc569af3e4",
+      "bytes": 133841
     },
     "12-step04-admin-dispatched.png": {
-      "sha256": "317825e7ec7a41b5ec1dbe2d044c074fb3918e6b24fc3207383951910f4a6bc7",
-      "bytes": 154131
+      "sha256": "fecd22af4c5e29d363002074d34f636ca91626c0a3c09b936b9501afe1d5420f",
+      "bytes": 154884
     },
     "13-step05-waybill-verified.jpg": {
-      "sha256": "bf6fcaf129c6aafbd094b85e9bab824ac1cf5c997b7b2ff8d14c9a90898e066d",
-      "bytes": 48407
+      "sha256": "cdc98eaed3437533ef99a84089ae96f04c3d1195a20700eefecfec91822414a9",
+      "bytes": 46076
     },
     "13b-step05-pickup-reconciled.png": {
-      "sha256": "80ddd9f85b41933577d7de8ab26d9d454a491a9e5241bcdefec6b4ea6cf8dd44",
-      "bytes": 138803
+      "sha256": "141bfa0423f8629bc6001e0cb91a7f80bd614166268f9f8f5ffda7d8b8388ee7",
+      "bytes": 139126
     },
     "14a-step06-admin-signed.png": {
-      "sha256": "dcc2dbaee3cdfc659d9330d477c65ce438f8a20480a76fae0546d3a65ebffba3",
-      "bytes": 137577
+      "sha256": "0f943795442b65b7cb46c5d5abcb09e17e39178dd540369d00308840ba41ab6f",
+      "bytes": 137945
     },
     "14b-step06-mp-card-bound.jpg": {
-      "sha256": "0b4c952e97dfb1642066409b141345f4a5d285f729e7ecb0c8385b75c05eee23",
-      "bytes": 54791
+      "sha256": "d56a344b167835a14da13ed7c41881fc5d2b8ecfee191bb150840b1ef421d2c0",
+      "bytes": 54356
     },
     "15a-step07-admin-return-track.png": {
-      "sha256": "60eb57dd0a10f8c7514dcf08ec1a46c3f43a3ca18c3872fa69234653892d0559",
-      "bytes": 106714
+      "sha256": "78cc0fec6d414aa8103520036909ecbe7afcce2433543a4c614bb94732158745",
+      "bytes": 107597
     },
     "15b-step08-admin-return-station.png": {
-      "sha256": "c81c60659e21f455cec80feb225c8b9103c384d55a9177d4dcc9ad5c31b0ae41",
-      "bytes": 100160
+      "sha256": "e3c8c3b63bb4276e037f0a34acc90aad7a6145d0b6626e0fc320fa21b952021a",
+      "bytes": 98509
     },
     "16a-step08-mp-advance-14.jpg": {
-      "sha256": "15b6e9b1d31511dff16167753f57f6f234896cc9643ef85815cf16ce9c88d95c",
-      "bytes": 55238
+      "sha256": "819c572f4293338e6acec96cc4296479ab90a4e31e5a1d4697e84e221f5566fa",
+      "bytes": 54839
     },
     "17a-step09-resale-order-synced.png": {
-      "sha256": "0cded2c073e7bd59e3cbf3cad3fe994cc5659fb405ec8f29abe719e140138d94",
-      "bytes": 151684
+      "sha256": "15840a05a5487e7f8866767cc698e8e0aa8550c48de3117d896eb4ef520503a6",
+      "bytes": 151878
     },
     "17b-step09-mp-resale-28.jpg": {
-      "sha256": "c261e2fd206fa7205497b61c3c10fe886960ed427aca11749bb033cf7a12b86a",
-      "bytes": 55948
+      "sha256": "2f89b8bc6c5b784612f00ef25f4bf640547898b971542f9072a0fcec5db6a67f",
+      "bytes": 55506
     },
     "17c-step09-admin-resale-settled.png": {
-      "sha256": "d1a58f64087e169e327a56228484d3aeb91449b688458ee344163218c71575ef",
-      "bytes": 82154
+      "sha256": "82944df8dc82cb3349c67a29461e5d617d49ce09198eb8f8498a24f47cfa6e25",
+      "bytes": 82461
     },
     "18-step10-admin-settle-modal.png": {
-      "sha256": "73864a0154f118dc8c0814841e9f7e83d86f6f03c142e6a4edc455653fb05af7",
-      "bytes": 137635
+      "sha256": "a508e4ab67dc4a9b9967bafc098f71f9b1b0bfc13c9585fee55f2dc365fce9e4",
+      "bytes": 141606
     },
     "19-step10-admin-settled.png": {
-      "sha256": "aebc78fdecba048c3f19ac61da1efc426b460d4d49a5927f85f97676eb9d441f",
-      "bytes": 101982
+      "sha256": "fd7e627b70f703336932cf6bcf2f41520df1196292f93cf8d4f2ebd45e67c4dd",
+      "bytes": 101994
     },
     "20-step10-mp-paid-zero.jpg": {
-      "sha256": "bb8878ea80b4c32abeede7e58138e61b6ec07cfc4a68562a8ac217e44868a8ac",
-      "bytes": 54393
+      "sha256": "255868d82c3013ccf6b7e074687f4165c1e152364ca6df40d9654a8b4cbd2ee0",
+      "bytes": 53969
     },
     "bank-payout-redacted.csv": {
-      "sha256": "88b8b6c512759faaaa7efae30bee49c1894778f8257a56a3c86d7e0896b4e561",
+      "sha256": "c8bcc634b795de3936a5b6fa8efbec181dda9ed4b419bff00308eafd75914f95",
       "bytes": 475
     },
     "bank-receipt-controls.json": {
-      "sha256": "7bb5bb4e8864c1974cdfbed850007ad65601ab4109c5b10d85d0a951bc6c9798",
+      "sha256": "7bd4fffa8569c9cde20566283159cac7327f8f6acd96fcd06103b6b1f7f708b3",
       "bytes": 1279
     },
     "bank-return-receipt-redacted.json": {
-      "sha256": "914907276171ff0b0f707fcda5096c97494ad9c87d69a6637a78c8e29979a711",
+      "sha256": "f28419b2aa1bfd25c947d89d770d0a50fd040efbb514e948ff5e9a1297c7d922",
       "bytes": 909
     },
     "cloud.log": {
-      "sha256": "374074e3f60e20ed46b95c329e94f64ce28523d1435153f617859bc03f43723e",
-      "bytes": 467
+      "sha256": "4d2bc878c83d17e69144b44282150029c9fbf7e4a2f6f66961557421d3129d81",
+      "bytes": 490
     },
     "db-snapshot-final.json": {
-      "sha256": "1e1d84a33e2f83c8057377b0093e7af5721d497f9b96f5f2ac1c0422c5ad58ec",
-      "bytes": 145704
+      "sha256": "f2b40f324f85a622766108fe4c614336d121b6186f3816076cc2a389cc5b6ecc",
+      "bytes": 143165
     },
     "db-snapshot-step06-unsign-control.json": {
-      "sha256": "407428559efbd775b89239d67286ebee6826fbd3037b248e30970f0721e68c94",
-      "bytes": 104843
+      "sha256": "9e46b1694c598176d0568c7aafe9fba0641360f4573b44aa8a3d01de5ca6aa01",
+      "bytes": 105020
     },
     "db-snapshot-step07-signed-return-pending.json": {
-      "sha256": "406b3d14fa75a0da28fa3e7ec0224657444babae458448e6ac9a655e2f248cf1",
-      "bytes": 125839
+      "sha256": "617f85a6ac22aad6fc75a5342af68ea816095c7d2c97a8409baa7848a329d334",
+      "bytes": 126016
     },
     "db-snapshot-step08-return-at-station.json": {
-      "sha256": "9aba9040a979f554ffaa9c343ac0f4ad148312081e365c6b1dcad9700005dac8",
-      "bytes": 131391
+      "sha256": "d8c6d94c36cc318a008bf977a0895742463e7f8989e76cf96b21ce7a808c481e",
+      "bytes": 128717
     },
     "mp-console.log": {
-      "sha256": "e25e47e0660f600eeb08999a7dcc60a10ac9d348dadd266f39dee5c0e04e7bf5",
-      "bytes": 252
+      "sha256": "d0a0d7e982c118d629d78aab1cec9125253ab884c1e93d6f5d7e82d9f7e5a71d",
+      "bytes": 298
     },
     "twin-chaos-state-final.json": {
-      "sha256": "b56697ac29fdbecfe919038e6a4472965c4f93b74b718b5aa095b092742da9b7",
+      "sha256": "bfd6d01a00d54fc1ef2432b03fc8139b4f5ba7025f29d1c9ff1dc1be837920a6",
       "bytes": 34426
     },
     "twin.log": {
-      "sha256": "d3c17c41dccc1682881df3730e1d8a758117ea600c4ef09cf42fb144adedd4b3",
-      "bytes": 56
+      "sha256": "d2e3d204c522d5e24f3b198f698a2f098f52f3e59a53d69922e30b26ddd41acf",
+      "bytes": 57
     },
     "webhook-alerts.json": {
-      "sha256": "56286b3a6b71c8a4af2f00e9c58f04d9339e02a7b351cb42922a1eb39a2e81e2",
-      "bytes": 13413
+      "sha256": "e138fed1857e7fd2f6e4214227608fd384f0e736612a6a9b82a5ead73c902c9d",
+      "bytes": 12601
     },
     "workstation.log": {
-      "sha256": "d8d9e008ae943448d4d16db02a705f403533de69dfae8579880c27da961fd3ce",
-      "bytes": 135
+      "sha256": "85c40b7a10e3fccc6e6d4058044c9a045639fce266b2fb3b755b636daa7fca0f",
+      "bytes": 131
     }
   },
   "redactionAudit": {
     "scannedFiles": 15,
     "piiLeakCount": 0,
     "allowedOrderIds": [
-      "6926124088146022875",
-      "6926124088146023189",
-      "6926124088146023494"
+      "6926124089166894056",
+      "6926124089166894361",
+      "6926124089166894675"
     ]
   },
   "validatorProof": {
@@ -322,10 +322,10 @@
     ],
     "bankNegativeControlsRejected": 5,
     "consoleProbesVerified": [
-      "[P104_CONSOLE_PROBE_STEP03_p104-ms-02]",
-      "[P104_CONSOLE_PROBE_END_p104-ms-02]"
+      "[P104_CONSOLE_PROBE_STEP03_p1-04-return-resale-1798916689210]",
+      "[P104_CONSOLE_PROBE_END_p1-04-return-resale-1798916689210]"
     ]
   },
   "receiptKind": "milestone",
-  "receiptDigest": "87e6df3748aa7cd2647f937e0fb03414f57de47aee4361475ccda2754fc02038"
+  "receiptDigest": "c591e8f53c3782592a1bba3608477629ce3e75a473c57a85215262bfdee37a2b"
 }
