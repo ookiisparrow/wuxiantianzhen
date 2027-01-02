@@ -830,6 +830,12 @@ export function validateP2StabilitySoakArtifacts(params: {
 
   const wal = readJsonObject(reqFiles.walJson);
   assert.equal(wal.sigkillSignal, "SIGKILL", "04-wal-crash-recovery.json sigkillSignal must be SIGKILL");
+  const walTaskId = typeof wal.taskId === "string" ? wal.taskId.trim() : "";
+  assert(walTaskId.length > 0, "04-wal-crash-recovery.json missing persistent taskId");
+  assert(wal.preCrashQueueStatus === "queued" || wal.preCrashQueueStatus === "running", `invalid preCrashQueueStatus: ${String(wal.preCrashQueueStatus)}`);
+  assert.equal(wal.postRestartQueueStatus, "queued", "04-wal-crash-recovery.json postRestartQueueStatus must be queued");
+  assert.equal(wal.postRestartRequiresReconcileBeforeRetry, true, "04-wal-crash-recovery.json postRestartRequiresReconcileBeforeRetry must be true");
+  assert.equal(wal.postReconcileQueueStatus, "succeeded", "04-wal-crash-recovery.json postReconcileQueueStatus must be succeeded");
   assert.equal(Number(wal.pendingWalBeforeRecovery), 1, "04-wal-crash-recovery.json pendingWalBeforeRecovery must be 1");
   assert(wal.walStatusAtCrash === "submitting" || wal.walStatusAtCrash === "pending_waybill_upload", `invalid walStatusAtCrash: ${String(wal.walStatusAtCrash)}`);
   const cycles = Number(wal.patrolCyclesToConverge);
@@ -838,6 +844,9 @@ export function validateP2StabilitySoakArtifacts(params: {
   assert(virtualMs > 0 && virtualMs <= 600_000, `virtualRecoveryMs must be <= 600000ms, got ${String(wal.virtualRecoveryMs)}`);
   assert.equal(Number(wal.pendingWalAfterRecovery), 0, "pendingWalAfterRecovery must be 0");
   assert.equal(Number(wal.stuckDispatchingTasks), 0, "stuckDispatchingTasks must be 0");
+  assert(Number.isSafeInteger(wal.duplicateCallbackReplays) && Number(wal.duplicateCallbackReplays) >= 1, `duplicateCallbackReplays must be integer >= 1, got ${String(wal.duplicateCallbackReplays)}`);
+  const totalPayoutFen = wal.totalPayoutAmountFen;
+  assert(typeof totalPayoutFen === "number" && Number.isSafeInteger(totalPayoutFen) && totalPayoutFen > 0, `totalPayoutAmountFen must be positive safe integer, got ${String(totalPayoutFen)}`);
   const bookedTrack = String(wal.recoveredTrackingNo ?? "").trim();
   assert(bookedTrack.length > 0, "04-wal-crash-recovery.json missing recoveredTrackingNo");
 
@@ -847,6 +856,15 @@ export function validateP2StabilitySoakArtifacts(params: {
   const dupBr = isRecord(branches.dupCallbackBranch) ? branches.dupCallbackBranch : null;
   const concBr = isRecord(branches.concurrentSettleBranch) ? branches.concurrentSettleBranch : null;
   assert(walBr && dupBr && concBr, "summary.json branches must include walCrashBranch, dupCallbackBranch, concurrentSettleBranch");
+  const branchEntries = [["walCrashBranch", walBr], ["dupCallbackBranch", dupBr], ["concurrentSettleBranch", concBr]] as const;
+  for (const field of ["externalOrderId", "orderId", "packageId", "fulfillWeaverId", "reviewId", "bagCode", "trackingNo"] as const) {
+    const vals = branchEntries.map(([lbl, br]) => {
+      const v = typeof br[field] === "string" ? br[field].trim() : "";
+      assert(v.length > 0, `summary.json ${lbl}.${field} must be non-empty`);
+      return v;
+    });
+    assert.equal(new Set(vals).size, 3, `summary.json branch ${field} values must be pairwise distinct`);
+  }
 
   const preSnap = readJsonObject(reqFiles.preWalSnap) as unknown as PersistedDbSnapshot;
   const prePkg = (preSnap.collections.orderPackages ?? []).find((p) => p._id === walBr.packageId);
@@ -857,12 +875,17 @@ export function validateP2StabilitySoakArtifacts(params: {
   const twinChaos = readJsonObject(reqFiles.twinChaos);
   const posts = Array.isArray(twinChaos.submittedOnlinePosts) ? twinChaos.submittedOnlinePosts.filter(isRecord) : [];
   assert.equal(posts.length, 3, `twin-chaos-state-final.json expected 3 submittedOnlinePosts, got ${posts.length}`);
-  for (const [label, br] of [["walCrashBranch", walBr], ["dupCallbackBranch", dupBr], ["concurrentSettleBranch", concBr]] as const) {
+  const cancelledTracks = new Set((Array.isArray(twinChaos.cancelledTrackingNos) ? twinChaos.cancelledTrackingNos : []).map(String));
+  const kdBookings = Array.isArray(twinChaos.kuaidi100Bookings) ? twinChaos.kuaidi100Bookings.filter(isRecord) : [];
+  for (const [label, br] of branchEntries) {
     const extId = String(br.externalOrderId ?? "");
     const trk = String(br.trackingNo ?? "");
     const hits = posts.filter((p) => Array.isArray(p.orderIds) && p.orderIds.map(String).includes(extId));
     assert.equal(hits.length, 1, `twin-chaos-state-final.json expected 1 unique booking for ${label}, got ${hits.length}`);
     assert.deepEqual(Array.isArray(hits[0]?.trackingNos) ? hits[0]!.trackingNos.map(String) : [], [trk], `${label} trackingNo mismatch in twin`);
+    assert(!cancelledTracks.has(trk), `twin-chaos-state-final.json ${label} trackingNo ${trk} must not be cancelled`);
+    const badKd = kdBookings.find((k) => (String(k.trackingNo ?? "") === trk || String(k.externalOrderId ?? "") === extId) && (k.cancelled === true || k.status === "cancelled" || k.status === "canceled"));
+    assert(!badKd, `twin-chaos-state-final.json kuaidi100Bookings for ${label} must not be cancelled`);
   }
   assert.equal(String(walBr.trackingNo ?? ""), bookedTrack, "walCrashBranch.trackingNo must match recoveredTrackingNo");
 
@@ -873,11 +896,7 @@ export function validateP2StabilitySoakArtifacts(params: {
   assert.equal(Number(conc.actualPayoutCalls), 1, `concurrentPayoutSettlement.actualPayoutCalls must be 1, got ${String(conc.actualPayoutCalls)}`);
   const noopCnt = Number(conc.idempotentNoopCount);
   const rejCnt = Number(conc.rejectedCount);
-  assert(
-    Number.isSafeInteger(noopCnt) && noopCnt >= 0 && Number.isSafeInteger(rejCnt) && rejCnt >= 0 && noopCnt + rejCnt === attempts - 1,
-    `concurrentPayoutSettlement expected idempotentNoopCount + rejectedCount === ${attempts - 1}, got ${noopCnt} + ${rejCnt}`,
-  );
-
+  assert(Number.isSafeInteger(noopCnt) && noopCnt >= 0 && Number.isSafeInteger(rejCnt) && rejCnt >= 0 && noopCnt + rejCnt === attempts - 1, `concurrentPayoutSettlement expected idempotentNoopCount + rejectedCount === ${attempts - 1}, got ${noopCnt} + ${rejCnt}`);
   const concBatchId = String(conc.batchId ?? "").trim();
   const chainObj = isRecord(summary.chain) ? summary.chain : null;
   assert(chainObj && concBatchId.length > 0 && concBatchId === String(chainObj.settlementBatchId ?? ""), `concurrentPayoutSettlement.batchId (${concBatchId}) must match summary.chain.settlementBatchId`);
@@ -891,17 +910,56 @@ export function validateP2StabilitySoakArtifacts(params: {
   const finalPkgs = Array.isArray(finalSnap.collections.orderPackages) ? finalSnap.collections.orderPackages.filter(isRecord) : [];
   const finalShips = Array.isArray(finalSnap.collections.shipments) ? finalSnap.collections.shipments.filter(isRecord) : [];
   const finalEntries = Array.isArray(finalSnap.collections.ledgerEntries) ? finalSnap.collections.ledgerEntries.filter(isRecord) : [];
-  for (const [label, br] of [["walCrashBranch", walBr], ["dupCallbackBranch", dupBr], ["concurrentSettleBranch", concBr]] as const) {
+  const finalBatches = Array.isArray(finalSnap.collections.settlementBatches) ? finalSnap.collections.settlementBatches.filter(isRecord) : [];
+  const paidBatch = finalBatches.find((bt) => bt._id === concBatchId);
+  assert(paidBatch, `db-snapshot-final.json missing settlementBatch ${concBatchId}`);
+  assert.equal(paidBatch.status, "paid", `settlementBatch ${concBatchId} status must be paid, got ${String(paidBatch.status)}`);
+  assert(typeof paidBatch.paidAt === "number" && paidBatch.paidAt > 0, `settlementBatch ${concBatchId} paidAt must be > 0`);
+  const batchItems = Array.isArray(paidBatch.items) ? paidBatch.items.filter(isRecord) : [];
+  assert(batchItems.length >= 3 && paidBatch.payeeCount === batchItems.length, `settlementBatch ${concBatchId} payeeCount (${String(paidBatch.payeeCount)}) must equal items length (${batchItems.length}) >= 3`);
+  assert.equal(paidBatch.totalAmountFen, totalPayoutFen, `settlementBatch ${concBatchId} totalAmountFen (${String(paidBatch.totalAmountFen)}) must equal totalPayoutAmountFen (${totalPayoutFen})`);
+  const itemByWeaver = new Map<string, Record<string, unknown>>();
+  let batchItemSum = 0;
+  for (const it of batchItems) {
+    const wid = typeof it.weaverId === "string" ? it.weaverId.trim() : "";
+    assert(wid.length > 0 && !itemByWeaver.has(wid), `settlementBatch ${concBatchId} invalid or duplicate item weaverId`);
+    assert.equal(it.status, "paid", `settlementBatch ${concBatchId} item for ${wid} status must be paid`);
+    assert(typeof it.amountFen === "number" && Number.isSafeInteger(it.amountFen) && it.amountFen > 0, `settlementBatch ${concBatchId} item amountFen invalid for ${wid}`);
+    assert(Array.isArray(it.packageIds) && it.packageIds.length > 0, `settlementBatch ${concBatchId} item packageIds must be non-empty for ${wid}`);
+    batchItemSum += it.amountFen;
+    itemByWeaver.set(wid, it);
+  }
+  assert.equal(batchItemSum, totalPayoutFen, `settlementBatch ${concBatchId} sum(item.amountFen)=${batchItemSum} != totalAmountFen=${totalPayoutFen}`);
+  const batchPayouts = finalEntries.filter((e) => e.eventType === "payout" && String(e.settlementBatchId ?? e.bizId ?? "") === concBatchId);
+  const payoutDebit = (e: Record<string, unknown>) => (Array.isArray(e.lines) ? e.lines.filter(isRecord) : []).reduce((s, l) => s + (l.accountCode === "LIAB_WEAVER_PAYABLE" ? Number(l.debitFen ?? 0) : 0), 0);
+  const ledgerPayees = new Map<string, number>();
+  let ledgerPayoutSum = 0;
+  for (const e of batchPayouts) {
+    const pid = String(e.payeeId ?? "").trim();
+    assert(itemByWeaver.has(pid), `payout ledger entry references unexpected payeeId ${pid}`);
+    const amt = payoutDebit(e);
+    ledgerPayees.set(pid, (ledgerPayees.get(pid) ?? 0) + amt);
+    ledgerPayoutSum += amt;
+  }
+  assert.equal(ledgerPayees.size, batchItems.length, `payout ledger payee count (${ledgerPayees.size}) != settlementBatch payeeCount (${batchItems.length})`);
+  assert.equal(ledgerPayoutSum, totalPayoutFen, `payout ledger total debit (${ledgerPayoutSum}) != settlementBatch totalAmountFen (${totalPayoutFen})`);
+  for (const [wid, it] of itemByWeaver) {
+    assert.equal(ledgerPayees.get(wid), it.amountFen, `payout ledger amount for ${wid} (${String(ledgerPayees.get(wid))}) != item amountFen (${String(it.amountFen)})`);
+  }
+  for (const [label, br] of branchEntries) {
     const pkgId = String(br.packageId ?? "");
     const weaverId = String(br.fulfillWeaverId ?? "");
     const trk = String(br.trackingNo ?? "");
     const pkg = finalPkgs.find((p) => p._id === pkgId);
     assert(pkg && pkg.status === "settled" && pkg.assignedWeaverId === weaverId, `db-snapshot-final.json ${label} package ${pkgId} must be settled by ${weaverId}`);
+    assert.equal(pkg.settledBatchId, concBatchId, `db-snapshot-final.json ${label} package ${pkgId} settledBatchId must equal ${concBatchId}`);
+    const it = itemByWeaver.get(weaverId);
+    assert(it && (it.packageIds as unknown[]).map(String).includes(pkgId), `settlementBatch ${concBatchId} item for ${weaverId} missing packageIds entry ${pkgId}`);
     const sh = finalShips.find((s) => s.packageId === pkgId);
     assert(sh && sh.trackingNo === trk && sh.status === "signed", `db-snapshot-final.json ${label} shipment must be signed with trackingNo=${trk}`);
-    const payouts = finalEntries.filter(
-      (e) => e.eventType === "payout" && String(e.settlementBatchId ?? e.bizId ?? "") === concBatchId && e.payeeId === weaverId,
-    );
+    const voided = Array.isArray(sh.voidedTrackingNos) ? sh.voidedTrackingNos.map(String) : [];
+    assert(!voided.includes(trk), `db-snapshot-final.json ${label} shipment ${pkgId} trackingNo ${trk} must not be voided`);
+    const payouts = batchPayouts.filter((e) => e.payeeId === weaverId);
     assert.equal(payouts.length, 1, `db-snapshot-final.json ${label} expected exactly 1 payout entry for ${weaverId} in ${concBatchId}, got ${payouts.length}`);
   }
 

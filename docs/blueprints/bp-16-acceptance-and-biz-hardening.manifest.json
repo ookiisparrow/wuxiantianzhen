@@ -507,9 +507,11 @@
       "id": "BP16-18",
       "title": "#382 P2 WAL 断电改走真实持久队列恢复与支付/回调交叉校验",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 114,
+      "cloudBundleBytes": 981472,
       "dependsOn": [
         "BP16-17"
       ],

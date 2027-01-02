@@ -42,9 +42,9 @@ function buildSyntheticP2Bundle(runDir) {
         { _id: "ord_3", channel: "douyin_online", externalOrderId: ext3, totalPaidFen: 5800, status: "fulfilled" },
       ],
       orderPackages: [
-        { _id: "pkg_1", orderIds: ["ord_1"], externalOrderIds: [ext1], assignedWeaverId: "usr_1", status: "settled" },
-        { _id: "pkg_2", orderIds: ["ord_2"], externalOrderIds: [ext2], assignedWeaverId: "usr_2", status: "settled" },
-        { _id: "pkg_3", orderIds: ["ord_3"], externalOrderIds: [ext3], assignedWeaverId: "usr_3", status: "settled" },
+        { _id: "pkg_1", orderIds: ["ord_1"], externalOrderIds: [ext1], assignedWeaverId: "usr_1", status: "settled", settledBatchId: batchId },
+        { _id: "pkg_2", orderIds: ["ord_2"], externalOrderIds: [ext2], assignedWeaverId: "usr_2", status: "settled", settledBatchId: batchId },
+        { _id: "pkg_3", orderIds: ["ord_3"], externalOrderIds: [ext3], assignedWeaverId: "usr_3", status: "settled", settledBatchId: batchId },
       ],
       externalOrderIndex: [
         { _id: `douyin_online:${ext1}`, orderId: "ord_1", packageId: "pkg_1" },
@@ -107,6 +107,26 @@ function buildSyntheticP2Bundle(runDir) {
             ],
           },
         ]),
+      ],
+      settlementBatches: [
+        {
+          _id: batchId,
+          batchDate: "2027-01-16",
+          payeeCount: 3,
+          totalAmountFen: 8400,
+          status: "paid",
+          createdAt: nowMs + 1900,
+          paidAt: nowMs + 2500,
+          items: [1, 2, 3].map((i) => ({
+            weaverId: `usr_${i}`,
+            realName: `织女${i}`,
+            bankCard: `CARD_${i}`,
+            amountFen: 2800,
+            packageIds: [`pkg_${i}`],
+            status: "paid",
+            paidAt: nowMs + 2500,
+          })),
+        },
       ],
       ...extra,
     },
@@ -394,6 +414,11 @@ function buildSyntheticP2Bundle(runDir) {
   };
   const walJson = {
     sigkillSignal: "SIGKILL",
+    taskId: "tsk_wal_01",
+    preCrashQueueStatus: "running",
+    postRestartQueueStatus: "queued",
+    postRestartRequiresReconcileBeforeRetry: true,
+    postReconcileQueueStatus: "succeeded",
     walStatusAtCrash: "pending_waybill_upload",
     pendingWalBeforeRecovery: 1,
     patrolCyclesToConverge: 1,
@@ -402,6 +427,8 @@ function buildSyntheticP2Bundle(runDir) {
     stuckDispatchingTasks: 0,
     recoveredTrackingNo: "YD001",
     twinSubmittedPostsFinal: 3,
+    duplicateCallbackReplays: 6,
+    totalPayoutAmountFen: 8400,
     concurrentPayoutSettlement: { batchId, concurrentAttempts: 5, actualPayoutCalls: 1, idempotentNoopCount: 4, rejectedCount: 0 },
   };
   const twinChaos = {
@@ -410,6 +437,7 @@ function buildSyntheticP2Bundle(runDir) {
       { orderIds: [ext2], trackingNos: ["YD002"] },
       { orderIds: [ext3], trackingNos: ["YD003"] },
     ],
+    cancelledTrackingNos: [],
   };
   const formalModels = Object.fromEntries(
     P2_FORMAL_MODELS.map((slug) => {
@@ -614,7 +642,7 @@ test("P2-stability-soak dedicated validator accepts clean bundle and rejects 48 
       ["ooo probes empty", { "03-plan-b-30day.json": JSON.stringify({ ...b.planBJson, p2Thresholds: { ...b.planBJson.p2Thresholds, outOfOrderReplay: { probesCount: 8, wrongStateCount: 0, probes: [] } } }) }, /probes length \(0\) != probesCount \(8\)/],
       ["ooo probe failed", { "03-plan-b-30day.json": JSON.stringify({ ...b.planBJson, p2Thresholds: { ...b.planBJson.p2Thresholds, outOfOrderReplay: { probesCount: 8, wrongStateCount: 0, probes: [{ name: "probe_1", ok: false }, ...b.planBJson.p2Thresholds.outOfOrderReplay.probes.slice(1)] } } }) }, /ok===true/],
       ["final snap wal pkg still ready_to_ship", { "db-snapshot-final.json": JSON.stringify(b.mkLedgerSnap({ orderPackages: b.mkLedgerSnap().collections.orderPackages.map((p, i) => (i === 0 ? { ...p, status: "ready_to_ship" } : p)) })) }, /must be settled by usr_1/],
-      ["final snap missing payout for usr_3", { "db-snapshot-final.json": JSON.stringify(b.mkLedgerSnap({ ledgerEntries: b.mkLedgerSnap().collections.ledgerEntries.filter((e) => e._id !== "payout:batch_20270116:usr_3"), weaverAccounts: b.mkLedgerSnap().collections.weaverAccounts.map((a) => (a.userId === "usr_3" ? { ...a, payableBalanceFen: 2800 } : a)) })) }, /expected exactly 1 payout entry for usr_3/],
+      ["final snap missing payout for usr_3", { "db-snapshot-final.json": JSON.stringify(b.mkLedgerSnap({ ledgerEntries: b.mkLedgerSnap().collections.ledgerEntries.filter((e) => e._id !== "payout:batch_20270116:usr_3"), weaverAccounts: b.mkLedgerSnap().collections.weaverAccounts.map((a) => (a.userId === "usr_3" ? { ...a, payableBalanceFen: 2800 } : a)) })) }, /expected exactly 1 payout entry for usr_3|payout ledger payee count/],
       ["conc batchId mismatch", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, concurrentPayoutSettlement: { ...b.walJson.concurrentPayoutSettlement, batchId: "batch_other" } }) }, /must match summary\.chain\.settlementBatchId/],
       ["formal log missing drift SANY", { "06-formal-tlc.log": b.formalLog.replace("SANY passed.", "SANY skipped.") }, /SANY passed/],
       ["formal log distinct mismatch", { "06-formal-tlc.log": b.formalLog.replace("1000 distinct", "999 distinct") }, /distinctStates \(999\) != JSON \(1000\)/],
@@ -2048,6 +2076,85 @@ test("BP16-17 (#384): validator rejects <100 daily orders, missing/failed fresh-
     assert.equal(provRes.runId, "real-id");
     assert.equal(provRes.gitHead, "abcdef1234567890");
     assert.match(provRes.collections.orders[0].externalOrderId, /^DY_P2_/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("BP16-18 (#382): validator enforces persistent queue timeline, distinct branch entities, uncancelled tracks/bookings, duplicate callbacks, and paid settlement batch reconciliation", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-18-"));
+  try {
+    const b = buildSyntheticP2Bundle(tmpDir);
+    const baseSummary = b.writeFiles();
+    assert.doesNotThrow(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: baseSummary }));
+
+    const cloneLedger = (mutator) => {
+      const snap = b.mkLedgerSnap();
+      mutator(snap.collections);
+      return JSON.stringify(snap);
+    };
+    const mkBranchOverride = (mutator) => {
+      const summary = b.writeFiles();
+      const next = structuredClone(summary);
+      mutator(next.branches);
+      return { summary: next, overrides: {} };
+    };
+
+    const bp18Cases = [
+      ["missing taskId", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, taskId: "" }) }, /taskId/i],
+      ["missing preCrashQueueStatus", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, preCrashQueueStatus: "" }) }, /preCrashQueueStatus/i],
+      ["bad postRestartQueueStatus", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, postRestartQueueStatus: "succeeded" }) }, /postRestartQueueStatus.*queued/i],
+      ["postRestartRequiresReconcileBeforeRetry=false", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, postRestartRequiresReconcileBeforeRetry: false }) }, /postRestartRequiresReconcileBeforeRetry/i],
+      ["postReconcileQueueStatus=queued", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, postReconcileQueueStatus: "queued" }) }, /postReconcileQueueStatus.*succeeded/i],
+      ["pre-recovery package already settled", { "db-snapshot-step04-pre-recovery.json": JSON.stringify({ ...b.makePreWalSnap(), collections: { ...b.makePreWalSnap().collections, orderPackages: b.makePreWalSnap().collections.orderPackages.map((p, i) => (i === 0 ? { ...p, status: "settled" } : p)) } }) }, /ready_to_ship/i],
+      ["recovered trackingNo in cancelledTrackingNos", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, cancelledTrackingNos: ["YD001"] }) }, /cancelled/i],
+      ["kuaidi100Bookings cancelled for branch trackingNo", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, kuaidi100Bookings: [{ trackingNo: "YD002", externalOrderId: b.twinChaos.submittedOnlinePosts[1].orderIds[0], status: "cancelled" }] }) }, /kuaidi100Bookings|cancelled/i],
+      ["shipment voidedTrackingNos contains branch trackingNo", { "db-snapshot-final.json": cloneLedger((c) => { c.shipments[0].voidedTrackingNos = ["YD001"]; }) }, /voided/i],
+      ["duplicateCallbackReplays=0", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, duplicateCallbackReplays: 0 }) }, /duplicateCallbackReplays/i],
+      ["missing duplicateCallbackReplays", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, duplicateCallbackReplays: undefined }) }, /duplicateCallbackReplays/i],
+      ["totalPayoutAmountFen=1 mismatch", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, totalPayoutAmountFen: 1 }) }, /totalPayoutAmountFen|totalAmountFen/i],
+      ["settlementBatches empty", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches = []; }) }, /settlementBatch/i],
+      ["settlementBatch status exported", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].status = "exported"; }) }, /must be paid/i],
+      ["settlementBatch payeeCount mismatch", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].payeeCount = 2; }) }, /payeeCount/i],
+      ["settlementBatch totalAmountFen mismatch", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].totalAmountFen = 5600; }) }, /totalAmountFen/i],
+      ["settlementBatch item status pending", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].items[0].status = "pending"; }) }, /item.*paid/i],
+      ["settlementBatch item amount mismatch vs ledger", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].items[0].amountFen = 2700; c.settlementBatches[0].items[1].amountFen = 2900; }) }, /amountFen.*ledger|payout/i],
+      ["settlementBatch item missing branch packageId", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].items[0].packageIds = ["pkg_other"]; }) }, /packageIds/i],
+      ["orderPackage settledBatchId mismatch", { "db-snapshot-final.json": cloneLedger((c) => { c.orderPackages[0].settledBatchId = "batch_other"; }) }, /settledBatchId/i],
+      ["payout ledger amount mismatch vs batch", { "db-snapshot-final.json": cloneLedger((c) => {
+        const p = c.ledgerEntries.find((e) => e._id === "payout:batch_20270116:usr_1");
+        p.lines[0].debitFen = 2700;
+        p.lines[1].creditFen = 2700;
+        c.weaverAccounts[0].payableBalanceFen = 100;
+      }) }, /payout.*amount|amountFen/i],
+      ["extra payout ledger entry for unknown payee", { "db-snapshot-final.json": cloneLedger((c) => {
+        c.weaverAccounts.push({ _id: "acc_4", userId: "usr_4", yarnPoolBalanceFen: 0, payableBalanceFen: 0, depositFen: 0 });
+        c.ledgerEntries.push(
+          { _id: "accrue:pkg_extra", eventType: "craft_accrue", bizId: "pkg_extra", createdAt: Date.UTC(2027, 0, 2, 0, 0, 1), lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 100, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 100, subAccountId: "usr_4" }] },
+          { _id: "payout:batch_20270116:usr_4", eventType: "payout", bizId: "batch_20270116", settlementBatchId: "batch_20270116", payeeId: "usr_4", createdAt: Date.UTC(2027, 0, 2, 0, 0, 2), lines: [{ accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 100, creditFen: 0, subAccountId: "usr_4" }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 100 }] },
+        );
+      }) }, /payee|totalAmountFen|payout/i],
+    ];
+
+    for (const [label, overrides, pattern] of bp18Cases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-18 counterexample "${label}" was not rejected`);
+    }
+
+    const branchCollisionCases = [
+      ["dupCallbackBranch cloned onto walCrashBranch", (brs) => { brs.dupCallbackBranch = { ...brs.walCrashBranch }; }],
+      ["reviewId collision across branches", (brs) => { brs.dupCallbackBranch.reviewId = brs.walCrashBranch.reviewId; }],
+      ["bagCode collision across branches", (brs) => { brs.concurrentSettleBranch.bagCode = brs.dupCallbackBranch.bagCode; }],
+      ["orderId collision across branches", (brs) => { brs.dupCallbackBranch.orderId = brs.concurrentSettleBranch.orderId; }],
+      ["packageId collision across branches", (brs) => { brs.concurrentSettleBranch.packageId = brs.walCrashBranch.packageId; }],
+      ["fulfillWeaverId collision across branches", (brs) => { brs.dupCallbackBranch.fulfillWeaverId = brs.walCrashBranch.fulfillWeaverId; }],
+      ["externalOrderId collision across branches", (brs) => { brs.dupCallbackBranch.externalOrderId = brs.walCrashBranch.externalOrderId; }],
+      ["trackingNo collision across branches", (brs) => { brs.concurrentSettleBranch.trackingNo = brs.walCrashBranch.trackingNo; }],
+    ];
+    for (const [label, mutator] of branchCollisionCases) {
+      const { summary } = mkBranchOverride(mutator);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary }), /distinct|unique|duplicate/i, `BP16-18 branch collision "${label}" was not rejected`);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

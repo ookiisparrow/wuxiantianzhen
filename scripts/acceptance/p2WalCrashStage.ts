@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { WorkstationTaskQueue } from "../../packages/workstation/src/taskQueue.ts";
 import {
   REPO_ROOT,
   buildIsolatedEnv,
@@ -79,6 +80,7 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-${runId}-`));
   const cloudDataDir = path.join(tmpDir, "cloud-data");
   const hotFolderDir = path.join(tmpDir, "hot-folder");
+  const wsQueuePath = path.join(tmpDir, "workstation-queue.json");
   const wsWalPath = path.join(tmpDir, "dispatch-wal.json");
   fs.mkdirSync(cloudDataDir, { recursive: true });
   fs.mkdirSync(hotFolderDir, { recursive: true });
@@ -222,7 +224,7 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
         WXTZ_WORKSTATION_PORT: String(workstationPort),
         WXTZ_WORKSTATION_HOST: "127.0.0.1",
         WXTZ_STATE_PATH: path.join(tmpDir, "workstation-state.json"),
-        WXTZ_QUEUE_PATH: path.join(tmpDir, "workstation-queue.json"),
+        WXTZ_QUEUE_PATH: wsQueuePath,
         WXTZ_DISPATCH_WAL_PATH: wsWalPath,
         WXTZ_OVERRIDE_PATH: wsOverridePath,
         WXTZ_HOT_FOLDER_DIR: hotFolderDir,
@@ -421,30 +423,49 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
     const concBr = await mkReadyBranch(wConc, extConc);
 
     let sigkillSent = false;
-    let killDone: Promise<void> = Promise.resolve();
+    let resolveKillDone!: () => void;
+    const killDone = new Promise<void>((resolve) => {
+      resolveKillDone = resolve;
+    });
     cloudProxy.armIntercept({
       action: "admin.importDouyinLogistics",
       onHit: () => {
         sigkillSent = true;
         const victim = wsProc;
         if (victim && victim.exitCode === null) {
-          killDone = new Promise<void>((resolve) => {
-            victim.once("exit", () => resolve());
-            victim.kill("SIGKILL");
-          });
+          victim.once("exit", () => resolveKillDone());
+          victim.kill("SIGKILL");
+        } else {
+          resolveKillDone();
         }
       },
     });
 
-    let dispatchErrored = false;
-    try {
-      await wsApi("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: wWal.userId });
-    } catch {
-      dispatchErrored = true;
-    }
+    const enqRes = await wsApi<{ task?: { id?: string; kind?: string; status?: string } }>(
+      "POST",
+      "/api/workstation/queue/enqueue",
+      {
+        kind: "dispatch",
+        idempotencyKey: `${runId}_wal_dispatch_${wWal.userId}`,
+        payload: { mode: "full_auto", singleWeaverId: wWal.userId },
+        awaitDrain: false,
+      },
+    );
+    assert(enqRes.ok && enqRes.json.ok, `queue/enqueue failed: ${enqRes.rawText}`);
+    const walTaskId = String(enqRes.json.data?.task?.id ?? "").trim();
+    assert(walTaskId.length > 0, "Missing task.id from POST /api/workstation/queue/enqueue");
+    await Promise.race([
+      killDone,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Timed out waiting for SIGKILL during queued dispatch")), 60_000)),
+    ]);
     cloudProxy.disarm();
-    assert(sigkillSent && dispatchErrored, "Expected real SIGKILL during admin.importDouyinLogistics");
-    await killDone;
+    assert(sigkillSent, "Expected real SIGKILL during admin.importDouyinLogistics");
+
+    const queueAtCrash = JSON.parse(fs.readFileSync(wsQueuePath, "utf8")) as { tasks?: Array<{ id?: string; kind?: string; status?: string }> };
+    const taskAtCrash = (queueAtCrash.tasks ?? []).find((t) => t.id === walTaskId);
+    assert(taskAtCrash && taskAtCrash.kind === "dispatch", `Missing persisted dispatch task ${walTaskId} at crash`);
+    const preCrashQueueStatus = String(taskAtCrash.status ?? "");
+    assert(preCrashQueueStatus === "queued" || preCrashQueueStatus === "running", `Unexpected preCrashQueueStatus: ${preCrashQueueStatus}`);
 
     const postCrashTwin = await chaosState();
     assert.equal(postCrashTwin.submittedOnlinePosts.length, 1, "Expected exactly 1 twin online post at crash");
@@ -462,7 +483,29 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
       ...readDbSnapshot(cloud.dbFile),
     }, allowedOrderIds);
 
+    const probeQueue = new WorkstationTaskQueue({
+      queuePath: wsQueuePath,
+      dispatchCheckpointPath: wsWalPath,
+      executor: async () => ({ ok: true }),
+    });
+    const postRestartTask = probeQueue.getSnapshot().tasks.find((t) => t.id === walTaskId);
+    probeQueue.dispose();
+    assert(postRestartTask && postRestartTask.kind === "dispatch", `Missing task ${walTaskId} after loadFromDisk recovery`);
+    assert.equal(postRestartTask.status, "queued", `Expected post-restart task ${walTaskId} status=queued, got ${postRestartTask.status}`);
+    assert.equal(postRestartTask.requiresReconcileBeforeRetry, true, `Expected post-restart task ${walTaskId} requiresReconcileBeforeRetry=true`);
+    assert.equal(postRestartTask.payload.reconcileBeforeDispatch, true, `Expected post-restart task ${walTaskId} payload.reconcileBeforeDispatch=true`);
+
     await spawnWorkstation(wsOverridePath, cloudProxy.url);
+    const pollDeadlineMs = Date.now() + 30_000;
+    type QueuePollTask = { id: string; kind: string; status: string; requiresReconcileBeforeRetry?: boolean };
+    let polledTask: QueuePollTask | undefined;
+    while (Date.now() < pollDeadlineMs) {
+      const qr = await wsApi<{ counts: Record<string, number>; tasks: QueuePollTask[] }>("GET", "/api/workstation/queue");
+      assert(qr.ok && qr.json.ok && Array.isArray(qr.json.data?.tasks), `GET /api/workstation/queue failed: ${qr.rawText}`);
+      polledTask = qr.json.data.tasks.find((t) => t.id === walTaskId);
+      if (polledTask && polledTask.status !== "queued" && polledTask.status !== "running") break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
     const virtualAfter1CycleMs = await advanceClock(5 * 60_000);
     const patrolRes = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
     assert(patrolRes.ok && patrolRes.json.ok, "Post-restart patrol sync-orders failed");
@@ -477,8 +520,12 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
     const rawWalAfter = JSON.parse(fs.readFileSync(wsWalPath, "utf8")) as Array<{ status: string }>;
     const pendingWalAfterRecovery = rawWalAfter.filter((e) => e.status === "submitting" || e.status === "pending_waybill_upload").length;
     assert.equal(pendingWalAfterRecovery, 0, "Expected 0 pending WAL checkpoints after recovery");
-    const qResp = await wsApi<{ counts: Record<string, number>; tasks: Array<{ kind: string; status: string }> }>("GET", "/api/workstation/queue");
-    const stuckDispatchingTasks = (qResp.json.data?.tasks ?? []).filter((t) => t.kind === "dispatch" && (t.status === "running" || t.status === "retrying" || t.status === "dead_letter")).length;
+    const qResp = await wsApi<{ counts: Record<string, number>; tasks: QueuePollTask[] }>("GET", "/api/workstation/queue");
+    assert(qResp.ok && qResp.json.ok && Array.isArray(qResp.json.data?.tasks), `GET /api/workstation/queue failed: ${qResp.rawText}`);
+    const postReconcileTask = qResp.json.data.tasks.find((t) => t.id === walTaskId);
+    assert(postReconcileTask && postReconcileTask.status === "succeeded", `Expected recovered task ${walTaskId} status=succeeded, got ${String(postReconcileTask?.status)}`);
+    assert.notEqual(postReconcileTask.requiresReconcileBeforeRetry, true, `Recovered task ${walTaskId} must clear requiresReconcileBeforeRetry`);
+    const stuckDispatchingTasks = qResp.json.data.tasks.filter((t) => t.kind === "dispatch" && (t.status === "queued" || t.status === "running" || t.status === "retrying" || t.status === "dead_letter")).length;
     assert.equal(stuckDispatchingTasks, 0, "Expected 0 stuck dispatching tasks");
 
     for (const [br, w] of [[dupBr, wDup], [concBr, wConc]] as const) {
@@ -491,6 +538,7 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
 
     const pickupMs = virtualAfter1CycleMs + 60_000;
     const signMs = pickupMs + 3_600_000;
+    let duplicateCallbackReplays = 0;
     for (const br of [walBr, dupBr, concBr]) {
       await cloudInvoke("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs }],
@@ -498,6 +546,7 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
       await cloudInvoke("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs }],
       });
+      duplicateCallbackReplays += 1;
       await cloudInvoke("admin.reconcileDouyinShippingBills", {
         bills: [{ trackingNo: br.trackingNo, totalCostFen: 350, billKey: `BILL_BASE_${br.trackingNo}` }],
       });
@@ -510,7 +559,9 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
       await cloudInvoke("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs }],
       });
+      duplicateCallbackReplays += 1;
     }
+    assert(duplicateCallbackReplays >= 6, `Expected >= 6 duplicateCallbackReplays, got ${duplicateCallbackReplays}`);
 
     await advanceClock(7 * 86_400_000 + 120_000);
     await cloudDevCron("cron.dailySettleAndReconcile");
@@ -543,6 +594,11 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
 
     const walReport: Record<string, unknown> = {
       sigkillSignal: "SIGKILL",
+      taskId: walTaskId,
+      preCrashQueueStatus,
+      postRestartQueueStatus: postRestartTask.status,
+      postRestartRequiresReconcileBeforeRetry: postRestartTask.requiresReconcileBeforeRetry === true,
+      postReconcileQueueStatus: postReconcileTask.status,
       walStatusAtCrash,
       pendingWalBeforeRecovery: pendingWalAtCrash.length,
       patrolCyclesToConverge: 1,
@@ -551,7 +607,7 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
       stuckDispatchingTasks,
       recoveredTrackingNo: bookedTrack,
       twinSubmittedPostsFinal: twinFinal.submittedOnlinePosts.length,
-      duplicateCallbackReplays: 6,
+      duplicateCallbackReplays,
       concurrentPayoutSettlement: {
         batchId: exportRes.batchId,
         concurrentAttempts: concAttempts.length,
