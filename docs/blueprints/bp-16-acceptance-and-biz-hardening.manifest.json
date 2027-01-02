@@ -395,9 +395,12 @@
       "id": "BP16-14",
       "title": "#383 P2 --no-record 必跑全量校验与第一阶段无订单号失败回执",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 406,
+      "netProdLines": 181,
+      "cloudBundleBytes": 981472,
       "dependsOn": [
         "BP16-09"
       ],

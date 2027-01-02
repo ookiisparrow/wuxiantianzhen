@@ -11,7 +11,7 @@ import {
   P2_SOAK_INVARIANTS,
   validateP2StabilitySoakArtifacts,
 } from "../../acceptance/p2StabilitySoakValidators.ts";
-import { computeReceiptDigest, localReceiptPath, validateReceiptIntegrity, verifyRunArtifacts } from "../../acceptance/receipt.ts";
+import { computeReceiptDigest, evaluateScenarioStatus, localReceiptPath, validateReceiptIntegrity, verifyRunArtifacts } from "../../acceptance/receipt.ts";
 import { sha256Hex } from "../../acceptance/redaction.ts";
 import { getScenarioEvidenceContract } from "../../acceptance/stepContracts.ts";
 import { computeWatchedTreeState } from "../../acceptance/treeHash.ts";
@@ -705,6 +705,107 @@ test("runP2StabilitySoakAcceptance validates artifacts under --no-record, clears
     assert.equal(stage2Rec.failureClass, "env_blocked");
     assert.equal(stage2Rec.lastPassedStep, "1　模糊测试500轮");
     assert.equal(stage2Rec.firstBreakpoint?.stepId, "2　72小时浸泡");
+
+    const reusedDir = path.join(tmpBase, "reused-dir-stale-artifacts");
+    await runP2StabilitySoakAcceptance({
+      runId: "p2-reused-run1-pass",
+      outDir: reusedDir,
+      recordReceipt: true,
+      commitReceipt: false,
+      repoRoot: tmpRepo,
+      deps: createStubP2Deps(bundle, { cloudTotalBytes: 998400 }),
+    });
+    assert.equal(JSON.parse(fs.readFileSync(localRecPath, "utf8")).outcome, "passed");
+
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-reused-run2-fail",
+          outDir: reusedDir,
+          recordReceipt: true,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, {
+            onSubprocess: (_cmd, args) => {
+              if (args[0] === "--test") {
+                return {
+                  status: 1,
+                  stdout: "TAP version 13\nnot ok 1 - Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c3IifQ.sig1234567890abc\n",
+                  stderr: "auth failed Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c3IifQ.sig1234567890abc wxtz-p2soak-jwt-secret-2026-min32chars",
+                };
+              }
+              return null;
+            },
+          }),
+        }),
+      /fuzz suite exited 1/,
+    );
+    const run2SummaryRaw = fs.readFileSync(path.join(reusedDir, "summary.json"), "utf8");
+    const run2TapRaw = fs.readFileSync(path.join(reusedDir, "01-fuzz-500.tap.log"), "utf8");
+    assert.equal(run2SummaryRaw.includes("eyJhbGciOiJIUzI1NiI"), false, "summary.json must redact JWT");
+    assert.equal(run2SummaryRaw.includes("wxtz-p2soak-jwt-secret"), false, "summary.json must redact secret key");
+    assert.equal(run2TapRaw.includes("eyJhbGciOiJIUzI1NiI"), false, "tap log must redact JWT");
+    const run2Summary = JSON.parse(run2SummaryRaw);
+    assert.equal(Object.hasOwn(run2Summary.evidenceHashes, "00-doctor.json"), false, "stale 00-doctor.json must be cleared before rerun");
+    const run2Rec = validateReceiptIntegrity(JSON.parse(fs.readFileSync(localRecPath, "utf8")), "p2-reused-run2");
+    assert.equal(run2Rec.runId, "p2-reused-run2-fail");
+    assert.equal(run2Rec.outcome, "failed");
+    assert.equal(evaluateScenarioStatus(tmpRepo, "P2-stability-soak", computeWatchedTreeState(tmpRepo)).status, "blocked");
+
+    const stage4FailDir = path.join(tmpBase, "stage4-mid-fail");
+    const baseDeps = createStubP2Deps(bundle, { cloudTotalBytes: 998400 });
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-stage4-mid-fail",
+          outDir: stage4FailDir,
+          recordReceipt: true,
+          commitReceipt: false,
+          repoRoot: tmpRepo,
+          deps: {
+            ...baseDeps,
+            runWalStage: async ({ runId, outDir, gitHead }) => {
+              fs.writeFileSync(
+                path.join(outDir, "00-doctor.json"),
+                JSON.stringify({ runId, gitHead, allowedOrderIds: ["6926200087248621581", "6926200087248621582", "6926200087248621583"] }),
+                "utf8",
+              );
+              fs.writeFileSync(path.join(outDir, "twin.log"), "order=6926200087248621581\n", "utf8");
+              throw new Error("Post-restart patrol sync-orders failed for 6926200087248621581");
+            },
+          },
+        }),
+      /Post-restart patrol sync-orders failed/,
+    );
+    const stage4Summary = JSON.parse(fs.readFileSync(path.join(stage4FailDir, "summary.json"), "utf8"));
+    assert.equal(stage4Summary.ok, false);
+    assert.equal(stage4Summary.externalOrderId, "6926200087248621581");
+    assert.equal(stage4Summary.allowedOrderIds.length, 3);
+    assert.equal(stage4Summary.lastPassedStep, "3　30天压测与尖峰");
+    const stage4Rec = validateReceiptIntegrity(JSON.parse(fs.readFileSync(localRecPath, "utf8")), "p2-stage4-local");
+    assert.equal(stage4Rec.runId, "p2-stage4-mid-fail");
+    assert.equal(stage4Rec.outcome, "failed");
+    assert.equal(stage4Rec.orderRef.externalOrderId, "6926200087248621581");
+
+    const dirtyCommitDir = path.join(tmpBase, "dirty-commit-preserve-pass");
+    fs.rmSync(localRecPath, { force: true });
+    fs.writeFileSync(path.join(tmpRepo, "packages/cloud/src/index.ts"), "export const v = 2;\n", "utf8");
+    await assert.rejects(
+      () =>
+        runP2StabilitySoakAcceptance({
+          runId: "p2-dirty-commit",
+          outDir: dirtyCommitDir,
+          recordReceipt: true,
+          commitReceipt: true,
+          repoRoot: tmpRepo,
+          deps: createStubP2Deps(bundle, { cloudTotalBytes: 998400 }),
+        }),
+      /ARTIFACT_DIRTY_RUN_FOR_MILESTONE/,
+    );
+    const dirtySummary = JSON.parse(fs.readFileSync(path.join(dirtyCommitDir, "summary.json"), "utf8"));
+    assert.equal(dirtySummary.ok, true, "passing summary.json must not be overwritten when milestone promotion fails on dirty worktree");
+    assert.equal(dirtySummary.steps.length, 6);
+    assert.equal(fs.existsSync(localRecPath), false, "dirty milestone promotion error must not write a bogus local failed receipt");
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
     fs.rmSync(tmpBase, { recursive: true, force: true });

@@ -12,7 +12,7 @@ import {
 } from "./p2StabilitySoakValidators.ts";
 import { runP2WalCrashAndConcurrencyStage } from "./p2WalCrashStage.ts";
 import { recordRunFromDirectory, verifyRunArtifacts } from "./receipt.ts";
-import { redactText, sha256Hex, writeRedactedJson } from "./redaction.ts";
+import { isKnownRawCard, redactText, sha256Hex, writeRedactedJson } from "./redaction.ts";
 import { getFreePort } from "./runtimeAndDrivers.ts";
 import { computeWatchedTreeState } from "./treeHash.ts";
 import { isRecord, type FailureClass, type StepRecord } from "./types.ts";
@@ -57,6 +57,50 @@ function extractTrailingJsonObject(text: string): Record<string, unknown> {
   return parsed;
 }
 
+const P2_RUN_ARTIFACT_FILES = [
+  "summary.json",
+  "00-doctor.json",
+  "01-fuzz-500.json",
+  "01-fuzz-500.tap.log",
+  "02-soak-72h.json",
+  "03-plan-b-30day.json",
+  "plan-b-30day-persisted-db.json",
+  "04-wal-crash-recovery.json",
+  "db-snapshot-step04-pre-recovery.json",
+  "db-snapshot-final.json",
+  "05-ledger-stock-invariants.json",
+  "06-formal-and-cloud-bundle.json",
+  "06-formal-tlc.log",
+  "cloud.log",
+  "twin.log",
+  "workstation.log",
+  "webhook-alerts.json",
+  "twin-chaos-state-final.json",
+] as const;
+
+function redactP2Text(raw: string, preserveOrderIds: readonly string[]): string {
+  return redactText(raw, preserveOrderIds)
+    .replace(/Bearer\s+[A-Za-z0-9._-]{20,}/g, "Bearer <redacted>")
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "<redacted-jwt>")
+    .replace(/wxtz-[A-Za-z0-9._-]+-(?:jwt-secret|bank-key|internal-key)[A-Za-z0-9._-]*/g, "<redacted-secret>");
+}
+
+function recoverOrderIdsFromDoctor(outDir: string, runId: string): string[] {
+  const doctorPath = path.join(outDir, "00-doctor.json");
+  if (!fs.existsSync(doctorPath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(doctorPath, "utf8")) as unknown;
+    if (!isRecord(parsed) || parsed.runId !== runId || !Array.isArray(parsed.allowedOrderIds)) return [];
+    return [...new Set(
+      parsed.allowedOrderIds
+        .filter((v): v is string => typeof v === "string" && /^\d{16,19}$/.test(v) && !isKnownRawCard(v)),
+    )];
+  } catch (docErr) {
+    console.warn("[P2:fail-doctor] ignored unreadable 00-doctor.json:", docErr instanceof Error ? docErr.message : String(docErr));
+    return [];
+  }
+}
+
 function classifyP2Failure(message: string, stepLabel: string): FailureClass {
   if (message.includes("ENV_BLOCKED_") || stepLabel.startsWith("0")) return "env_blocked";
   if (message.includes("RULE_PENDING_")) return "rule_pending";
@@ -83,7 +127,9 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
   const allocFreePort = deps?.getFreePort ?? getFreePort;
   fs.mkdirSync(outDir, { recursive: true });
   const summaryPath = path.join(outDir, "summary.json");
-  fs.rmSync(summaryPath, { force: true });
+  for (const staleFile of P2_RUN_ARTIFACT_FILES) {
+    fs.rmSync(path.join(outDir, staleFile), { force: true });
+  }
   const t0 = performance.now();
   const liveTree = computeWatchedTreeState(repoRoot);
   const stepRecords: StepRecord[] = [];
@@ -107,7 +153,7 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
       { ...process.env, FC_NUM_RUNS: "500" },
       600_000,
     );
-    fs.writeFileSync(path.join(outDir, "01-fuzz-500.tap.log"), redactText(fuzzRes.stdout, []), "utf8");
+    fs.writeFileSync(path.join(outDir, "01-fuzz-500.tap.log"), redactP2Text(fuzzRes.stdout, []), "utf8");
     assert.equal(fuzzRes.status, 0, `fuzz suite exited ${fuzzRes.status}: ${fuzzRes.stderr.slice(-600)}`);
     const tap = parseNodeTapSummary(fuzzRes.stdout);
     assert.equal(tap.fail ?? 0, 0, `fuzz fail=${String(tap.fail)}`);
@@ -210,7 +256,7 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
       }
     } finally {
       if (formalLogParts.length > 0) {
-        fs.writeFileSync(path.join(outDir, "06-formal-tlc.log"), redactText(formalLogParts.join("\n"), allowedOrderIds), "utf8");
+        fs.writeFileSync(path.join(outDir, "06-formal-tlc.log"), redactP2Text(formalLogParts.join("\n"), allowedOrderIds), "utf8");
       }
     }
 
@@ -282,19 +328,17 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     stepRecords.push(step6Record);
     lastPassedStep = step6Record.step;
     console.log(`[P2 ${step6Record.step}] 通过: ${step6Record.actual}`);
-
-    if (recordReceipt) {
-      currentStepLabel = "回执签发";
-      await recordRunFromDirectory({
-        repoRoot,
-        scenarioId: "P2-stability-soak",
-        runDir: outDir,
-        commitMilestone: commitReceipt,
-      });
-    }
   } catch (err) {
+    if (allowedOrderIds.length === 0) {
+      const recovered = recoverOrderIdsFromDoctor(outDir, runId);
+      if (recovered.length > 0) {
+        allowedOrderIds = recovered;
+        extPrimary = recovered[0] ?? "";
+        for (const s of stepRecords) s.externalOrderId = extPrimary;
+      }
+    }
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const redactedError = redactText(rawMsg, allowedOrderIds);
+    const redactedError = redactP2Text(rawMsg, allowedOrderIds);
     const failureClass = classifyP2Failure(rawMsg, currentStepLabel);
     const isEnvBlock = failureClass === "env_blocked";
     console.error(`[P2 FAIL at ${currentStepLabel}] ${redactedError}`);
@@ -311,7 +355,7 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
       verdict: isEnvBlock ? "环境阻断" : "失败",
     });
 
-    writeRedactedJson(summaryPath, {
+    const failureSummary = {
       ok: false,
       verdict: isEnvBlock ? "环境阻断" : "失败",
       gitHead: liveTree.gitHead,
@@ -336,7 +380,8 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
       screenshots: [],
       evidenceHashes,
       steps: stepRecords,
-    }, allowedOrderIds);
+    };
+    fs.writeFileSync(summaryPath, `${redactP2Text(JSON.stringify(failureSummary, null, 2), allowedOrderIds)}\n`, "utf8");
 
     if (recordReceipt) {
       await recordRunFromDirectory({
@@ -350,5 +395,14 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
       });
     }
     throw err;
+  }
+
+  if (recordReceipt) {
+    await recordRunFromDirectory({
+      repoRoot,
+      scenarioId: "P2-stability-soak",
+      runDir: outDir,
+      commitMilestone: commitReceipt,
+    });
   }
 }

@@ -85,8 +85,15 @@ function isValidExternalOrderId(value: string): boolean {
   return EXTERNAL_ORDER_ID_RE.test(value) && !isKnownRawCard(value);
 }
 
-function normalizeOrderId(value: unknown): string {
-  return value === undefined || value === null ? "" : String(value).trim();
+function parseSummaryExternalOrderId(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  assert(typeof value === "string", `Invalid externalOrderId in summary.json: expected string`);
+  return value;
+}
+
+function pickNonEmpty(...vals: unknown[]): string | null {
+  for (const v of vals) if (typeof v === "string" && v.trim().length > 0) return v;
+  return null;
 }
 
 function isFailureClass(v: unknown): v is FailureClass {
@@ -99,7 +106,7 @@ function inferFailureClass(summary: Record<string, unknown>, override?: FailureC
   const verdict = String(summary.verdict ?? "");
   const failureDetail = isRecord(summary.failureDetail) ? summary.failureDetail : {};
   if (isFailureClass(failureDetail.failureClass)) return failureDetail.failureClass;
-  const errText = String(failureDetail.error ?? summary.errorMessage ?? "");
+  const errText = pickNonEmpty(failureDetail.error, summary.errorMessage) ?? "";
   if (verdict === "环境阻断" || errText.includes("ENV_BLOCKED_")) return "env_blocked";
   if (errText.includes("RULE_PENDING_")) return "rule_pending";
   if (errText.includes("HARNESS_BUG_") || errText.includes("waitForData timeout")) return "harness_bug";
@@ -138,13 +145,18 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
     assert(orderRefExtId === "" || isValidExternalOrderId(orderRefExtId), `${fileLabel}: invalid externalOrderId in failed receipt`);
   }
   assert(isRecord(raw.redactionAudit) && raw.redactionAudit.piiLeakCount === 0, `${fileLabel}: redactionAudit.piiLeakCount must be 0`);
+  assert(Array.isArray(raw.redactionAudit.allowedOrderIds), `${fileLabel}: redactionAudit.allowedOrderIds must be an array`);
   assert(Array.isArray(raw.steps) && raw.steps.length > 0, `${fileLabel}: steps cannot be empty`);
   assert(isRecord(raw.evidenceDigests), `${fileLabel}: missing evidenceDigests`);
 
-  const allowedOrders = Array.isArray(raw.redactionAudit.allowedOrderIds)
-    ? raw.redactionAudit.allowedOrderIds.map(String)
-    : orderRefExtId ? [orderRefExtId] : [];
-  for (const oid of allowedOrders) assert(isValidExternalOrderId(oid), `${fileLabel}: invalid allowedOrderId "${oid}"`);
+  const allowedOrders: string[] = [];
+  for (const oid of raw.redactionAudit.allowedOrderIds) {
+    assert(typeof oid === "string" && isValidExternalOrderId(oid), `${fileLabel}: invalid allowedOrderId "${String(oid)}"`);
+    allowedOrders.push(oid);
+  }
+  if (raw.outcome === "passed") {
+    assert(allowedOrders.includes(orderRefExtId), `${fileLabel}: passed receipt allowedOrderIds must include orderRef.externalOrderId`);
+  }
   assertZeroPiiLeaks(JSON.stringify(raw), fileLabel, allowedOrders);
 
   const { receiptDigest, ...unsigned } = raw;
@@ -168,8 +180,20 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
     assertScenarioStepAndBundleEvidence({ scenarioId: receipt.scenarioId, steps: receipt.steps, evidenceDigests: receipt.evidenceDigests, label: fileLabel });
     assertPassedReceiptScenarioRules(receipt, fileLabel);
   } else {
-    assert(receipt.failureClass !== null, `${fileLabel}: failed receipt must set failureClass`);
-    assert(receipt.firstBreakpoint !== null, `${fileLabel}: failed receipt must set firstBreakpoint`);
+    assert(isFailureClass(receipt.failureClass), `${fileLabel}: failed receipt must set a valid failureClass`);
+    assert(
+      isRecord(receipt.firstBreakpoint) &&
+        typeof receipt.firstBreakpoint.stepId === "string" &&
+        receipt.firstBreakpoint.stepId.trim().length > 0 &&
+        typeof receipt.firstBreakpoint.reason === "string" &&
+        receipt.firstBreakpoint.reason.trim().length > 0 &&
+        (receipt.firstBreakpoint.issueRef === null || typeof receipt.firstBreakpoint.issueRef === "string"),
+      `${fileLabel}: failed receipt must set valid firstBreakpoint`,
+    );
+    assert(
+      receipt.lastPassedStep === null || (typeof receipt.lastPassedStep === "string" && receipt.lastPassedStep.trim().length > 0),
+      `${fileLabel}: failed receipt has invalid lastPassedStep`,
+    );
   }
   return receipt;
 }
@@ -193,19 +217,23 @@ export async function verifyRunArtifacts(params: {
   assert(fs.existsSync(summaryPath), `Missing summary.json in ${runDir}`);
   const summary = readJsonObject(summaryPath);
   const outcome: "passed" | "failed" = summary.ok === true ? "passed" : "failed";
-  const externalOrderId = normalizeOrderId(summary.externalOrderId);
+  const externalOrderId = parseSummaryExternalOrderId(summary.externalOrderId);
   if (outcome === "passed" || externalOrderId !== "") {
     assert(EXTERNAL_ORDER_ID_RE.test(externalOrderId), `Invalid externalOrderId in summary.json: "${externalOrderId}"`);
     assert(!isKnownRawCard(externalOrderId), `externalOrderId collides with known raw bank card`);
   }
+  assert(summary.allowedOrderIds === undefined || Array.isArray(summary.allowedOrderIds), "Invalid allowedOrderIds in summary.json: expected array");
   const rawAllowed = Array.isArray(summary.allowedOrderIds)
-    ? summary.allowedOrderIds.map((v) => String(v ?? "").trim())
+    ? summary.allowedOrderIds.map((v) => (typeof v === "string" ? v.trim() : ""))
     : externalOrderId ? [externalOrderId] : [];
   let allowedOrderIds: string[];
   if (outcome === "failed") {
     for (const oid of rawAllowed) assert(!isKnownRawCard(oid), `allowedOrderId collides with known raw bank card`);
     allowedOrderIds = [...new Set([...(externalOrderId ? [externalOrderId] : []), ...rawAllowed].filter((oid) => EXTERNAL_ORDER_ID_RE.test(oid)))];
   } else {
+    if (Array.isArray(summary.allowedOrderIds)) {
+      for (const v of summary.allowedOrderIds) assert(typeof v === "string", "Invalid allowedOrderId in summary.json: expected string");
+    }
     allowedOrderIds = [...new Set([externalOrderId, ...rawAllowed])];
     for (const oid of allowedOrderIds) {
       assert(EXTERNAL_ORDER_ID_RE.test(oid), `Invalid allowedOrderId in summary.json: "${oid}"`);
@@ -275,6 +303,9 @@ export async function verifyRunArtifacts(params: {
   const dedicatedValidator = outcome === "passed" ? dedicatedValidators[scenarioId] : undefined;
   if (dedicatedValidator) {
     const res = await dedicatedValidator({ runDir, summary });
+    if (scenarioId === "P2-stability-soak") {
+      assert(res.financialSummary.ledgerTotalDebitFen > 0, "P2-stability-soak: ledgerTotalDebitFen must be > 0");
+    }
     return {
       summary,
       outcome,
@@ -593,10 +624,6 @@ export async function recordRunFromDirectory(params: {
   const failureDetail = isRecord(verified.summary.failureDetail) ? verified.summary.failureDetail : null;
   const lastPassed = [...steps].reverse().find((s) => s.verdict === "passed")?.stepId ?? null;
   const firstFailed = steps.find((s) => s.verdict === "failed" || s.verdict === "env_blocked");
-  const pickNonEmpty = (...vals: unknown[]): string | null => {
-    for (const v of vals) if (typeof v === "string" && v.trim().length > 0) return v;
-    return null;
-  };
 
   const baseReceipt: Omit<AcceptanceReceipt, "receiptDigest" | "receiptKind"> = {
     schemaVersion: 1,
@@ -623,7 +650,7 @@ export async function recordRunFromDirectory(params: {
     packageTreeHashes: treeState.packageTreeHashes,
     validatorDigest: treeState.validatorDigest,
     orderRef: {
-      externalOrderId: normalizeOrderId(verified.summary.externalOrderId),
+      externalOrderId: parseSummaryExternalOrderId(verified.summary.externalOrderId),
       orderId: typeof chain.orderId === "string" ? chain.orderId : null,
       packageId: typeof chain.packageId === "string" ? chain.packageId : null,
       settlementBatchId: typeof chain.settlementBatchId === "string" ? chain.settlementBatchId : null,

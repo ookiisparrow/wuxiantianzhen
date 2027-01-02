@@ -2816,6 +2816,71 @@ test("failed runs allow empty externalOrderId and filtered allowedOrderIds while
       redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] },
     });
     assert.throws(() => validateReceiptIntegrity(forgedFailedBadOid, "failed-bad-oid"), /externalOrderId/);
+
+    for (const [label, extVal] of [
+      ["empty_array", []],
+      ["single_elem_array", ["6926200087248621581"]],
+      ["whitespace_only", "   "],
+    ]) {
+      fs.writeFileSync(
+        path.join(tmpRun, "summary.json"),
+        JSON.stringify({
+          ok: false,
+          verdict: "失败",
+          gitHead: liveTree.gitHead,
+          runId: `p2-bad-ext-${label}`,
+          externalOrderId: extVal,
+          allowedOrderIds: [],
+          failedStep: "1　模糊测试500轮",
+          failureClass: "product_bug",
+          errorMessage: "boom",
+          evidenceHashes: { "01-fuzz-500.tap.log": logHash },
+          steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+        }),
+        "utf8",
+      );
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpRun }), /Invalid externalOrderId/, `expected rejection for ${label}`);
+    }
+
+    fs.writeFileSync(
+      path.join(tmpRun, "summary.json"),
+      JSON.stringify({
+        ok: false,
+        verdict: "失败",
+        gitHead: liveTree.gitHead,
+        watchedTreeHash: liveTree.watchedTreeHash,
+        watchedWorktreeClean: true,
+        packageTreeHashes: liveTree.packageTreeHashes,
+        runId: "p2-empty-detail-err",
+        externalOrderId: "",
+        allowedOrderIds: [],
+        failedStep: "1　模糊测试500轮",
+        errorMessage: "ENV_BLOCKED_port_busy",
+        failureDetail: { failedStep: "1　模糊测试500轮", error: "" },
+        evidenceHashes: { "01-fuzz-500.tap.log": logHash },
+        steps: [{ step: "1　模糊测试500轮", verdict: "失败", evidence: "01-fuzz-500.tap.log" }],
+      }),
+      "utf8",
+    );
+    const envBlockedRec = await recordRunFromDirectory({
+      repoRoot: tmpRepo,
+      scenarioId: "P2-stability-soak",
+      runDir: tmpRun,
+      commitMilestone: false,
+    });
+    assert.equal(envBlockedRec.receipt.failureClass, "env_blocked");
+    assert.equal(envBlockedRec.receipt.firstBreakpoint?.reason, "ENV_BLOCKED_port_busy");
+
+    for (const [label, overrides, pattern] of [
+      ["passed_non_array_allowedOrderIds", { redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: "not-an-array" } }, /allowedOrderIds must be an array/],
+      ["passed_nested_array_allowedOrderIds", { redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [["6926123287248621582"]] } }, /invalid allowedOrderId/],
+      ["failed_invalid_failureClass", { receiptKind: "local", outcome: "failed", failureClass: "forged_class", firstBreakpoint: { stepId: "1", reason: "r", issueRef: null }, lastPassedStep: null, financialSummary: null, orderRef: { externalOrderId: "", orderId: null, packageId: null, settlementBatchId: null }, redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] } }, /valid failureClass/],
+      ["failed_empty_breakpoint", { receiptKind: "local", outcome: "failed", failureClass: "product_bug", firstBreakpoint: {}, lastPassedStep: null, financialSummary: null, orderRef: { externalOrderId: "", orderId: null, packageId: null, settlementBatchId: null }, redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] } }, /valid firstBreakpoint/],
+      ["failed_numeric_lastPassedStep", { receiptKind: "local", outcome: "failed", failureClass: "product_bug", firstBreakpoint: { stepId: "1", reason: "r", issueRef: null }, lastPassedStep: 123, financialSummary: null, orderRef: { externalOrderId: "", orderId: null, packageId: null, settlementBatchId: null }, redactionAudit: { scannedFiles: 1, piiLeakCount: 0, allowedOrderIds: [] } }, /invalid lastPassedStep/],
+    ]) {
+      const forged = makeMinimalValidReceipt(REPO_ROOT, "P0-single-order", overrides);
+      assert.throws(() => validateReceiptIntegrity(forged, label), pattern, `expected rejection for ${label}`);
+    }
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
     fs.rmSync(tmpRun, { recursive: true, force: true });
