@@ -326,6 +326,15 @@ export const PRIMARY_BRANCH_BY_SCENARIO: Readonly<Partial<Record<ScenarioId, str
   "P2-stability-soak": "walCrashBranch",
 });
 
+const REQUIRED_BRANCH_KEYS_BY_SCENARIO: Readonly<Partial<Record<ScenarioId, readonly string[]>>> = Object.freeze({
+  "P1-01-reassign": ["control", "rejectBranch", "timeoutBranch"],
+  "P1-02-rework": ["control", "rejectReworkBranch", "duplicatePhotoBranch"],
+  "P1-03-cancel-restock": ["control", "prePickupCancelBranch", "postPickupInterceptBranch"],
+  "P1-04-return-resale": ["control", "returnResaleBranch"],
+  "P1-05-yarn-claim": ["control", "claimBatchA", "claimBatchB"],
+  "P2-stability-soak": ["walCrashBranch", "dupCallbackBranch", "concurrentSettleBranch"],
+});
+
 interface BranchOwnershipTuple {
   label: string;
   orderId: string;
@@ -345,6 +354,13 @@ function requireExactNonEmptyString(value: unknown, label: string): string {
   const trimmed = value.trim();
   assert(trimmed.length > 0 && trimmed === value, `${label} must be a non-empty trimmed string`);
   return value;
+}
+
+function normalizeExactStringSet(raw: unknown, label: string): string[] {
+  assert(Array.isArray(raw) && raw.length > 0, `${label} must be a non-empty string array`);
+  return [...new Set(raw.map((item, idx) => requireExactNonEmptyString(item, `${label}[${idx}]`)))].sort((a, b) =>
+    a.localeCompare(b),
+  );
 }
 
 function assertHexGitHeadPrefix(actual: unknown, expected: string, label: string): void {
@@ -386,6 +402,27 @@ function extractBranchOwnershipTuples(scenarioId: ScenarioId, summary: Record<st
       primaryTuple !== null,
       `${scenarioId}: summary.branches missing required primary branch "${primaryBranchKey}"`,
     );
+    const requiredBranchKeys = REQUIRED_BRANCH_KEYS_BY_SCENARIO[scenarioId];
+    assert(requiredBranchKeys !== undefined, `${scenarioId}: missing required branch key contract`);
+    assert.deepEqual(
+      Object.keys(summary.branches).sort((a, b) => a.localeCompare(b)),
+      [...requiredBranchKeys].sort((a, b) => a.localeCompare(b)),
+      `${scenarioId}: summary.branches keys must exactly match [${requiredBranchKeys.join(", ")}]`,
+    );
+    const seenOrders = new Set<string>();
+    const seenPackages = new Set<string>();
+    const seenExternalOrders = new Set<string>();
+    for (const tuple of out) {
+      assert(!seenOrders.has(tuple.orderId), `${scenarioId}: duplicate orderId "${tuple.orderId}" across summary.branches`);
+      assert(!seenPackages.has(tuple.packageId), `${scenarioId}: duplicate packageId "${tuple.packageId}" across summary.branches`);
+      assert(
+        !seenExternalOrders.has(tuple.externalOrderId),
+        `${scenarioId}: duplicate externalOrderId "${tuple.externalOrderId}" across summary.branches`,
+      );
+      seenOrders.add(tuple.orderId);
+      seenPackages.add(tuple.packageId);
+      seenExternalOrders.add(tuple.externalOrderId);
+    }
 
     const chain = isRecord(summary.chain) ? summary.chain : null;
     assert(chain, `${scenarioId}: summary.json missing chain object`);
@@ -432,6 +469,70 @@ function extractBranchOwnershipTuples(scenarioId: ScenarioId, summary: Record<st
   return [{ label: "chain", orderId, packageId, externalOrderId, fulfillWeaverId }];
 }
 
+function assertDoctorAndAllowedOrderIdsBinding(params: {
+  scenarioId: ScenarioId;
+  doctorDoc: Record<string, unknown>;
+  summary: Record<string, unknown>;
+  tuples: readonly BranchOwnershipTuple[];
+}): void {
+  const { scenarioId, doctorDoc, summary, tuples } = params;
+  const isMultiBranch = Object.hasOwn(PRIMARY_BRANCH_BY_SCENARIO, scenarioId);
+  if (isMultiBranch) {
+    const expectedIds = tuples.map((t) => t.externalOrderId);
+    if (scenarioId === "P1-04-return-resale" && isRecord(summary.branches) && isRecord(summary.branches.returnResaleBranch)) {
+      const resaleExt = summary.branches.returnResaleBranch.resaleExternalOrderId;
+      if (resaleExt !== undefined) {
+        expectedIds.push(
+          requireExactNonEmptyString(resaleExt, `${scenarioId}: summary.branches.returnResaleBranch.resaleExternalOrderId`),
+        );
+      }
+    }
+    const expectedAllowed = [...new Set(expectedIds)].sort((a, b) => a.localeCompare(b));
+    const doctorAllowed = normalizeExactStringSet(doctorDoc.allowedOrderIds, `${scenarioId}: 00-doctor.json allowedOrderIds`);
+    const summaryAllowed = normalizeExactStringSet(summary.allowedOrderIds, `${scenarioId}: summary.allowedOrderIds`);
+    assert.deepEqual(
+      doctorAllowed,
+      summaryAllowed,
+      `${scenarioId}: 00-doctor.json allowedOrderIds mismatch against summary.allowedOrderIds`,
+    );
+    assert.deepEqual(
+      summaryAllowed,
+      expectedAllowed,
+      `${scenarioId}: summary.allowedOrderIds must exactly match scenario branch externalOrderIds`,
+    );
+    return;
+  }
+
+  const expectedExtId = tuples[0]!.externalOrderId;
+  const hasDoctorExt = doctorDoc.externalOrderId !== undefined;
+  const hasDoctorAllowed = doctorDoc.allowedOrderIds !== undefined;
+  assert(
+    hasDoctorExt || hasDoctorAllowed,
+    `${scenarioId}: 00-doctor.json must bind externalOrderId or allowedOrderIds`,
+  );
+  if (hasDoctorExt) {
+    assert.equal(
+      doctorDoc.externalOrderId,
+      expectedExtId,
+      `${scenarioId}: 00-doctor.json externalOrderId mismatch against summary.externalOrderId`,
+    );
+  }
+  if (hasDoctorAllowed) {
+    assert.deepEqual(
+      normalizeExactStringSet(doctorDoc.allowedOrderIds, `${scenarioId}: 00-doctor.json allowedOrderIds`),
+      [expectedExtId],
+      `${scenarioId}: 00-doctor.json allowedOrderIds must exactly match [summary.externalOrderId]`,
+    );
+  }
+  if (summary.allowedOrderIds !== undefined) {
+    assert.deepEqual(
+      normalizeExactStringSet(summary.allowedOrderIds, `${scenarioId}: summary.allowedOrderIds`),
+      [expectedExtId],
+      `${scenarioId}: summary.allowedOrderIds must exactly match [summary.externalOrderId]`,
+    );
+  }
+}
+
 export function assertBundleCrossSnapshotProvenanceAndOwnership(params: {
   scenarioId: ScenarioId;
   runDir: string;
@@ -445,24 +546,23 @@ export function assertBundleCrossSnapshotProvenanceAndOwnership(params: {
 
   const doctorPath = path.join(runDir, "00-doctor.json");
   assert(fs.existsSync(doctorPath), `${scenarioId}: missing required 00-doctor.json`);
+  assert(fs.lstatSync(doctorPath).isFile(), `${scenarioId}: 00-doctor.json must be a regular file`);
   const doctorDoc = readJsonObjectStrict(doctorPath);
   assert.equal(doctorDoc.strictAuth, true, `${scenarioId}: 00-doctor.json strictAuth must be true`);
   assert.equal(doctorDoc.runId, runId, `${scenarioId}: 00-doctor.json runId mismatch`);
   assertHexGitHeadPrefix(doctorDoc.gitHead, gitHead, `${scenarioId}:00-doctor.json`);
-  if (Array.isArray(doctorDoc.allowedOrderIds) && Array.isArray(summary.allowedOrderIds)) {
-    assert.deepEqual(
-      [...new Set(doctorDoc.allowedOrderIds.map(String))].sort(),
-      [...new Set(summary.allowedOrderIds.map(String))].sort(),
-      `${scenarioId}: 00-doctor.json allowedOrderIds mismatch against summary.allowedOrderIds`,
-    );
-  }
 
   const tuples = extractBranchOwnershipTuples(scenarioId, summary);
-  const snapshotFiles = fs
+  assertDoctorAndAllowedOrderIdsBinding({ scenarioId, doctorDoc, summary, tuples });
+
+  const snapshotEntries = fs
     .readdirSync(runDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && /^db-snapshot-.*\.json$/.test(entry.name))
-    .map((entry) => entry.name)
-    .sort((a, b) => a.localeCompare(b));
+    .filter((entry) => /^db-snapshot-.*\.json$/.test(entry.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const snapshotFiles = snapshotEntries.map((entry) => {
+    assert(entry.isFile(), `${scenarioId}: ${entry.name} must be a regular file`);
+    return entry.name;
+  });
   assert(snapshotFiles.length >= 1, `${scenarioId}: expected >= 1 db-snapshot-*.json in ${runDir}`);
 
   for (const snapFile of snapshotFiles) {
@@ -515,8 +615,18 @@ export function assertBundleCrossSnapshotProvenanceAndOwnership(params: {
         `${scenarioId}:${snapFile}:${br.label} package.assignedWeaverId mismatch`,
       );
 
-      const extIdx = externalOrderIndex.find((x) => x._id === `douyin_online:${br.externalOrderId}`);
-      assert(extIdx, `${scenarioId}:${snapFile}:${br.label} missing externalOrderIndex douyin_online:${br.externalOrderId}`);
+      const extIdxMatches = externalOrderIndex.filter(
+        (x) =>
+          x._id === `douyin_online:${br.externalOrderId}` ||
+          (x.indexPurpose !== "resale_dedup" && (x.orderId === br.orderId || x.packageId === br.packageId)),
+      );
+      assert.equal(
+        extIdxMatches.length,
+        1,
+        `${scenarioId}:${snapFile}:${br.label} expected 1 unique externalOrderIndex for (${br.externalOrderId}, ${br.orderId}, ${br.packageId}), got ${extIdxMatches.length}`,
+      );
+      const extIdx = extIdxMatches[0]!;
+      assert.equal(extIdx._id, `douyin_online:${br.externalOrderId}`, `${scenarioId}:${snapFile}:${br.label} externalOrderIndex._id mismatch`);
       assert.equal(extIdx.orderId, br.orderId, `${scenarioId}:${snapFile}:${br.label} externalOrderIndex.orderId mismatch`);
       assert.equal(extIdx.packageId, br.packageId, `${scenarioId}:${snapFile}:${br.label} externalOrderIndex.packageId mismatch`);
     }
