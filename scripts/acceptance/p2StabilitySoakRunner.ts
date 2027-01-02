@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { REPO_ROOT } from "../sim/_lib/cloudSim.ts";
+import { assertPlanB30DayReportAndDb } from "../sim/_lib/planBP2Benchmarks.ts";
+import { percentile } from "../sim/_lib/cloudSim.ts";
 import { computeSoakPersistedDbAudit } from "../sim/_lib/unattendedSoakChecks.ts";
 import {
   P2_FORMAL_MODELS,
@@ -214,7 +216,13 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     );
     assert.equal(planBRes.status, 0, `run-plan-b-30day.ts exited ${planBRes.status}: ${planBRes.stderr.slice(-800)}`);
     const planBJson = JSON.parse(fs.readFileSync(planBJsonPath, "utf8")) as Record<string, unknown>;
-    assert.equal(planBJson.ok, true, "plan-b ok must be true");
+    const { totalDouyinOrders: planBTotalDouyinOrders } = assertPlanB30DayReportAndDb({
+      planB: planBJson,
+      planBDbPath,
+      expectedRunId: runId,
+      expectedGitHead: liveTree.gitHead,
+      calcPercentile: percentile,
+    });
     const p2T = isRecord(planBJson.p2Thresholds) ? planBJson.p2Thresholds : {};
     const wave = isRecord(p2T.wave20SyncReconcile) ? p2T.wave20SyncReconcile : {};
     const freshWave = isRecord(p2T.wave20FreshOrderReconcile) ? p2T.wave20FreshOrderReconcile : {};
@@ -233,10 +241,9 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     currentStepLabel = "5　账本与库存核验";
     console.log("[P2 5/6] Auditing persisted double-entry ledger & domain invariants...");
     const finalSnapPath = path.join(outDir, "db-snapshot-final.json");
-    const scaleObj = isRecord(planBJson.scale) ? planBJson.scale : {};
     const soakStackAudit = computePersistedLedgerAndDomainAudit(finalSnapPath, "db-snapshot-final.json");
     const planB30DayAudit = computePersistedLedgerAndDomainAudit(planBDbPath, "plan-b-30day-persisted-db.json", {
-      expectedDouyinOrders: Number(scaleObj.totalDouyinOrders),
+      expectedDouyinOrders: planBTotalDouyinOrders,
     });
     const soak72hAudit = computeSoakPersistedDbAudit(soakDbPath, "soak-72h-persisted-db.json", {
       expectedRunId: runId,

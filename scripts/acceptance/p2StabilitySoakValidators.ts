@@ -277,12 +277,17 @@ export function computePersistedLedgerAndDomainAudit(
   assertNoNegativeYarnFloorOverride(configDocs, label, "config");
 
   const ledgerCheck = verifyPersistedDoubleEntryLedger(dbFilePath);
-  const orderIdSet = new Set(orders.map((o) => String(o._id ?? "")));
+  let droppedOrderCount = 0;
+  const orderIdSet = new Set<string>();
+  for (const o of orders) {
+    const oid = String(o._id ?? "");
+    if (!oid || orderIdSet.has(oid)) droppedOrderCount += 1;
+    orderIdSet.add(oid);
+  }
   const pkgIdSet = new Set(orderPackages.map((p) => String(p._id ?? "")));
   const extIdxMap = new Map(externalOrderIndex.map((x) => [String(x._id ?? ""), x]));
 
   const douyinOrders = orders.filter((o) => o.channel === "douyin_online" && typeof o.externalOrderId === "string" && o.externalOrderId.length > 0);
-  let droppedOrderCount = 0;
   if (opts?.expectedDouyinOrders !== undefined && douyinOrders.length !== opts.expectedDouyinOrders) {
     droppedOrderCount += Math.abs(opts.expectedDouyinOrders - douyinOrders.length);
   }
@@ -796,7 +801,7 @@ export function validateP2StabilitySoakArtifacts(params: {
     formalLog: path.join(runDir, "06-formal-tlc.log"),
   };
   for (const fp of Object.values(reqFiles)) {
-    assert(fs.existsSync(fp), `Missing required P2 artifact: ${path.basename(fp)}`);
+    assert(fs.existsSync(fp) && fs.lstatSync(fp).isFile(), `Missing required regular P2 artifact: ${path.basename(fp)}`);
   }
 
   const fuzz = readJsonObject(reqFiles.fuzzJson);

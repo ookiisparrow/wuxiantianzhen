@@ -135,15 +135,21 @@ async function main(): Promise<void> {
       "run-id": { type: "string" },
       "git-head": { type: "string" },
     },
-    strict: false,
+    strict: true,
     allowPositionals: false,
   });
   const tStart = performance.now();
-  const runId = typeof cli.values["run-id"] === "string" && cli.values["run-id"].trim()
-    ? cli.values["run-id"].trim()
-    : `sim-plan-b-${Date.now()}`;
-  const gitHead = typeof cli.values["git-head"] === "string" && cli.values["git-head"].trim()
-    ? cli.values["git-head"].trim()
+  const rawRunId = cli.values["run-id"];
+  if (rawRunId !== undefined && rawRunId.trim().length === 0) {
+    throw new Error("--run-id must be a non-empty string when specified");
+  }
+  const runId = rawRunId !== undefined ? rawRunId.trim() : `sim-plan-b-${Date.now()}`;
+  const rawGitHead = cli.values["git-head"];
+  if (rawGitHead !== undefined && !/^[0-9a-f]{7,40}$/i.test(rawGitHead.trim())) {
+    throw new Error(`--git-head must be a 7-40 hex SHA, got "${rawGitHead}"`);
+  }
+  const gitHead = rawGitHead !== undefined
+    ? rawGitHead.trim()
     : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-sim-plan-b-"));
   const tmpDataDir = path.join(tmpRoot, "data"), tmpHotFolder = path.join(tmpRoot, "hotfolder");

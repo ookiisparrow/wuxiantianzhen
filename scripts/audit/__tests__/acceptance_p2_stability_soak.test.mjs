@@ -356,7 +356,7 @@ function buildSyntheticP2Bundle(runDir) {
       day: i + 1,
       newDouyinOrders: i < 10 ? 160 : i === 10 || i === 11 ? 2485 : i === 28 ? 100 : i === 29 ? 100 : 100,
     })),
-    refundStorm: { refundedDouyinOrders: 1548, refundRatePct: 18.49 },
+    refundStorm: { refundedDouyinOrders: 1510, refundRatePct: 18.04 },
     integrity: { duplicateOrders: 0, duplicateShipments: 0, orphanedPackages: 0, orphanedShipments: 0, strandedCancelPickupPending: 0, anomaliesCount: 0 },
     p2Thresholds: {
       wave20SyncReconcile: {
@@ -379,7 +379,7 @@ function buildSyntheticP2Bundle(runDir) {
         allShippingCost350Fen: true,
         billKeyPrefix: "BILL_FRESH_W",
         samplesMs: [110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 230],
-        p50Ms: 165,
+        p50Ms: 160,
         p95Ms: 230,
         maxMs: 230,
       },
@@ -1982,6 +1982,60 @@ test("BP16-17 (#384): validator rejects <100 daily orders, missing/failed fresh-
       /plan-b-30day-persisted-db\.json runId mismatch/,
     );
     assert.ok(badStepContractDb);
+
+    // /interrogate regression cases
+    const fakeBillKeyDb = structuredClone(baseDb);
+    fakeBillKeyDb.collections.shipments[1].reconciledBillKeys = ["BILL_FRESH_W_FAKE"];
+    const cancelledFreshPkgDb = structuredClone(baseDb);
+    cancelledFreshPkgDb.collections.orderPackages[1511].status = "cancelled_full";
+    const missingRefundStorm = structuredClone(b.planBJson);
+    delete missingRefundStorm.refundStorm;
+    const oooSixProbes = structuredClone(b.planBJson);
+    oooSixProbes.p2Thresholds.outOfOrderReplay = {
+      probesCount: 6,
+      wrongStateCount: 0,
+      probes: Array.from({ length: 6 }, (_, i) => ({ name: `p_${i}`, ok: true, detail: "ok" })),
+    };
+    const oooWsDup = structuredClone(b.planBJson);
+    oooWsDup.p2Thresholds.outOfOrderReplay.probes[7].name = ` ${oooWsDup.p2Thresholds.outOfOrderReplay.probes[0].name} `;
+    const inflatedSeed = structuredClone(b.planBJson);
+    inflatedSeed.scale.seedDouyinOrders = 5370;
+    inflatedSeed.scale.simDouyinOrders = 3000;
+    inflatedSeed.dailyThroughput = Array.from({ length: 30 }, (_, i) => ({ day: i + 1, newDouyinOrders: 100 }));
+    const boolDayCoercion = structuredClone(b.planBJson);
+    boolDayCoercion.dailyThroughput[0].day = true;
+    const junkStockDb = structuredClone(baseDb);
+    junkStockDb.collections.weaverStock = [null];
+    const mismatchedRefundDb = structuredClone(b.planBJson);
+    mismatchedRefundDb.refundStorm.refundRatePct = 19.5;
+    const reversedDays = structuredClone(b.planBJson);
+    reversedDays.dailyThroughput = [...b.planBJson.dailyThroughput].reverse();
+    const interrogateCases = [
+      ["malformed BILL_FRESH_W_FAKE", { "plan-b-30day-persisted-db.json": JSON.stringify(fakeBillKeyDb) }, /malformed BILL_FRESH_W/i],
+      ["fresh shipment on cancelled package", { "plan-b-30day-persisted-db.json": JSON.stringify(cancelledFreshPkgDb) }, /cancelled package/i],
+      ["missing refundStorm", { "03-plan-b-30day.json": JSON.stringify(missingRefundStorm) }, /missing refundStorm/i],
+      ["ooo probesCount=6 (<8)", { "03-plan-b-30day.json": JSON.stringify(oooSixProbes) }, /probesCount must be >= 8/i],
+      ["ooo whitespace duplicate probe name", { "03-plan-b-30day.json": JSON.stringify(oooWsDup) }, /duplicate probe name/i],
+      ["seedDouyinOrders inflation", { "03-plan-b-30day.json": JSON.stringify(inflatedSeed) }, /seedDouyinOrders/i],
+      ["day:true boolean coercion", { "03-plan-b-30day.json": JSON.stringify(boolDayCoercion) }, /safe integer/i],
+      ["weaverStock:[null] junk", { "plan-b-30day-persisted-db.json": JSON.stringify(junkStockDb) }, /weaverStock/i],
+      ["report vs DB refund rate mismatch", { "03-plan-b-30day.json": JSON.stringify(mismatchedRefundDb) }, /refund rate/i],
+      ["reversed dailyThroughput order", { "03-plan-b-30day.json": JSON.stringify(reversedDays) }, /ordered days 1\.\.30/i],
+    ];
+    for (const [label, overrides, pattern] of interrogateCases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `interrogate case "${label}" was not rejected`);
+    }
+
+    const { saveSanitizedPlanBDb } = await import("../../sim/_lib/planBP2Benchmarks.ts");
+    const provSrc = path.join(tmpDir, "raw-prov.json");
+    const provOut = path.join(tmpDir, "out-prov.json");
+    fs.writeFileSync(provSrc, JSON.stringify({ runId: "stale-id", gitHead: "0000000000000000", collections: { orders: [{ externalOrderId: "74927996201966010016" }] } }));
+    saveSanitizedPlanBDb(provSrc, provOut, { runId: "real-id", gitHead: "abcdef1234567890" });
+    const provRes = JSON.parse(fs.readFileSync(provOut, "utf8"));
+    assert.equal(provRes.runId, "real-id");
+    assert.equal(provRes.gitHead, "abcdef1234567890");
+    assert.match(provRes.collections.orders[0].externalOrderId, /^DY_P2_/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
