@@ -148,9 +148,17 @@ async function main(): Promise<void> {
   if (rawGitHead !== undefined && !/^[0-9a-f]{7,40}$/i.test(rawGitHead.trim())) {
     throw new Error(`--git-head must be a 7-40 hex SHA, got "${rawGitHead}"`);
   }
-  const gitHead = rawGitHead !== undefined
-    ? rawGitHead.trim()
-    : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  let gitHead: string;
+  if (rawGitHead !== undefined) {
+    gitHead = rawGitHead.trim();
+  } else {
+    try {
+      gitHead = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to resolve git HEAD (${msg}); pass --git-head <7-40 hex SHA> when running outside a git checkout`);
+    }
+  }
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-sim-plan-b-"));
   const tmpDataDir = path.join(tmpRoot, "data"), tmpHotFolder = path.join(tmpRoot, "hotfolder");
   fs.mkdirSync(tmpDataDir, { recursive: true }); fs.mkdirSync(tmpHotFolder, { recursive: true });

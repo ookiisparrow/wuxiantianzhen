@@ -567,7 +567,7 @@ export function assertBundleCrossSnapshotProvenanceAndOwnership(params: {
     } catch {
       stat = null;
     }
-    if (!stat) continue;
+    assert(stat, `${scenarioId}: missing required provenance artifact ${artName}`);
     assert(stat.isFile(), `${scenarioId}: ${artName} must be a regular file`);
     const artDoc = readJsonObjectStrict(artPath);
     assert.equal(artDoc.runId, runId, `${scenarioId}:${artName} runId mismatch`);

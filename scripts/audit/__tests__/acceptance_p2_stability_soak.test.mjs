@@ -1983,6 +1983,18 @@ test("BP16-17 (#384): validator rejects <100 daily orders, missing/failed fresh-
     );
     assert.ok(badStepContractDb);
 
+    const { assertBundleCrossSnapshotProvenanceAndOwnership } = await import("../../acceptance/stepContracts.ts");
+    for (const missingArt of ["03-plan-b-30day.json", "plan-b-30day-persisted-db.json"]) {
+      const sMissing = b.writeFiles({});
+      fs.unlinkSync(path.join(tmpDir, missingArt));
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P2-stability-soak", runDir: tmpDir, summary: sMissing }),
+        new RegExp(`missing required provenance artifact ${missingArt.replace(".", "\\.")}`),
+        `assertBundleCrossSnapshotProvenanceAndOwnership must reject missing ${missingArt}`,
+      );
+    }
+    b.writeFiles({});
+
     // /interrogate regression cases
     const fakeBillKeyDb = structuredClone(baseDb);
     fakeBillKeyDb.collections.shipments[1].reconciledBillKeys = ["BILL_FRESH_W_FAKE"];
