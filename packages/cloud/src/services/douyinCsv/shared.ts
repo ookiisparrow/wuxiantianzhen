@@ -2,14 +2,14 @@ import {
   COLLECTIONS, AppError, ERROR_CODES,
   type DoudianInternalFlagColor, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow,
   type DouyinRefundCsvRow, type DouyinShippingBillInputRow, type ExpectedSenderAddress,
-  type ExternalOrderIndexDoc, type Fen, type ShipmentDoc, type ShipmentId, type TicketDoc, type TrackingNo, type UserDoc,
+  type ExternalOrderIndexDoc, type Fen, type OrderPackageDoc, type ShipmentDoc, type ShipmentId, type TicketDoc, type TrackingNo, type UserDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { runBounded } from "../../kit/concurrency.ts";
 import { findWhereChunked, type DbAdapter } from "../../kit/db.ts";
 import {
   classifyExternalOrderIndex, extractDouyinExternalOrderId, getExternalOrderIndices, pushToMapList,
-  resaleMismatchDlqId, resaleMismatchTicketId, type ResaleDedupMatchOutcome,
+  resaleMismatchDlqId, resaleMismatchTicketId, summarizeSingleSkuPackageItems, type ResaleDedupMatchOutcome,
 } from "../../kit/orderLifecycle.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
 
@@ -172,13 +172,53 @@ export function buildResaleConflictError(
   };
 }
 
+export function buildParentResaleConflictError(
+  p: { externalOrderId: string; parentExternalOrderId: string; actualSkuCode: string; actualQty: number },
+  parentIdx: ExternalOrderIndexDoc,
+  fallbackPkg?: Pick<OrderPackageDoc, "itemsSnapshot"> | null,
+): DouyinResaleConflictError {
+  const fallbackExp = (!parentIdx.resaleExpectedSkuCode || !parentIdx.resaleExpectedQty) && fallbackPkg
+    ? summarizeSingleSkuPackageItems(fallbackPkg.itemsSnapshot)
+    : null;
+  const expectedSkuCode = parentIdx.resaleExpectedSkuCode ?? fallbackExp?.skuCode;
+  const expectedQty = parentIdx.resaleExpectedQty ?? fallbackExp?.qty;
+  const refundId = parentIdx.resaleRefundId ? String(parentIdx.resaleRefundId) : "";
+  return {
+    externalOrderId: p.externalOrderId,
+    parentExternalOrderId: p.parentExternalOrderId,
+    resaleRefundId: refundId,
+    ...(expectedSkuCode ? { expectedSkuCode } : {}),
+    ...(expectedQty !== undefined ? { expectedQty } : {}),
+    actualSkuCode: p.actualSkuCode,
+    actualQty: p.actualQty,
+    reason: `父单号 ${p.parentExternalOrderId} 已被退货重售占号（退货单 ${refundId}），多SKU/合成子单 ${p.externalOrderId} 已隔离防重发与退单遮蔽，请改绑具体子单号`,
+  };
+}
+
 export async function recordDouyinResaleMismatchAlerts(
   db: DbAdapter,
   conflicts: readonly DouyinResaleConflictError[],
   nowUtcMs: number,
-): Promise<void> {
-  if (conflicts.length === 0) return;
-  await runBounded(conflicts.slice(0, 100), 8, async (c) => {
+): Promise<DouyinResaleConflictError[]> {
+  if (conflicts.length === 0) return [];
+  const lookupIds = conflicts.flatMap((c) => (c.parentExternalOrderId ? [c.externalOrderId, c.parentExternalOrderId] : [c.externalOrderId]));
+  const liveMap = await getExternalOrderIndices(db, lookupIds, "dedup");
+  const liveConflicts: DouyinResaleConflictError[] = [];
+  const alertsByBoundKey = new Map<string, DouyinResaleConflictError>();
+  const matchesLiveResale = (extId: string | undefined, refundId: string): boolean => {
+    if (!extId) return false;
+    const idx = liveMap.get(extId);
+    return Boolean(idx && classifyExternalOrderIndex(idx).kind === "resale_dedup" && String(idx.resaleRefundId ?? "") === refundId);
+  };
+  for (const c of conflicts) {
+    const boundKey = matchesLiveResale(c.externalOrderId, c.resaleRefundId)
+      ? c.externalOrderId
+      : (matchesLiveResale(c.parentExternalOrderId, c.resaleRefundId) ? c.parentExternalOrderId : undefined);
+    if (!boundKey) continue;
+    liveConflicts.push(c);
+    if (!alertsByBoundKey.has(boundKey)) alertsByBoundKey.set(boundKey, c);
+  }
+  await runBounded([...alertsByBoundKey.entries()].slice(0, 100), 8, async ([boundKey, c]) => {
     const metaPayload: Record<string, unknown> = {
       externalOrderId: c.externalOrderId,
       ...(c.parentExternalOrderId ? { parentExternalOrderId: c.parentExternalOrderId } : {}),
@@ -189,28 +229,29 @@ export async function recordDouyinResaleMismatchAlerts(
       actualQty: c.actualQty,
     };
     await recordDeadLetter(db, {
-      id: resaleMismatchDlqId(c.externalOrderId),
+      id: resaleMismatchDlqId(boundKey),
       service: "douyin_csv",
       operation: "douyin_resale_mismatch",
-      targetId: c.externalOrderId,
+      targetId: boundKey,
       errorMessage: c.reason,
       payload: metaPayload,
       nowUtcMs,
     });
     await ensureCriticalAlertTicket(db, {
-      _id: resaleMismatchTicketId(c.externalOrderId),
+      _id: resaleMismatchTicketId(boundKey),
       userId: "admin",
       role: "admin",
       type: "after_sale",
-      relatedId: c.resaleRefundId || c.externalOrderId,
+      relatedId: c.resaleRefundId || boundKey,
       nowUtcMs,
-      content: `抖店重售占号明细冲突（订单 ${c.externalOrderId}，退货单 ${c.resaleRefundId}）：${c.reason}，已隔离进死信队列 douyin_resale_mismatch，请人工核对并通过重售纠错改绑释放错单`,
+      content: `抖店重售占号明细冲突（订单 ${boundKey}，退货单 ${c.resaleRefundId}）：${c.reason}，已隔离进死信队列 douyin_resale_mismatch，请人工核对并通过重售纠错改绑释放错单`,
     });
     await emitAdminSystemAlert(db, {
-      alertId: `alrt_dy_resale_mismatch_${c.externalOrderId}`,
+      alertId: `alrt_dy_resale_mismatch_${boundKey}`,
       scene: "douyin_resale_mismatch",
-      payload: { ...metaPayload, reason: c.reason },
+      payload: { ...metaPayload, boundExternalOrderId: boundKey, reason: c.reason },
       nowUtcMs,
     });
   });
+  return liveConflicts;
 }

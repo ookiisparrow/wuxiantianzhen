@@ -29,7 +29,7 @@ import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { atomicSpecValidatedTransition } from "../kit/transition.ts";
 import {
-  MAX_CSV_BATCH_ROWS, buildResaleConflictError, collectDouyinLookupIds, ensureCriticalAlertTicket, isPlainRowObject,
+  MAX_CSV_BATCH_ROWS, buildParentResaleConflictError, buildResaleConflictError, collectDouyinLookupIds, ensureCriticalAlertTicket, isPlainRowObject,
   isValidEpochMs, recordDouyinResaleMismatchAlerts, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
   type DouyinImportPreview, type DouyinResaleConflictError, type LogisticsUpdateCounts,
 } from "./douyinCsv/shared.ts";
@@ -142,6 +142,7 @@ async function validateAndPreloadDouyinImport(
     if (fieldErr) { blockingErrors.push(fieldErr); continue; }
     if (!validateLogisticsTimestamps(r, rowLabel, blockingErrors, true)) continue;
     uniqueSkus.push(skuCode); allExtIds.push(id);
+    if (parentId) allExtIds.push(parentId);
     parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, ...(parentId ? { parentId } : {}), skuCode });
   }
   const [styleMap, existingIdxMap] = await Promise.all([
@@ -150,6 +151,8 @@ async function validateAndPreloadDouyinImport(
   ]);
   for (const item of parsedRows) {
     if (existingIdxMap.has(item.extId)) continue;
+    const parentIdx = item.parentId && item.parentId !== item.extId ? existingIdxMap.get(item.parentId) : undefined;
+    if (parentIdx && classifyExternalOrderIndex(parentIdx).kind === "resale_dedup") continue;
     const style = styleMap.get(item.skuCode);
     if (!style || style.status !== "active") markBadRow(item.row as object, item.extId, item.parentId, `第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`);
   }
@@ -160,8 +163,10 @@ async function validateAndPreloadDouyinImport(
   for (const item of parsedRows) {
     if (skippedOrderRowSet.has(item.row as object)) continue;
     const existingIdx = existingIdxMap.get(item.extId);
-    if (existingIdx && classifyExternalOrderIndex(existingIdx).kind === "resale_dedup" && (!existingIdx.resaleExpectedSkuCode || !existingIdx.resaleExpectedQty)) {
-      resaleFallbackPkgIds.push(existingIdx.packageId);
+    const parentIdx = !existingIdx && item.parentId && item.parentId !== item.extId ? existingIdxMap.get(item.parentId) : undefined;
+    const checkIdx = existingIdx ?? parentIdx;
+    if (checkIdx && classifyExternalOrderIndex(checkIdx).kind === "resale_dedup" && (!checkIdx.resaleExpectedSkuCode || !checkIdx.resaleExpectedQty)) {
+      resaleFallbackPkgIds.push(checkIdx.packageId);
     }
   }
   const resaleFallbackPkgMap = resaleFallbackPkgIds.length > 0
@@ -190,6 +195,12 @@ async function validateAndPreloadDouyinImport(
       } else if (cls.kind === "fulfillment" && (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs)) {
         logisticsUpdatesCount++;
       }
+      continue;
+    }
+    const parentIdx = item.parentId && item.parentId !== item.extId ? existingIdxMap.get(item.parentId) : undefined;
+    if (parentIdx && classifyExternalOrderIndex(parentIdx).kind === "resale_dedup") {
+      skippedOrderRowSet.add(item.row as object);
+      resaleConflictErrors.push(buildParentResaleConflictError({ externalOrderId: item.extId, parentExternalOrderId: item.parentId!, actualSkuCode: item.skuCode, actualQty: item.row.qty }, parentIdx, resaleFallbackPkgMap.get(parentIdx.packageId)));
       continue;
     }
     if (item.parentId && poisonParentIds.has(item.parentId)) {
@@ -630,20 +641,28 @@ export async function commitDouyinImport(
       const extId = r.externalOrderId.trim(), existingIdx = existingIdxMap.get(extId);
       if (existingIdx) {
         const liveDedup = await getExternalOrderIndex(db, extId, "dedup");
-        if (!liveDedup) continue;
-        const liveCls = classifyExternalOrderIndex(liveDedup);
-        if (liveCls.kind === "resale_dedup") {
-          const retPkg = (!liveDedup.resaleExpectedSkuCode || !liveDedup.resaleExpectedQty)
-            ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, liveDedup.packageId)
-            : null;
-          const match = checkResaleDedupRowMatch(liveDedup, { skuCode: safeTrimStr(r.skuCode), qty: r.qty }, retPkg);
-          if (!match.matched) {
-            txResaleConflictErrors.push(buildResaleConflictError({ externalOrderId: extId, parentExternalOrderId: safeTrimStr(r.parentExternalOrderId) || undefined, actualSkuCode: safeTrimStr(r.skuCode), actualQty: r.qty }, match));
+        if (!liveDedup) {
+          if (classifyExternalOrderIndex(existingIdx).kind !== "resale_dedup") continue;
+          const relStyle = styleMap.get(r.skuCode.trim());
+          if (!relStyle || relStyle.status !== "active") {
+            const pId = safeTrimStr(r.parentExternalOrderId) || undefined;
+            quarantinedOrderErrors.push({ externalOrderId: extId, ...(pId ? { parentExternalOrderId: pId } : {}), reason: `未知或未上架的商家编码(款号)：${r.skuCode}` });
+            continue;
           }
-          continue;
-        }
-        if (liveCls.kind !== "fulfillment") continue;
-        const liveIdx = liveDedup;
+        } else {
+          const liveCls = classifyExternalOrderIndex(liveDedup);
+          if (liveCls.kind === "resale_dedup") {
+            const retPkg = (!liveDedup.resaleExpectedSkuCode || !liveDedup.resaleExpectedQty)
+              ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, liveDedup.packageId)
+              : null;
+            const match = checkResaleDedupRowMatch(liveDedup, { skuCode: safeTrimStr(r.skuCode), qty: r.qty }, retPkg);
+            if (!match.matched) {
+              txResaleConflictErrors.push(buildResaleConflictError({ externalOrderId: extId, parentExternalOrderId: safeTrimStr(r.parentExternalOrderId) || undefined, actualSkuCode: safeTrimStr(r.skuCode), actualQty: r.qty }, match));
+            }
+            continue;
+          }
+          if (liveCls.kind !== "fulfillment") continue;
+          const liveIdx = liveDedup;
         if (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs) {
           await syncDouyinPackageLogistics(db, logisticsPkgCache, liveIdx.packageId, r, now, logCounts, logisticsShipCache, deferredCommitWeaverStats);
         }
@@ -735,6 +754,7 @@ export async function commitDouyinImport(
           }
         }
         continue;
+        }
       }
       const style = styleMap.get(r.skuCode.trim())!, cleanParentExtId = safeTrimStr(r.parentExternalOrderId) || undefined;
       const sameParent = Boolean(cleanParentExtId);
@@ -795,6 +815,18 @@ export async function commitDouyinImport(
         };
         const existingTxIdx = await getExternalOrderIndex(tx, extId, "dedup");
         if (existingTxIdx) return inspectExistingTxIdx(existingTxIdx);
+        if (cleanParentExtId && cleanParentExtId !== extId) {
+          const parentTxIdx = await getExternalOrderIndex(tx, cleanParentExtId, "dedup");
+          if (parentTxIdx && classifyExternalOrderIndex(parentTxIdx).kind === "resale_dedup") {
+            const retPkg = (!parentTxIdx.resaleExpectedSkuCode || !parentTxIdx.resaleExpectedQty)
+              ? await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, parentTxIdx.packageId)
+              : null;
+            return {
+              outcome: "resale_conflict",
+              resaleConflict: buildParentResaleConflictError({ externalOrderId: extId, parentExternalOrderId: cleanParentExtId, actualSkuCode: style._id, actualQty: r.qty }, parentTxIdx, retPkg),
+            };
+          }
+        }
         const ordId = newOrderId();
         const orderDoc: OrderDoc = {
           _id: ordId, channel: "douyin_online", ...(rowEntityId ? { legalEntityId: rowEntityId } : {}), doudianShopId: rowShopId, externalOrderId: extId,
@@ -961,13 +993,13 @@ export async function commitDouyinImport(
     if (!resaleConflictMap.has(c.externalOrderId)) resaleConflictMap.set(c.externalOrderId, c);
   }
   const allResaleConflictErrors = [...resaleConflictMap.values()];
-  await recordDouyinResaleMismatchAlerts(db, allResaleConflictErrors, now);
+  const liveResaleConflictErrors = await recordDouyinResaleMismatchAlerts(db, allResaleConflictErrors, now);
   const allSkippedOrderErrors = [...(preview.skippedOrderErrors ?? []), ...quarantinedOrderErrors];
   return {
     createdPackages, mergedOrders, cancelledPreMake, cancelledInMake, earlyRefundChoiceQueued, heldForRiskReview, pendingReviewHeld, autoUnfrozenCount,
     cancelPickupPendingPackageIds: [...new Set(cancelPickupPendingPackageIds)], inTransitInterceptPackageIds: [...new Set(inTransitInterceptPackageIds)],
     signedReturnPendingPackageIds: [...new Set(signedReturnPendingPackageIds)], ...logCounts, needsAdminRefundExternalIds,
     skippedOrderErrors: allSkippedOrderErrors,
-    resaleConflictErrors: allResaleConflictErrors,
+    resaleConflictErrors: liveResaleConflictErrors,
   };
 }

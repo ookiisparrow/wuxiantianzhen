@@ -97,7 +97,9 @@ async function resolveResaleMismatchTicketTx(
 ): Promise<void> {
   const tkt = await tx.get<TicketDoc>(COLLECTIONS.TICKETS, resaleMismatchTicketId(wrongExtId));
   if (!tkt || (tkt.status !== "open" && tkt.status !== "processing")) return;
-  if (tkt.relatedId && tkt.relatedId !== refundId) return;
+  const contentRefundMatch = /退货单\s+([^\s）]+)/.exec(tkt.content);
+  const activeOwner = contentRefundMatch?.[1] || tkt.relatedId;
+  if (activeOwner && activeOwner !== refundId) return;
   const reply = `退货单 ${refundId} 已由 ${adminUserId} 人工纠错改绑重售单号（${wrongExtId} -> ${newResaleOrderId}）${reason ? `，原因：${reason}` : ""}，旧错单已释放恢复履约`;
   const tr = await transitionDoc(tx, COLLECTIONS.TICKETS, tkt, "resolved", { reply, handlerId: adminUserId }, nowUtcMs);
   if (!tr.moved) throw new AppError(ERROR_CODES.CAS_CONFLICT, `重售冲突告警工单 ${tkt._id} 自动办结并发冲突`);
@@ -179,6 +181,9 @@ export async function completeReturnStationResale(
       if (!freshPkg || !freshPkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
       if (freshPkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道包裹（当前渠道：${freshPkg.channel}）`);
       if (freshRef.resaleOrderId === resaleOrderId) {
+        if (freshRef.resaleCorrectedFromOrderId !== correctFrom) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, `退货单 ${freshRef._id} 当前已绑定 ${resaleOrderId}，但原纠错来源（${freshRef.resaleCorrectedFromOrderId ?? "无"}）与 ${correctFrom} 不符，拒绝伪造幂等纠错`);
+        }
         await verifyResaleDedupExternalOrderIndexTx(tx, {
           externalOrderId: resaleOrderId, expectedRefundId: freshRef._id, expectedPackageId: freshPkg._id, releasedExternalOrderId: correctFrom,
         });
@@ -192,7 +197,7 @@ export async function completeReturnStationResale(
         throw new AppError(ERROR_CODES.CAS_CONFLICT, `退货单 ${freshRef._id} 当前重售单号为 ${freshRef.resaleOrderId}，与待纠错原单号 ${correctFrom} 不符，请刷新重试`);
       }
       await releaseResaleDedupExternalOrderIndexTx(tx, {
-        externalOrderId: correctFrom, expectedRefundId: freshRef._id, expectedPackageId: freshPkg._id,
+        externalOrderId: correctFrom, expectedRefundId: freshRef._id, expectedPackageId: freshPkg._id, nowUtcMs: now,
       });
       const expectedItem = summarizeSingleSkuPackageItems(freshPkg.itemsSnapshot);
       await claimResaleDedupExternalOrderIndexTx(tx, {
@@ -206,6 +211,7 @@ export async function completeReturnStationResale(
         (cur) => cur.version === freshRef.version && cur.returnStationStatus === "resold" && cur.resaleOrderId === correctFrom,
         (cur) => ({
           resaleOrderId,
+          resaleCorrectedFromOrderId: correctFrom,
           ...(resalePriceFen !== undefined ? { resalePriceFen } : {}),
           operatorId: params.adminUserId,
           ...(note ? { reason: cur.reason ? `${cur.reason}；[重售纠错 ${correctFrom}->${resaleOrderId}] ${note}` : `[重售纠错 ${correctFrom}->${resaleOrderId}] ${note}` } : {}),

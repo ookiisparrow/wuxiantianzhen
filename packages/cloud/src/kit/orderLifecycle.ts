@@ -664,20 +664,22 @@ export function classifyExternalOrderIndex(doc: ExternalOrderIndexDoc): Classifi
   }
   const hasRef = hasNonEmptyStr(doc.resaleRefundId), p = doc.indexPurpose;
   const hasExpSku = doc.resaleExpectedSkuCode !== undefined, hasExpQty = doc.resaleExpectedQty !== undefined, hasAnyExp = hasExpSku || hasExpQty;
+  const hasSupOrd = doc.supersededOrderId !== undefined;
+  const validSupOrd = !hasSupOrd || hasNonEmptyStr(doc.supersededOrderId);
   const validExpSnapshot = !hasAnyExp || (hasNonEmptyStr(doc.resaleExpectedSkuCode) && typeof doc.resaleExpectedQty === "number" && Number.isSafeInteger(doc.resaleExpectedQty) && doc.resaleExpectedQty > 0);
   if (p === "fulfillment") {
-    return doc.returnStationResale === true || hasRef || hasAnyExp ? { kind: "ambiguous", doc, reason: "indexPurpose=fulfillment 与退货重售字段冲突" } : { kind: "fulfillment", doc };
+    return doc.returnStationResale === true || hasRef || hasAnyExp || hasSupOrd ? { kind: "ambiguous", doc, reason: "indexPurpose=fulfillment 与退货重售字段冲突" } : { kind: "fulfillment", doc };
   }
   if (p === "resale_dedup") {
     if (doc.returnStationResale === false || !hasRef) return { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 缺少退货单归属或标记冲突" };
-    return validExpSnapshot ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 预期款号或数量快照不完整/非法" };
+    return validExpSnapshot && validSupOrd ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 预期款号/数量或关联订单快照非法" };
   }
   if (p !== undefined) return { kind: "ambiguous", doc, reason: `未知 indexPurpose 取值 (${String(p)})` };
   if (doc.returnStationResale === true) {
     if (!hasRef) return { kind: "ambiguous", doc, reason: "历史 returnStationResale=true 缺少 resaleRefundId 归属" };
-    return validExpSnapshot ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "历史退货重售索引预期款号或数量快照不完整/非法" };
+    return validExpSnapshot && validSupOrd ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "历史退货重售索引预期款号/数量或关联订单快照非法" };
   }
-  return hasRef || hasAnyExp ? { kind: "ambiguous", doc, reason: "历史记录含退货重售字段但未标 returnStationResale=true" } : { kind: "fulfillment", doc };
+  return hasRef || hasAnyExp || hasSupOrd ? { kind: "ambiguous", doc, reason: "历史记录含退货重售字段但未标 returnStationResale=true" } : { kind: "fulfillment", doc };
 }
 
 export const resaleMismatchTicketId = (externalOrderId: string): TicketId =>
@@ -686,7 +688,7 @@ export const resaleMismatchTicketId = (externalOrderId: string): TicketId =>
 export const resaleMismatchDlqId = (externalOrderId: string): string => {
   const raw = externalOrderId.trim();
   const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const part = clean.length <= 32 ? clean : `${clean.slice(0, 23)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
+  const part = clean === raw && clean.length <= 32 ? clean : `${clean.slice(0, 23)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
   return `dlq_douyin_resale_mismatch_${part}`;
 };
 
@@ -862,7 +864,10 @@ export async function claimResaleDedupExternalOrderIndexTx(
   if (cls.kind === "ambiguous") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${extId} 的历史索引存在字段冲突或归属不明（${cls.reason}），已隔离禁止自动覆盖，请人工核查`, { idxId: existing._id, reason: cls.reason });
   if (cls.kind === "resale_dedup") {
     if (existing.resaleRefundId !== p.resaleRefundId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被其他退货重售单占用`);
-  } else await p.onExistingFulfillment(existing);
+  } else {
+    await p.onExistingFulfillment(existing);
+    if (existing.orderId !== p.orderId) resaleDoc.supersededOrderId = existing.orderId;
+  }
   await tx.put<ResaleDedupExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc);
   return resaleDoc;
 }
@@ -893,7 +898,7 @@ export async function verifyResaleDedupExternalOrderIndexTx(
 
 export async function releaseResaleDedupExternalOrderIndexTx(
   tx: DbReadWrite,
-  p: { externalOrderId: string; expectedRefundId: RefundId; expectedPackageId: PackageId },
+  p: { externalOrderId: string; expectedRefundId: RefundId; expectedPackageId: PackageId; nowUtcMs: number },
 ): Promise<void> {
   assertTxAdapter(tx, "releaseResaleDedupExternalOrderIndexTx");
   const extId = p.externalOrderId.trim(), key = externalOrderIndexId("douyin_online", extId);
@@ -904,6 +909,12 @@ export async function releaseResaleDedupExternalOrderIndexTx(
   const oldCls = classifyExternalOrderIndex(oldIdx);
   if (oldCls.kind !== "resale_dedup" || oldIdx.resaleRefundId !== p.expectedRefundId || oldIdx.packageId !== p.expectedPackageId) {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `原单号 ${extId} 索引用途或归属不匹配（${oldCls.kind}），拒绝释放重绑`);
+  }
+  if (oldIdx.supersededOrderId && oldIdx.supersededOrderId !== oldIdx.orderId) {
+    const supRes = await transitionOrderStatus(tx, oldIdx.supersededOrderId, "refunded", (cur) => cur.status === "fulfilled", undefined, p.nowUtcMs);
+    if (!supRes.updated && supRes.doc && supRes.doc.status !== "refunded") {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `原重售关联订单 ${oldIdx.supersededOrderId} 状态并发变更（${supRes.doc.status}），请刷新重试`);
+    }
   }
   await tx.remove(COLLECTIONS.EXTERNAL_ORDER_INDEX, key);
 }

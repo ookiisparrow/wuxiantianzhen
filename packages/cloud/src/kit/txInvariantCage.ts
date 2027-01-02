@@ -190,13 +190,15 @@ function classifyExtIndex(doc: ExternalOrderIndexDoc): "fulfillment" | "resale_d
   if (doc.returnStationResale !== undefined && typeof doc.returnStationResale !== "boolean") return AMBIG;
   const hasRef = isNonEmptyStr(doc.resaleRefundId);
   const hasExpSku = doc.resaleExpectedSkuCode !== undefined, hasExpQty = doc.resaleExpectedQty !== undefined, hasAnyExp = hasExpSku || hasExpQty;
+  const hasSupOrd = doc.supersededOrderId !== undefined;
+  const validSupOrd = !hasSupOrd || isNonEmptyStr(doc.supersededOrderId);
   const validExpSnapshot = !hasAnyExp || (isNonEmptyStr(doc.resaleExpectedSkuCode) && isPosSafeInt(doc.resaleExpectedQty));
   const p = doc.indexPurpose;
-  if (p === FULFILL) return doc.returnStationResale === true || hasRef || hasAnyExp ? AMBIG : FULFILL;
-  if (p === RESALE) return doc.returnStationResale === false || !hasRef || !validExpSnapshot ? AMBIG : RESALE;
+  if (p === FULFILL) return doc.returnStationResale === true || hasRef || hasAnyExp || hasSupOrd ? AMBIG : FULFILL;
+  if (p === RESALE) return doc.returnStationResale === false || !hasRef || !validExpSnapshot || !validSupOrd ? AMBIG : RESALE;
   if (p !== undefined) return AMBIG;
-  if (doc.returnStationResale === true) return hasRef && validExpSnapshot ? RESALE : AMBIG;
-  return hasRef || hasAnyExp ? AMBIG : FULFILL;
+  if (doc.returnStationResale === true) return hasRef && validExpSnapshot && validSupOrd ? RESALE : AMBIG;
+  return hasRef || hasAnyExp || hasSupOrd ? AMBIG : FULFILL;
 }
 
 function checkLaw1LedgerAndBalances(snap: TxMutationSnapshot, violations: string[]): void {

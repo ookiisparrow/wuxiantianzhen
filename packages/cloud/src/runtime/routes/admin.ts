@@ -378,7 +378,8 @@ export const routes = defineRoutes({
   "admin.completeReturnStationResale": auditedCall("completeReturnStationResale", async ({ ctx, now }, p, adm) => {
     const res = await mall.completeReturnStationResale(ctx.db, {
       refundId: asRefundId(reqS(p, "refundId")), adminUserId: adm.sub, resaleOrderId: reqS(p, "resaleOrderId"),
-      resalePriceFen: optI(p, "resalePriceFen"), correctFromResaleOrderId: optS(p, "correctFromResaleOrderId", 80),
+      resalePriceFen: optI(p, "resalePriceFen"),
+      correctFromResaleOrderId: p.correctFromResaleOrderId !== undefined ? reqS(p, "correctFromResaleOrderId", 80) : undefined,
       reason: optS(p, "reason", 300), nowUtcMs: now,
     });
     return { refund: projectAdminRefund(res.refund), ...pickScalars(res, "paidBalanceFen correctedFromResaleOrderId idempotent") };
