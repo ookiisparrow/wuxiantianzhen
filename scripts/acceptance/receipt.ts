@@ -79,11 +79,27 @@ function parseEvidenceFiles(raw: unknown): string[] {
     .filter((part) => /\.(?:png|jpg|jpeg|json|csv|log|txt)$/i.test(part));
 }
 
+const EXTERNAL_ORDER_ID_RE = /^\d{16,19}$/;
+
+function isValidExternalOrderId(value: string): boolean {
+  return EXTERNAL_ORDER_ID_RE.test(value) && !isKnownRawCard(value);
+}
+
+function normalizeOrderId(value: unknown): string {
+  return value === undefined || value === null ? "" : String(value).trim();
+}
+
+function isFailureClass(v: unknown): v is FailureClass {
+  return v === "env_blocked" || v === "harness_bug" || v === "product_bug" || v === "rule_pending";
+}
+
 function inferFailureClass(summary: Record<string, unknown>, override?: FailureClass): FailureClass {
   if (override) return override;
+  if (isFailureClass(summary.failureClass)) return summary.failureClass;
   const verdict = String(summary.verdict ?? "");
   const failureDetail = isRecord(summary.failureDetail) ? summary.failureDetail : {};
-  const errText = String(failureDetail.error ?? "");
+  if (isFailureClass(failureDetail.failureClass)) return failureDetail.failureClass;
+  const errText = String(failureDetail.error ?? summary.errorMessage ?? "");
   if (verdict === "环境阻断" || errText.includes("ENV_BLOCKED_")) return "env_blocked";
   if (errText.includes("RULE_PENDING_")) return "rule_pending";
   if (errText.includes("HARNESS_BUG_") || errText.includes("waitForData timeout")) return "harness_bug";
@@ -115,13 +131,20 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
     );
   }
   assert(isRecord(raw.orderRef) && typeof raw.orderRef.externalOrderId === "string", `${fileLabel}: invalid orderRef`);
+  const orderRefExtId = raw.orderRef.externalOrderId;
+  if (raw.outcome === "passed") {
+    assert(isValidExternalOrderId(orderRefExtId), `${fileLabel}: passed receipt requires valid 16-19 digit externalOrderId`);
+  } else {
+    assert(orderRefExtId === "" || isValidExternalOrderId(orderRefExtId), `${fileLabel}: invalid externalOrderId in failed receipt`);
+  }
   assert(isRecord(raw.redactionAudit) && raw.redactionAudit.piiLeakCount === 0, `${fileLabel}: redactionAudit.piiLeakCount must be 0`);
   assert(Array.isArray(raw.steps) && raw.steps.length > 0, `${fileLabel}: steps cannot be empty`);
   assert(isRecord(raw.evidenceDigests), `${fileLabel}: missing evidenceDigests`);
 
   const allowedOrders = Array.isArray(raw.redactionAudit.allowedOrderIds)
     ? raw.redactionAudit.allowedOrderIds.map(String)
-    : [String(raw.orderRef.externalOrderId)];
+    : orderRefExtId ? [orderRefExtId] : [];
+  for (const oid of allowedOrders) assert(isValidExternalOrderId(oid), `${fileLabel}: invalid allowedOrderId "${oid}"`);
   assertZeroPiiLeaks(JSON.stringify(raw), fileLabel, allowedOrders);
 
   const { receiptDigest, ...unsigned } = raw;
@@ -169,14 +192,25 @@ export async function verifyRunArtifacts(params: {
   const summaryPath = path.join(runDir, "summary.json");
   assert(fs.existsSync(summaryPath), `Missing summary.json in ${runDir}`);
   const summary = readJsonObject(summaryPath);
-  const externalOrderId = String(summary.externalOrderId ?? "");
-  assert(/^\d{16,19}$/.test(externalOrderId), `Invalid externalOrderId in summary.json: "${externalOrderId}"`);
-  assert(!isKnownRawCard(externalOrderId), `externalOrderId collides with known raw bank card`);
-  const rawAllowed = Array.isArray(summary.allowedOrderIds) ? summary.allowedOrderIds.map(String) : [externalOrderId];
-  const allowedOrderIds = [...new Set([externalOrderId, ...rawAllowed])];
-  for (const oid of allowedOrderIds) {
-    assert(/^\d{16,19}$/.test(oid), `Invalid allowedOrderId in summary.json: "${oid}"`);
-    assert(!isKnownRawCard(oid), `allowedOrderId collides with known raw bank card`);
+  const outcome: "passed" | "failed" = summary.ok === true ? "passed" : "failed";
+  const externalOrderId = normalizeOrderId(summary.externalOrderId);
+  if (outcome === "passed" || externalOrderId !== "") {
+    assert(EXTERNAL_ORDER_ID_RE.test(externalOrderId), `Invalid externalOrderId in summary.json: "${externalOrderId}"`);
+    assert(!isKnownRawCard(externalOrderId), `externalOrderId collides with known raw bank card`);
+  }
+  const rawAllowed = Array.isArray(summary.allowedOrderIds)
+    ? summary.allowedOrderIds.map((v) => String(v ?? "").trim())
+    : externalOrderId ? [externalOrderId] : [];
+  let allowedOrderIds: string[];
+  if (outcome === "failed") {
+    for (const oid of rawAllowed) assert(!isKnownRawCard(oid), `allowedOrderId collides with known raw bank card`);
+    allowedOrderIds = [...new Set([...(externalOrderId ? [externalOrderId] : []), ...rawAllowed].filter((oid) => EXTERNAL_ORDER_ID_RE.test(oid)))];
+  } else {
+    allowedOrderIds = [...new Set([externalOrderId, ...rawAllowed])];
+    for (const oid of allowedOrderIds) {
+      assert(EXTERNAL_ORDER_ID_RE.test(oid), `Invalid allowedOrderId in summary.json: "${oid}"`);
+      assert(!isKnownRawCard(oid), `allowedOrderId collides with known raw bank card`);
+    }
   }
 
   const redaction = auditDirectoryRedaction(runDir, allowedOrderIds);
@@ -216,7 +250,6 @@ export async function verifyRunArtifacts(params: {
     }
   }
 
-  const outcome: "passed" | "failed" = summary.ok === true ? "passed" : "failed";
   const spec = getScenarioSpec(scenarioId);
   if (outcome === "passed" && !spec.hasDedicatedValidator) {
     assert.fail(
@@ -231,89 +264,27 @@ export async function verifyRunArtifacts(params: {
     checksPassed.push("step_evidence_and_cross_snapshot_ownership");
   }
 
-  if (outcome === "passed" && scenarioId === "P2-stability-soak") {
-    const p2Res = validateP2StabilitySoakArtifacts({ runDir, summary });
+  const dedicatedValidators: Partial<Record<ScenarioId, typeof validateP1YarnClaimArtifacts | typeof validateP2StabilitySoakArtifacts>> = {
+    "P2-stability-soak": validateP2StabilitySoakArtifacts,
+    "P1-01-reassign": validateP1ReassignArtifacts,
+    "P1-02-rework": validateP1ReworkArtifacts,
+    "P1-03-cancel-restock": validateP1CancelRestockArtifacts,
+    "P1-04-return-resale": validateP1ReturnResaleArtifacts,
+    "P1-05-yarn-claim": validateP1YarnClaimArtifacts,
+  };
+  const dedicatedValidator = outcome === "passed" ? dedicatedValidators[scenarioId] : undefined;
+  if (dedicatedValidator) {
+    const res = await dedicatedValidator({ runDir, summary });
     return {
       summary,
       outcome,
       evidenceDigests,
       scannedFiles: redaction.scannedFiles,
       allowedOrderIds,
-      financialSummary: p2Res.financialSummary,
-      checksPassed: [...checksPassed, ...p2Res.checksPassed],
-      bankNegativeControlsRejected: p2Res.bankNegativeControlsRejected,
-      consoleProbesVerified: p2Res.consoleProbesVerified,
-    };
-  }
-
-  if (outcome === "passed" && scenarioId === "P1-01-reassign") {
-    const p1Res = validateP1ReassignArtifacts({ runDir, summary });
-    return {
-      summary,
-      outcome,
-      evidenceDigests,
-      scannedFiles: redaction.scannedFiles,
-      allowedOrderIds,
-      financialSummary: p1Res.financialSummary,
-      checksPassed: [...checksPassed, ...p1Res.checksPassed],
-      bankNegativeControlsRejected: p1Res.bankNegativeControlsRejected,
-      consoleProbesVerified: p1Res.consoleProbesVerified,
-    };
-  }
-  if (outcome === "passed" && scenarioId === "P1-02-rework") {
-    const p102Res = validateP1ReworkArtifacts({ runDir, summary });
-    return {
-      summary,
-      outcome,
-      evidenceDigests,
-      scannedFiles: redaction.scannedFiles,
-      allowedOrderIds,
-      financialSummary: p102Res.financialSummary,
-      checksPassed: [...checksPassed, ...p102Res.checksPassed],
-      bankNegativeControlsRejected: p102Res.bankNegativeControlsRejected,
-      consoleProbesVerified: p102Res.consoleProbesVerified,
-    };
-  }
-  if (outcome === "passed" && scenarioId === "P1-03-cancel-restock") {
-    const p103Res = validateP1CancelRestockArtifacts({ runDir, summary });
-    return {
-      summary,
-      outcome,
-      evidenceDigests,
-      scannedFiles: redaction.scannedFiles,
-      allowedOrderIds,
-      financialSummary: p103Res.financialSummary,
-      checksPassed: [...checksPassed, ...p103Res.checksPassed],
-      bankNegativeControlsRejected: p103Res.bankNegativeControlsRejected,
-      consoleProbesVerified: p103Res.consoleProbesVerified,
-    };
-  }
-  if (outcome === "passed" && scenarioId === "P1-04-return-resale") {
-    const p104Res = validateP1ReturnResaleArtifacts({ runDir, summary });
-    return {
-      summary,
-      outcome,
-      evidenceDigests,
-      scannedFiles: redaction.scannedFiles,
-      allowedOrderIds,
-      financialSummary: p104Res.financialSummary,
-      checksPassed: [...checksPassed, ...p104Res.checksPassed],
-      bankNegativeControlsRejected: p104Res.bankNegativeControlsRejected,
-      consoleProbesVerified: p104Res.consoleProbesVerified,
-    };
-  }
-  if (outcome === "passed" && scenarioId === "P1-05-yarn-claim") {
-    const p105Res = await validateP1YarnClaimArtifacts({ runDir, summary });
-    return {
-      summary,
-      outcome,
-      evidenceDigests,
-      scannedFiles: redaction.scannedFiles,
-      allowedOrderIds,
-      financialSummary: p105Res.financialSummary,
-      checksPassed: [...checksPassed, ...p105Res.checksPassed],
-      bankNegativeControlsRejected: p105Res.bankNegativeControlsRejected,
-      consoleProbesVerified: p105Res.consoleProbesVerified,
+      financialSummary: res.financialSummary,
+      checksPassed: [...checksPassed, ...res.checksPassed],
+      bankNegativeControlsRejected: res.bankNegativeControlsRejected,
+      consoleProbesVerified: res.consoleProbesVerified,
     };
   }
 
@@ -622,6 +593,10 @@ export async function recordRunFromDirectory(params: {
   const failureDetail = isRecord(verified.summary.failureDetail) ? verified.summary.failureDetail : null;
   const lastPassed = [...steps].reverse().find((s) => s.verdict === "passed")?.stepId ?? null;
   const firstFailed = steps.find((s) => s.verdict === "failed" || s.verdict === "env_blocked");
+  const pickNonEmpty = (...vals: unknown[]): string | null => {
+    for (const v of vals) if (typeof v === "string" && v.trim().length > 0) return v;
+    return null;
+  };
 
   const baseReceipt: Omit<AcceptanceReceipt, "receiptDigest" | "receiptKind"> = {
     schemaVersion: 1,
@@ -633,8 +608,8 @@ export async function recordRunFromDirectory(params: {
     firstBreakpoint:
       verified.outcome === "failed"
         ? {
-            stepId: String(failureDetail?.failedStep ?? firstFailed?.stepId ?? "unknown"),
-            reason: String(failureDetail?.error ?? "run failed"),
+            stepId: pickNonEmpty(failureDetail?.failedStep, verified.summary.failedStep, firstFailed?.stepId) ?? "unknown",
+            reason: pickNonEmpty(failureDetail?.error, verified.summary.errorMessage) ?? "run failed",
             issueRef,
           }
         : null,
@@ -648,7 +623,7 @@ export async function recordRunFromDirectory(params: {
     packageTreeHashes: treeState.packageTreeHashes,
     validatorDigest: treeState.validatorDigest,
     orderRef: {
-      externalOrderId: String(verified.summary.externalOrderId),
+      externalOrderId: normalizeOrderId(verified.summary.externalOrderId),
       orderId: typeof chain.orderId === "string" ? chain.orderId : null,
       packageId: typeof chain.packageId === "string" ? chain.packageId : null,
       settlementBatchId: typeof chain.settlementBatchId === "string" ? chain.settlementBatchId : null,
