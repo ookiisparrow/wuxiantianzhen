@@ -7,7 +7,7 @@ import {
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { bagStickerId, shipmentId } from "../kit/ids.ts";
 import { accrueSettledPackage, accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import {
@@ -37,7 +37,7 @@ const WX_SHIPPING_UNRESOLVED_ALERT_MS = 2 * HOUR_MS;
 const DEFAULT_SETTLE_SWEEP_LIMIT = 500;
 const COURIER_NOSHOW_ADMIN_TEXT = "已通知客服为您加急处理，请留意电话";
 async function emitFulfillmentAlert(
-  db: DbAdapter,
+  db: DbReadWrite,
   p: { key: string; alertId?: string; userId: UserId | "admin"; role: "weaver" | "buyer" | "admin"; relatedId: string; scene: string; content: string; payload: Record<string, unknown>; nowUtcMs: number; alertSeverity?: "warn" | "critical"; reopenOnlyAfterMs?: number },
 ): Promise<void> {
   await ensureIdempotentAlertTicket(db, {
@@ -271,14 +271,14 @@ export async function submitFinishedWork(
     }
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg!, nextStatus, { queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }, now, conflictMsg);
     await insertPhotoReviewTx(tx, reviewDoc, conflictMsg);
+    if (duplicateFlag) {
+      await emitFulfillmentAlert(tx, {
+        key: `qc_dup_${reviewDoc._id}`, userId: weaverId, role: "weaver", relatedId: pkg._id, scene: "photo_review_duplicate_flagged", nowUtcMs: now,
+        content: `包裹 ${pkg._id} 成品照触发重复图哈希拦截（审照单 ${reviewDoc._id}），已直转管理员仲裁（needs_admin），请尽快核实`,
+        payload: { reviewId: reviewDoc._id, packageId: pkg._id, weaverId: params.weaverId },
+      });
+    }
   });
-  if (duplicateFlag) {
-    await emitFulfillmentAlert(db, {
-      key: `qc_dup_${reviewDoc._id}`, userId: weaverId, role: "weaver", relatedId: pkg._id, scene: "photo_review_duplicate_flagged", nowUtcMs: now,
-      content: `包裹 ${pkg._id} 成品照触发重复图哈希拦截（审照单 ${reviewDoc._id}），已直转管理员仲裁（needs_admin），请尽快核实`,
-      payload: { reviewId: reviewDoc._id, packageId: pkg._id, weaverId: params.weaverId },
-    });
-  }
   await compactWeaverQueue(db, params.weaverId, now);
   return { nextStatus, reviewId: reviewDoc._id, duplicateFlagged: duplicateFlag };
 }
