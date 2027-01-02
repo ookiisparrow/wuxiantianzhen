@@ -354,6 +354,11 @@ export async function runP1ReassignAcceptance(opts: P1ReassignRunOptions): Promi
       confirmZeroRefundsToday: false,
       doudianShopId: "D1",
     });
+    for (const seedOfferId of ["pkg_offer_demo_01", "pkg_offer_demo_02"]) {
+      await cloudInvoke("admin.holdPackage", { packageId: seedOfferId, reason: `${runId} baseline cleanup` }).catch((err: unknown) => {
+        console.warn(`[p101:seed] hold ${seedOfferId} ignored:`, err instanceof Error ? err.message : String(err));
+      });
+    }
     await chaosPost("/__chaos/reset");
     await chaosPost("/__chaos/config", {
       carrierQuotes: { yunda: { name: "韵达快递", costFen: 350 }, zhongtong: { name: "中通快递", costFen: 380 } },
