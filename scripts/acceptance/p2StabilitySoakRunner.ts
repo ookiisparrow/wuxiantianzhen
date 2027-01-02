@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { REPO_ROOT } from "../sim/_lib/cloudSim.ts";
+import { computeSoakPersistedDbAudit } from "../sim/_lib/unattendedSoakChecks.ts";
 import {
   P2_FORMAL_MODELS,
   P2_FUZZ_SUITES,
@@ -63,6 +64,7 @@ const P2_RUN_ARTIFACT_FILES = [
   "01-fuzz-500.json",
   "01-fuzz-500.tap.log",
   "02-soak-72h.json",
+  "soak-72h-persisted-db.json",
   "03-plan-b-30day.json",
   "plan-b-30day-persisted-db.json",
   "04-wal-crash-recovery.json",
@@ -174,9 +176,16 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     currentStepLabel = "2　72小时浸泡";
     console.log("[P2 2/6] Running 72h unattended soak (864 ticks)...");
     const soakPath = path.join(outDir, "02-soak-72h.json");
+    const soakDbPath = path.join(outDir, "soak-72h-persisted-db.json");
     const soakRes = execSubprocess(
       process.execPath,
-      ["scripts/sim/run-unattended-soak.ts", "--out", soakPath],
+      [
+        "scripts/sim/run-unattended-soak.ts",
+        "--out", soakPath,
+        "--save-redacted-db", soakDbPath,
+        "--run-id", runId,
+        "--git-head", liveTree.gitHead,
+      ],
       process.env,
       300_000,
     );
@@ -184,7 +193,7 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     const soakJson = JSON.parse(fs.readFileSync(soakPath, "utf8")) as Record<string, unknown>;
     assert.equal(soakJson.ok, true, "sim:soak ok must be true");
     const sim = isRecord(soakJson.simulation) ? soakJson.simulation : {};
-    markPassed("2　72小时浸泡", "运行 run-unattended-soak.ts（864 个 5 分钟 tick）", "864/864 tick 零异常零漂移零租约死锁", `ticks=${String(sim.fiveMinuteWatchdogTicks)} uncaught=${String(sim.uncaughtExceptions)} drift=${String(sim.unexpectedLedgerDriftCount)} stuckLease=${String(sim.expiredStuckLeaseCount)}`, "soak-72h", "02-soak-72h.json");
+    markPassed("2　72小时浸泡", "运行 run-unattended-soak.ts（864 个 5 分钟 tick）", "864/864 tick 零异常零漂移零租约死锁", `ticks=${String(sim.fiveMinuteWatchdogTicks)} uncaught=${String(sim.uncaughtExceptions)} drift=${String(sim.unexpectedLedgerDriftCount)} stuckLease=${String(sim.expiredStuckLeaseCount)}`, "soak-72h", "02-soak-72h.json, soak-72h-persisted-db.json");
 
     currentStepLabel = "3　30天压测与尖峰";
     console.log("[P2 3/6] Running 30-day Plan B + livestream spike + P95 + 100-backlog drain...");
@@ -222,9 +231,14 @@ export async function runP2StabilitySoakAcceptance(opts: P2StabilitySoakRunOptio
     const planB30DayAudit = computePersistedLedgerAndDomainAudit(planBDbPath, "plan-b-30day-persisted-db.json", {
       expectedDouyinOrders: Number(scaleObj.totalDouyinOrders),
     });
+    const soak72hAudit = computeSoakPersistedDbAudit(soakDbPath, "soak-72h-persisted-db.json", {
+      expectedRunId: runId,
+      expectedGitHead: liveTree.gitHead,
+    });
     writeRedactedJson(path.join(outDir, "05-ledger-stock-invariants.json"), {
       soakStackAudit,
       planB30DayAudit,
+      soak72hAudit,
     }, allowedOrderIds);
     markPassed("5　账本与库存核验", "双快照执行 verifyPersistedDoubleEntryLedger 与 9 项域不变量审计", "丢单/重约/重提/重付/负库存/负应付/负毛线/失衡/漂移全为 0", `planBEntries=${planB30DayAudit.ledgerEntryCount} debit=credit=${planB30DayAudit.totalDebitFen}f`, "ledger-invariants", "05-ledger-stock-invariants.json");
 

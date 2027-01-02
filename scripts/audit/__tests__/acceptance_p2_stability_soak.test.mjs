@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runP2StabilitySoakAcceptance } from "../../acceptance/p2StabilitySoakRunner.ts";
+import { inspectConfigLeases } from "../../sim/_lib/unattendedSoakChecks.ts";
 import {
   P2_FORMAL_MODELS,
   P2_FORMAL_MODEL_SPECS,
@@ -209,19 +210,126 @@ function buildSyntheticP2Bundle(runDir) {
     "# todo 0",
     "",
   ].join("\n");
+  const soakT0 = Date.UTC(2026, 11, 13, 16, 0, 0);
+  const soakEndNow = soakT0 + 72 * 3600_000;
+  const soakOutageStart = soakT0 + 2 * 3600_000;
+  const soakOutageEnd = soakT0 + 5 * 3600_000;
   const soakJson = {
     ok: true,
     simulation: {
+      startUtcIso: new Date(soakT0).toISOString(),
+      endUtcIso: new Date(soakEndNow).toISOString(),
       simulatedHours: 72,
       fiveMinuteWatchdogTicks: 864,
       hourlyDispatchTicks: 72,
-      watchdogErrorTicks: 34,
+      hourlyDispatchSucceededTicks: 72,
+      dispatchTickFailures: [],
+      unexpectedDispatchTickFailures: 0,
+      watchdogErrorTicks: 1,
+      unexpectedWatchdogErrorTicks: 0,
+      watchdogErrorRecords: [
+        {
+          tick: 26,
+          simNowUtcMs: soakOutageStart + 10 * 60_000,
+          inOutageWindow: true,
+          failedKeys: ["criticalTicketAlerts"],
+          errorSummary: "criticalTicketAlerts: tkt_soak_outage_crit: HTTP 503",
+          reason: "outage_webhook_503",
+        },
+      ],
+      faultWindows: {
+        webhookOutage: { startUtcMs: soakOutageStart, endUtcMs: soakOutageEnd },
+      },
+      dailyReconcileOk: true,
+      dailyReconcileRuns: [
+        { label: "day1_24h", simNowUtcMs: soakT0 + 24 * 3600_000, ymd: "20261215", ok: true, failedCount: 0, code: null, message: null, mismatches: ["usr_w_mismatch"], unexpectedMismatches: [] },
+        { label: "day2_48h", simNowUtcMs: soakT0 + 48 * 3600_000, ymd: "20261216", ok: true, failedCount: 0, code: null, message: null, mismatches: ["usr_w_mismatch"], unexpectedMismatches: [] },
+        { label: "day3_72h_final", simNowUtcMs: soakEndNow, ymd: "20261217", ok: true, failedCount: 0, code: null, message: null, mismatches: ["usr_w_mismatch"], unexpectedMismatches: [] },
+      ],
       uncaughtExceptions: 0,
       unexpectedLedgerDriftCount: 0,
       unexpectedDailyReconcileMismatches: 0,
       expiredStuckLeaseCount: 0,
+      stuckLeases: [],
     },
-    invariants: Object.fromEntries(P2_SOAK_INVARIANTS.map((k) => [k, { passed: true }])),
+    invariants: {
+      ...Object.fromEntries(P2_SOAK_INVARIANTS.map((k) => [k, { passed: true, details: {} }])),
+      no_dropped_succeeded_refund: {
+        passed: true,
+        details: {
+          gatewaySucceededCount: 2,
+          droppedRefunds: [],
+          fallbackRefundId: "ref_ord_soak_refund_1",
+          fallbackResolvedBeforeWebhook: true,
+          fallbackReplayWebhookResponse: { ok: true, data: { ignoredEventType: "REFUND.SUCCESS" } },
+          webhookTargetRefundId: "ref_ord_soak_refund_wh_1",
+          webhookTargetWasRefundingBeforeCallback: true,
+          unsignedWebhookRejected: true,
+          unsignedWebhookResponse: { ok: false, code: "FORBIDDEN", message: "签名校验失败" },
+          webhookResponse: {
+            ok: true,
+            data: {
+              ignoredEventType: "REFUND.SUCCESS",
+              refundHandled: { refundId: "ref_ord_soak_refund_wh_1", refundStatus: "succeeded" },
+            },
+          },
+        },
+      },
+    },
+  };
+  const makeSoakDb = () => ({
+    runId,
+    gitHead,
+    endNowUtcMs: soakEndNow,
+    collections: {
+      config: [
+        { _id: "finance", value: { allowNegativeYarnFloorFen: 0 } },
+        {
+          _id: "cronJob_dispatchTick",
+          jobKey: "dispatchTick",
+          status: "succeeded",
+          holderId: null,
+          leaseExpiresAt: 0,
+          value: { jobKey: "dispatchTick", status: "succeeded", holderId: null, leaseExpiresAt: 0 },
+        },
+      ],
+      orders: [
+        { _id: "ord_soak_refund", channel: "mp_wechat", status: "refunded" },
+        { _id: "ord_soak_refund_wh", channel: "mp_wechat", status: "refunded" },
+      ],
+      orderPackages: [
+        { _id: "pkg_soak_kd", orderIds: ["ord_soak_refund"], status: "ready_to_ship" },
+      ],
+      shipments: [
+        { _id: "ship_pkg_soak_kd", packageId: "pkg_soak_kd", trackingNo: "SF9000000001", status: "pickup_scheduled" },
+      ],
+      refunds: [
+        { _id: "ref_ord_soak_refund_1", orderId: "ord_soak_refund", status: "succeeded", amountFen: 5800 },
+        { _id: "ref_ord_soak_refund_wh_1", orderId: "ord_soak_refund_wh", status: "succeeded", amountFen: 5800 },
+      ],
+      weaverStock: [],
+      weaverAccounts: [
+        { _id: "acc_usr_w_mismatch", userId: "usr_w_mismatch", yarnPoolBalanceFen: 0, payableBalanceFen: 500, depositFen: 0 },
+      ],
+      ledgerEntries: [],
+    },
+  });
+  const baseSoak72hAudit = {
+    orphanShipmentCount: 0,
+    orphanPackageCount: 0,
+    duplicateBookingCount: 0,
+    negativeStockCount: 0,
+    negativePayableCount: 0,
+    defaultNegativeYarnCount: 0,
+    unbalancedEntryCount: 0,
+    expectedMismatchDriftCount: 1,
+    unexpectedAccountDriftCount: 0,
+    expiredStuckLeaseCount: 0,
+    unsettledRefundCount: 0,
+    ledgerEntryCount: 0,
+    totalDebitFen: 0,
+    totalCreditFen: 0,
+    checkedUsersCount: 1,
   };
   const planBJson = {
     ok: true,
@@ -308,6 +416,7 @@ function buildSyntheticP2Bundle(runDir) {
     "01-fuzz-500.json": JSON.stringify(fuzzJson),
     "01-fuzz-500.tap.log": fuzzTap,
     "02-soak-72h.json": JSON.stringify(soakJson),
+    "soak-72h-persisted-db.json": JSON.stringify(makeSoakDb()),
     "03-plan-b-30day.json": JSON.stringify(planBJson),
     "plan-b-30day-persisted-db.json": JSON.stringify(makePlanBDb()),
     "04-wal-crash-recovery.json": JSON.stringify(walJson),
@@ -316,6 +425,7 @@ function buildSyntheticP2Bundle(runDir) {
     "05-ledger-stock-invariants.json": JSON.stringify({
       soakStackAudit: baseAudit,
       planB30DayAudit: { ...baseAudit, douyinOrdersCount: 8370 },
+      soak72hAudit: baseSoak72hAudit,
     }),
     "06-formal-and-cloud-bundle.json": JSON.stringify(formalBundleJson),
     "06-formal-tlc.log": formalLog,
@@ -376,6 +486,7 @@ function buildSyntheticP2Bundle(runDir) {
     mkLedgerSnap,
     makePreWalSnap,
     makePlanBDb,
+    makeSoakDb,
   };
 }
 
@@ -525,7 +636,16 @@ function createStubP2Deps(bundle, overrides = {}) {
       }
       if (args[0] === "scripts/sim/run-unattended-soak.ts") {
         const outIdx = args.indexOf("--out");
+        const dbIdx = args.indexOf("--save-redacted-db");
+        const runIdIdx = args.indexOf("--run-id");
+        const gitHeadIdx = args.indexOf("--git-head");
         fs.writeFileSync(args[outIdx + 1], JSON.stringify(bundle.soakJson), "utf8");
+        if (dbIdx >= 0 && args[dbIdx + 1]) {
+          const soakDb = bundle.makeSoakDb();
+          if (runIdIdx >= 0 && args[runIdIdx + 1]) soakDb.runId = args[runIdIdx + 1];
+          if (gitHeadIdx >= 0 && args[gitHeadIdx + 1]) soakDb.gitHead = args[gitHeadIdx + 1];
+          fs.writeFileSync(args[dbIdx + 1], JSON.stringify(soakDb), "utf8");
+        }
         return { status: 0, stdout: "ok\n", stderr: "" };
       }
       if (args[0] === "scripts/sim/run-plan-b-30day.ts") {
@@ -1251,6 +1371,339 @@ test("BP16-15 (#381): validator enforces [FC_FUZZ_PROOF], 5 named TAP suites, an
       const s = b.writeFiles(overrides);
       assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-15 counterexample "${label}" was not rejected`);
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("BP16-16 (#380): validator rejects expired top/value leases, daily reconcile failures, out-of-window dispatch failures, unsigned wxpay bypass, and soak-72h persisted DB drift/orphans", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-16-"));
+  try {
+    const b = buildSyntheticP2Bundle(tmpDir);
+    const t0 = Date.UTC(2026, 11, 13, 16, 0, 0);
+    const endNow = t0 + 72 * 3600_000;
+    const outageStart = t0 + 2 * 3600_000;
+    const outageEnd = t0 + 5 * 3600_000;
+
+    const cleanSoakDb = () => ({
+      runId: "p2-syn-01",
+      gitHead: "ee19d9ef",
+      endNowUtcMs: endNow,
+      collections: {
+        config: [
+          { _id: "finance", value: { allowNegativeYarnFloorFen: 0 } },
+          {
+            _id: "cronJob_dispatchTick",
+            jobKey: "dispatchTick",
+            status: "succeeded",
+            holderId: null,
+            leaseExpiresAt: 0,
+            value: { jobKey: "dispatchTick", status: "succeeded", holderId: null, leaseExpiresAt: 0 },
+          },
+        ],
+        orders: [
+          { _id: "ord_soak_refund", channel: "mp_wechat", status: "refunded" },
+          { _id: "ord_soak_refund_wh", channel: "mp_wechat", status: "refunded" },
+        ],
+        orderPackages: [
+          { _id: "pkg_soak_kd", orderIds: ["ord_soak_refund"], status: "ready_to_ship" },
+        ],
+        shipments: [
+          { _id: "ship_pkg_soak_kd", packageId: "pkg_soak_kd", trackingNo: "SF9000000001", status: "pickup_scheduled" },
+        ],
+        refunds: [
+          { _id: "ref_ord_soak_refund_1", orderId: "ord_soak_refund", status: "succeeded", amountFen: 5800 },
+          { _id: "ref_ord_soak_refund_wh_1", orderId: "ord_soak_refund_wh", status: "succeeded", amountFen: 5800 },
+        ],
+        weaverStock: [],
+        weaverAccounts: [
+          { _id: "acc_usr_w_mismatch", userId: "usr_w_mismatch", yarnPoolBalanceFen: 0, payableBalanceFen: 500, depositFen: 0 },
+        ],
+        ledgerEntries: [],
+      },
+    });
+
+    const cleanSoakJson = () => ({
+      ok: true,
+      simulation: {
+        startUtcIso: new Date(t0).toISOString(),
+        endUtcIso: new Date(endNow).toISOString(),
+        simulatedHours: 72,
+        fiveMinuteWatchdogTicks: 864,
+        hourlyDispatchTicks: 72,
+        hourlyDispatchSucceededTicks: 72,
+        dispatchTickFailures: [],
+        unexpectedDispatchTickFailures: 0,
+        watchdogErrorTicks: 1,
+        unexpectedWatchdogErrorTicks: 0,
+        watchdogErrorRecords: [
+          {
+            tick: 26,
+            simNowUtcMs: outageStart + 10 * 60_000,
+            inOutageWindow: true,
+            failedKeys: ["criticalTicketAlerts"],
+            errorSummary: "criticalTicketAlerts: tkt_soak_outage_crit: HTTP 503",
+            reason: "outage_webhook_503",
+          },
+        ],
+        faultWindows: {
+          webhookOutage: { startUtcMs: outageStart, endUtcMs: outageEnd },
+        },
+        dailyReconcileOk: true,
+        dailyReconcileRuns: [
+          { label: "day1_24h", simNowUtcMs: t0 + 24 * 3600_000, ymd: "20261215", ok: true, failedCount: 0, code: null, message: null, mismatches: ["usr_w_mismatch"], unexpectedMismatches: [] },
+          { label: "day2_48h", simNowUtcMs: t0 + 48 * 3600_000, ymd: "20261216", ok: true, failedCount: 0, code: null, message: null, mismatches: ["usr_w_mismatch"], unexpectedMismatches: [] },
+          { label: "day3_72h_final", simNowUtcMs: endNow, ymd: "20261217", ok: true, failedCount: 0, code: null, message: null, mismatches: ["usr_w_mismatch"], unexpectedMismatches: [] },
+        ],
+        uncaughtExceptions: 0,
+        unexpectedLedgerDriftCount: 0,
+        unexpectedDailyReconcileMismatches: 0,
+        expiredStuckLeaseCount: 0,
+        stuckLeases: [],
+      },
+      invariants: {
+        ...Object.fromEntries(P2_SOAK_INVARIANTS.map((k) => [k, { passed: true, details: {} }])),
+        no_dropped_succeeded_refund: {
+          passed: true,
+          details: {
+            gatewaySucceededCount: 2,
+            droppedRefunds: [],
+            fallbackRefundId: "ref_ord_soak_refund_1",
+            fallbackResolvedBeforeWebhook: true,
+            fallbackReplayWebhookResponse: { ok: true, data: { ignoredEventType: "REFUND.SUCCESS" } },
+            webhookTargetRefundId: "ref_ord_soak_refund_wh_1",
+            webhookTargetWasRefundingBeforeCallback: true,
+            unsignedWebhookRejected: true,
+            unsignedWebhookResponse: { ok: false, code: "FORBIDDEN", message: "签名校验失败" },
+            webhookResponse: {
+              ok: true,
+              data: {
+                ignoredEventType: "REFUND.SUCCESS",
+                refundHandled: { refundId: "ref_ord_soak_refund_wh_1", refundStatus: "succeeded" },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const cleanSoakAudit = {
+      orphanShipmentCount: 0,
+      orphanPackageCount: 0,
+      duplicateBookingCount: 0,
+      negativeStockCount: 0,
+      negativePayableCount: 0,
+      defaultNegativeYarnCount: 0,
+      unbalancedEntryCount: 0,
+      expectedMismatchDriftCount: 1,
+      unexpectedAccountDriftCount: 0,
+      expiredStuckLeaseCount: 0,
+      unsettledRefundCount: 0,
+      ledgerEntryCount: 0,
+      totalDebitFen: 0,
+      totalCreditFen: 0,
+      checkedUsersCount: 1,
+    };
+
+    const baseOverrides = {
+      "02-soak-72h.json": JSON.stringify(cleanSoakJson()),
+      "soak-72h-persisted-db.json": JSON.stringify(cleanSoakDb()),
+      "05-ledger-stock-invariants.json": JSON.stringify({
+        soakStackAudit: b.baseAudit,
+        planB30DayAudit: { ...b.baseAudit, douyinOrdersCount: 8370 },
+        soak72hAudit: cleanSoakAudit,
+      }),
+    };
+
+    const bp16Cases = [
+      [
+        "top-level expired leaseExpiresAt in soak-72h-persisted-db.json",
+        {
+          ...baseOverrides,
+          "soak-72h-persisted-db.json": JSON.stringify({
+            ...cleanSoakDb(),
+            collections: {
+              ...cleanSoakDb().collections,
+              config: [
+                { _id: "finance", value: { allowNegativeYarnFloorFen: 0 } },
+                {
+                  _id: "cronJob_dispatchTick",
+                  jobKey: "dispatchTick",
+                  status: "running",
+                  holderId: "lease_stuck_top",
+                  leaseExpiresAt: endNow - 60_000,
+                  value: { jobKey: "dispatchTick", status: "succeeded", holderId: null, leaseExpiresAt: 0 },
+                },
+              ],
+            },
+          }),
+        },
+        /expiredStuckLeaseCount|stuck lease|lease/i,
+      ],
+      [
+        "doc.value expired leaseExpiresAt in soak-72h-persisted-db.json",
+        {
+          ...baseOverrides,
+          "soak-72h-persisted-db.json": JSON.stringify({
+            ...cleanSoakDb(),
+            collections: {
+              ...cleanSoakDb().collections,
+              config: [
+                { _id: "finance", value: { allowNegativeYarnFloorFen: 0 } },
+                {
+                  _id: "cronJob_dispatchTick",
+                  jobKey: "dispatchTick",
+                  status: "succeeded",
+                  holderId: null,
+                  leaseExpiresAt: 0,
+                  value: { jobKey: "dispatchTick", status: "running", holderId: "lease_stuck_val", leaseExpiresAt: endNow - 60_000 },
+                },
+              ],
+            },
+          }),
+        },
+        /expiredStuckLeaseCount|stuck lease|lease/i,
+      ],
+      [
+        "dailySettleAndReconcile.ok === false",
+        {
+          ...baseOverrides,
+          "02-soak-72h.json": JSON.stringify({
+            ...cleanSoakJson(),
+            simulation: {
+              ...cleanSoakJson().simulation,
+              dailyReconcileRuns: [
+                cleanSoakJson().simulation.dailyReconcileRuns[0],
+                cleanSoakJson().simulation.dailyReconcileRuns[1],
+                { ...cleanSoakJson().simulation.dailyReconcileRuns[2], ok: false, code: "INTERNAL_ERROR", message: "boom" },
+              ],
+            },
+          }),
+        },
+        /dailyReconcile/i,
+      ],
+      [
+        "dispatchPoolTick failure outside fault injection window",
+        {
+          ...baseOverrides,
+          "02-soak-72h.json": JSON.stringify({
+            ...cleanSoakJson(),
+            simulation: {
+              ...cleanSoakJson().simulation,
+              hourlyDispatchSucceededTicks: 71,
+              dispatchTickFailures: [
+                {
+                  tick: 804,
+                  simNowUtcMs: t0 + 67 * 3600_000,
+                  code: "INTERNAL_ERROR",
+                  message: "injected dispatch failure",
+                  inFaultWindow: false,
+                  faultReason: null,
+                },
+              ],
+            },
+          }),
+        },
+        /dispatchTick/i,
+      ],
+      [
+        "unsigned webhook.wxpay bypass allowed",
+        {
+          ...baseOverrides,
+          "02-soak-72h.json": JSON.stringify({
+            ...cleanSoakJson(),
+            invariants: {
+              ...cleanSoakJson().invariants,
+              no_dropped_succeeded_refund: {
+                passed: true,
+                details: {
+                  ...cleanSoakJson().invariants.no_dropped_succeeded_refund.details,
+                  unsignedWebhookRejected: false,
+                  unsignedWebhookResponse: { ok: true, data: {} },
+                },
+              },
+            },
+          }),
+        },
+        /unsignedWebhook/i,
+      ],
+      [
+        "webhookResponse.ok !== true (FORBIDDEN)",
+        {
+          ...baseOverrides,
+          "02-soak-72h.json": JSON.stringify({
+            ...cleanSoakJson(),
+            invariants: {
+              ...cleanSoakJson().invariants,
+              no_dropped_succeeded_refund: {
+                passed: true,
+                details: {
+                  ...cleanSoakJson().invariants.no_dropped_succeeded_refund.details,
+                  webhookResponse: { ok: false, code: "FORBIDDEN", message: "外部回调仅允许经 HTTP 网关或内部通道调用" },
+                },
+              },
+            },
+          }),
+        },
+        /webhookResponse/i,
+      ],
+      [
+        "soak-72h-persisted-db.json unbalanced double-entry ledger",
+        {
+          ...baseOverrides,
+          "soak-72h-persisted-db.json": JSON.stringify({
+            ...cleanSoakDb(),
+            collections: {
+              ...cleanSoakDb().collections,
+              ledgerEntries: [
+                {
+                  _id: "bad_entry_1",
+                  eventType: "craft_accrue",
+                  bizId: "pkg_soak_kd",
+                  createdAt: t0 + 1000,
+                  lines: [
+                    { accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 },
+                    { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2700, subAccountId: "usr_w_mismatch" },
+                  ],
+                },
+              ],
+            },
+          }),
+        },
+        /unbalanced|debit|credit/i,
+      ],
+      [
+        "soak-72h-persisted-db.json orphan shipment",
+        {
+          ...baseOverrides,
+          "soak-72h-persisted-db.json": JSON.stringify({
+            ...cleanSoakDb(),
+            collections: {
+              ...cleanSoakDb().collections,
+              shipments: [
+                { _id: "ship_orphan", packageId: "pkg_missing", trackingNo: "SF9999999999", status: "pickup_scheduled" },
+              ],
+            },
+          }),
+        },
+        /orphanShipment/i,
+      ],
+    ];
+
+    for (const [label, overrides, pattern] of bp16Cases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-16 counterexample "${label}" was not rejected`);
+    }
+
+    const leaseRes = inspectConfigLeases([
+      { _id: "cronJob_dispatchTick", status: "running", holderId: "h1", leaseExpiresAt: endNow - 60_000, value: { status: "succeeded", holderId: null, leaseExpiresAt: 0 } },
+      { _id: "cronJob_dailyDueAndStockAlert", status: "succeeded", holderId: null, leaseExpiresAt: 0, value: { status: "running", holderId: "h2", leaseExpiresAt: endNow - 10_000 } },
+      { _id: "cronJob_weeklyGovernance", status: "running", holderId: "h3", expiresAt: endNow - 5_000 },
+      { _id: "dispatchTickLock", status: "running", holderId: "h4", leaseExpiresAt: endNow + 60_000, value: { status: "running", holderId: "h4", leaseExpiresAt: endNow + 60_000 } },
+    ], endNow);
+    assert.equal(leaseRes.checkedLeaseDocs, 4);
+    assert.equal(leaseRes.expiredStuckLeaseCount, 3);
+    assert.equal(leaseRes.validActiveLeaseCount, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

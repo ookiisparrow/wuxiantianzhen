@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { percentile, verifyPersistedDoubleEntryLedger, type PersistedDbSnapshot } from "../sim/_lib/cloudSim.ts";
+import { assertSoak72hReportAndDb } from "../sim/_lib/unattendedSoakChecks.ts";
 import { assertFinalReconcileResponse } from "./financeValidators.ts";
 import { P2_REQUIRED_CHECKS } from "./receiptScenarioRules.ts";
 import { isRecord, type ReceiptFinancialSummary } from "./types.ts";
@@ -782,6 +783,7 @@ export function validateP2StabilitySoakArtifacts(params: {
     fuzzJson: path.join(runDir, "01-fuzz-500.json"),
     fuzzTap: path.join(runDir, "01-fuzz-500.tap.log"),
     soakJson: path.join(runDir, "02-soak-72h.json"),
+    soakDb: path.join(runDir, "soak-72h-persisted-db.json"),
     planBJson: path.join(runDir, "03-plan-b-30day.json"),
     planBDb: path.join(runDir, "plan-b-30day-persisted-db.json"),
     walJson: path.join(runDir, "04-wal-crash-recovery.json"),
@@ -801,22 +803,15 @@ export function validateP2StabilitySoakArtifacts(params: {
   validateP2FuzzTapAndProof(fuzz, tapText);
 
   const soak = readJsonObject(reqFiles.soakJson);
-  assert.equal(soak.ok, true, "02-soak-72h.json ok must be true");
-  const sim = isRecord(soak.simulation) ? soak.simulation : {};
-  assert.equal(Number(sim.simulatedHours), 72, "02-soak-72h.json simulatedHours must be 72");
-  assert.equal(Number(sim.fiveMinuteWatchdogTicks), 864, "02-soak-72h.json fiveMinuteWatchdogTicks must be 864");
-  assert.equal(Number(sim.hourlyDispatchTicks), 72, "02-soak-72h.json hourlyDispatchTicks must be 72");
-  const errTicks = Number(sim.watchdogErrorTicks);
-  assert(Number.isSafeInteger(errTicks) && errTicks >= 0 && errTicks <= 72, `02-soak-72h.json watchdogErrorTicks out of bounds: ${String(sim.watchdogErrorTicks)}`);
-  assert.equal(Number(sim.uncaughtExceptions), 0, "02-soak-72h.json uncaughtExceptions must be 0");
-  assert.equal(Number(sim.unexpectedLedgerDriftCount), 0, "02-soak-72h.json unexpectedLedgerDriftCount must be 0");
-  assert.equal(Number(sim.unexpectedDailyReconcileMismatches), 0, "02-soak-72h.json unexpectedDailyReconcileMismatches must be 0");
-  assert.equal(Number(sim.expiredStuckLeaseCount), 0, "02-soak-72h.json expiredStuckLeaseCount must be 0");
-  const soakInvs = isRecord(soak.invariants) ? soak.invariants : {};
-  for (const invName of P2_SOAK_INVARIANTS) {
-    const inv = isRecord(soakInvs[invName]) ? soakInvs[invName] : null;
-    assert(inv && inv.passed === true, `02-soak-72h.json invariant "${invName}" did not pass`);
-  }
+  const invDoc = readJsonObject(reqFiles.invariantsJson);
+  assertSoak72hReportAndDb({
+    soak,
+    soakDbPath: reqFiles.soakDb,
+    expectedRunId: String(summary.runId ?? ""),
+    expectedGitHead: String(summary.gitHead ?? ""),
+    soakInvariants: P2_SOAK_INVARIANTS,
+    recordedSoak72hAudit: invDoc.soak72hAudit,
+  });
 
   const planB = readJsonObject(reqFiles.planBJson);
   assert.equal(planB.ok, true, "03-plan-b-30day.json ok must be true");
@@ -944,7 +939,6 @@ export function validateP2StabilitySoakArtifacts(params: {
     assert.equal(payouts.length, 1, `db-snapshot-final.json ${label} expected exactly 1 payout entry for ${weaverId} in ${concBatchId}, got ${payouts.length}`);
   }
 
-  const invDoc = readJsonObject(reqFiles.invariantsJson);
   assert.deepEqual(invDoc.soakStackAudit, stackAudit, "05-ledger-stock-invariants.json soakStackAudit mismatch against recomputed DB audit");
   assert.deepEqual(invDoc.planB30DayAudit, planBAudit, "05-ledger-stock-invariants.json planB30DayAudit mismatch against recomputed DB audit");
 
