@@ -17,6 +17,40 @@ import type { SimWeaverSpec } from "../sim/_lib/twinFixtures.ts";
 import { runEgoBrowserScript, type ChaosState } from "../sim/_lib/twinStack.ts";
 import { isRecord, type ModalSpySnapshot, type StepRecord } from "./types.ts";
 
+export interface RankedMpDevtoolsWindow {
+  windowId: number;
+  bounds: { x: number; y: number; width: number; height: number };
+  isOnScreen: boolean;
+  area: number;
+}
+
+export function rankMpDevtoolsWindows(windows: ReadonlyArray<Record<string, unknown>>): RankedMpDevtoolsWindow[] {
+  const candidates: RankedMpDevtoolsWindow[] = [];
+  for (const w of windows) {
+    if (typeof w.title !== "string" || !w.title.includes("mp-weaver")) continue;
+    if (typeof w.window_id !== "number" || !Number.isFinite(w.window_id)) continue;
+    if (!isRecord(w.bounds)) continue;
+    const x = Number(w.bounds.x);
+    const y = Number(w.bounds.y);
+    const width = Number(w.bounds.width);
+    const height = Number(w.bounds.height);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height)) continue;
+    if (width <= 0 || height <= 0) continue;
+    candidates.push({
+      windowId: w.window_id,
+      bounds: { x, y, width, height },
+      isOnScreen: w.is_on_screen === true,
+      area: width * height,
+    });
+  }
+  candidates.sort((a, b) => {
+    if (a.isOnScreen !== b.isOnScreen) return a.isOnScreen ? -1 : 1;
+    if (a.area !== b.area) return b.area - a.area;
+    return a.windowId - b.windowId;
+  });
+  return candidates;
+}
+
 export const WEAVER_PROJ = path.join(REPO_ROOT, "packages/mp-weaver");
 
 interface WechatIdeResponse {
@@ -325,7 +359,7 @@ export function createMpDriver(opts: { outDir: string; cuaSession: string; scree
     return parsed;
   };
 
-  const resolveMpDevtoolsWindow = (): { pid: number; windowId: number; bounds: { x: number; y: number; width: number; height: number } } => {
+  const resolveMpDevtoolsWindows = (): { pid: number; candidates: RankedMpDevtoolsWindow[] } => {
     try {
       execFileSync("cua-driver", ["status"], { cwd: REPO_ROOT, encoding: "utf8", timeout: 10_000 });
     } catch (err) {
@@ -339,33 +373,46 @@ export function createMpDriver(opts: { outDir: string; cuaSession: string; scree
     assert(wxApp && typeof wxApp.pid === "number" && wxApp.pid > 0, "ENV_BLOCKED_CUA_NO_WECHATDEVTOOLS: wechatwebdevtools process not found");
     const winRes = cuaCall("list_windows", { pid: wxApp.pid });
     const windows = Array.isArray(winRes.windows) ? (winRes.windows as Array<Record<string, unknown>>) : [];
-    const targetWin = windows.find((w) => typeof w.title === "string" && w.title.includes("mp-weaver"));
+    const candidates = rankMpDevtoolsWindows(windows);
     assert(
-      targetWin && typeof targetWin.window_id === "number" && isRecord(targetWin.bounds),
+      candidates.length > 0,
       `ENV_BLOCKED_CUA_NO_MP_WINDOW: mp-weaver window not found (pid=${wxApp.pid})`,
     );
-    const b = targetWin.bounds;
-    return {
-      pid: wxApp.pid,
-      windowId: targetWin.window_id,
-      bounds: { x: Number(b.x), y: Number(b.y), width: Number(b.width), height: Number(b.height) },
-    };
+    return { pid: wxApp.pid, candidates };
+  };
+
+  const resolveMpDevtoolsWindow = (): { pid: number; windowId: number; bounds: { x: number; y: number; width: number; height: number } } => {
+    const { pid, candidates } = resolveMpDevtoolsWindows();
+    const best = candidates[0]!;
+    return { pid, windowId: best.windowId, bounds: best.bounds };
   };
 
   const hasPreviewCounter = (elements: readonly CuaAxElement[]): boolean =>
     elements.some((el) => el.role === "AXStaticText" && (el.value === "/" || el.label === "/"));
 
   const dismissMpPreviewOverlayViaCua = async (expectedIndexLabel: "1" | "2"): Promise<void> => {
-    const { pid, windowId, bounds } = resolveMpDevtoolsWindow();
+    const { pid, candidates } = resolveMpDevtoolsWindows();
+    let windowId = candidates[0]!.windowId;
+    let bounds = candidates[0]!.bounds;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const state = cuaCall("get_window_state", {
-        pid,
-        window_id: windowId,
-        query: "/|页面路径|Webview: pages/reviewer/index",
-        tree_format: "elements",
-        session: cuaSession,
-      });
-      const elements = Array.isArray(state.elements) ? (state.elements as CuaAxElement[]) : [];
+      let state: Record<string, unknown> = {};
+      let elements: CuaAxElement[] = [];
+      for (const candidate of candidates) {
+        const probe = cuaCall("get_window_state", {
+          pid,
+          window_id: candidate.windowId,
+          query: "/|页面路径|Webview: pages/reviewer/index",
+          tree_format: "elements",
+          session: cuaSession,
+        });
+        const probeEls = Array.isArray(probe.elements) ? (probe.elements as CuaAxElement[]) : [];
+        const probeDegraded = Array.isArray(probe.degraded) ? probe.degraded : [];
+        state = probe;
+        elements = probeEls;
+        windowId = candidate.windowId;
+        bounds = candidate.bounds;
+        if (probeEls.length > 0 && !probeDegraded.includes("ax_window_unresolved")) break;
+      }
       const slashEl = elements.find((e) => e.role === "AXStaticText" && (e.value === "/" || e.label === "/"));
       assert(slashEl, `Expected native wx.previewImage counter "/" in AX tree (index=${expectedIndexLabel}, attempt=${attempt})`);
       const webviewEl = elements.find(
