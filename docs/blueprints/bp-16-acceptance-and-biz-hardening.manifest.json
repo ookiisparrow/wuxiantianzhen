@@ -328,9 +328,12 @@
       "id": "BP16-13",
       "title": "#390 P1-03/04 中间回库退款快照、重售计提时间与对照分支校验加固",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 404,
+      "netProdLines": 407,
+      "cloudBundleBytes": 978027,
       "dependsOn": [
         "BP16-08",
         "BP16-10"
