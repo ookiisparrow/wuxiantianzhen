@@ -38,10 +38,12 @@ import {
   assertCleanVerifiedMpConsole,
   assertConsistentPickupEta,
   assertExternalSignBackPropagated,
+  assertP0TwelveStepHardInvariants,
   assertRealModalSpy,
   assertRealPreviewSpyAndShots,
   assertStep10IndependentZeroSignControl,
   assertUnifiedOfferCountdown,
+  readJsonObject,
 } from "./validators.ts";
 
 export const MILESTONE_RECEIPTS_REL_DIR = "docs/review/acceptance-receipts";
@@ -59,12 +61,6 @@ export function localReceiptPath(repoRoot: string, scenarioId: ScenarioId): stri
 
 export function computeReceiptDigest(receiptWithoutDigest: Omit<AcceptanceReceipt, "receiptDigest">): string {
   return sha256Hex(canonicalJson(receiptWithoutDigest));
-}
-
-function readJsonObject(filePath: string): Record<string, unknown> {
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-  assert(isRecord(parsed), `Expected JSON object at ${filePath}`);
-  return parsed;
 }
 
 function mapStepVerdict(raw: unknown): ReceiptStepEntry["verdict"] {
@@ -341,8 +337,6 @@ export async function verifyRunArtifacts(params: {
   const orderId = String(chain.orderId ?? "");
   const targetWeaverId = String(chain.weaverId ?? "");
   const batchId = String(chain.settlementBatchId ?? "");
-  const returnedWeaverId = typeof chain.returnedPayeeWeaverId === "string" ? chain.returnedPayeeWeaverId : undefined;
-  const returnedRetainedFen = typeof chain.returnedPayeeRetainedFen === "number" ? chain.returnedPayeeRetainedFen : 0;
   assert(pkgId && orderId && targetWeaverId && batchId, "summary.json missing chain IDs");
 
   const finalDbPath = path.join(runDir, "db-snapshot-final.json");
@@ -431,7 +425,7 @@ export async function verifyRunArtifacts(params: {
     expectedBatchId: batchId,
   });
   const bankNegativeControlsRejected = fin.assertBankNegativeControlsAllRejected(bankControlsDoc);
-  fin.assertRedactedBankReturnReceiptMatchesBatch({
+  const bankReceiptSummary = fin.assertRedactedBankReturnReceiptMatchesBatch({
     bankReceiptDoc,
     redactedCsvText,
     batchDoc,
@@ -440,6 +434,12 @@ export async function verifyRunArtifacts(params: {
   });
   checksPassed.push("bank_csv_controls_and_timestamps");
 
+  const p0Hard = assertP0TwelveStepHardInvariants({
+    snapStep9, snapStep10Ctrl, snapFinal, externalOrderId, orderId, pkgId, targetWeaverId, batchId, chain,
+    externalSignMs: Number(clockChecks.externalSignMs), bankReceiptSummary,
+  });
+  checksPassed.push("p0_twelve_step_hard_invariants");
+
   const finalAudit = fin.assertFinalSettlementAndLedger({
     snapFinal,
     cloudDbFile: finalDbPath,
@@ -447,8 +447,12 @@ export async function verifyRunArtifacts(params: {
     batchId,
     pkgId,
     targetWeaverId,
-    ...(returnedWeaverId ? { returnedWeaverId, expectedReturnedPayableFen: returnedRetainedFen } : {}),
+    ...(p0Hard.returnedWeaverId
+      ? { returnedWeaverId: p0Hard.returnedWeaverId, expectedReturnedPayableFen: p0Hard.expectedReturnedPayableFen }
+      : {}),
   });
+  assert.equal(finalAudit.derivedAmounts.returnedRetainedFen, p0Hard.expectedReturnedPayableFen, "Derived returnedRetainedFen mismatch");
+  assert.equal(finalAudit.derivedAmounts.settledPaidFen, bankReceiptSummary.paidFen, "Derived settledPaidFen != bank receipt paidFen");
   checksPassed.push("double_entry_ledger_and_partial_return");
 
   const consoleProbesVerified = Array.isArray(summary.consoleProbesVerified)
@@ -461,9 +465,7 @@ export async function verifyRunArtifacts(params: {
   });
   checksPassed.push("mp_console_verified_clean");
 
-  assert(isRecord(orderFinal), `Target order ${orderId} missing from final DB snapshot`);
-  const orderPaidFen = Number(orderFinal.totalPaidFen);
-  assert(Number.isSafeInteger(orderPaidFen) && orderPaidFen > 0, `Invalid orderFinal.totalPaidFen: ${String(orderFinal.totalPaidFen)}`);
+  const orderPaidFen = p0Hard.orderPaidFen;
   assert.equal(
     finalAudit.derivedAmounts.shippingFeeFen,
     Number(shipFinal?.shippingCostFen),

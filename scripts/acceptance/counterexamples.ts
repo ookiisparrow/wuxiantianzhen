@@ -39,6 +39,7 @@ import {
   assertStep10IndependentZeroSignControl,
   assertStrictBagBindingAndAdminReadyCount,
   assertUnifiedOfferCountdown,
+  readJsonObject,
 } from "./validators.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -348,11 +349,9 @@ export function buildSyntheticAcceptanceFixture(): CounterexampleFixtureBundle {
 }
 
 export function loadRunDirAcceptanceFixture(runDir: string): CounterexampleFixtureBundle {
-  const baseSummary = JSON.parse(fs.readFileSync(path.join(runDir, "summary.json"), "utf8")) as {
-    externalOrderId: string;
-  };
-  const snapFinal = JSON.parse(fs.readFileSync(path.join(runDir, "db-snapshot-final.json"), "utf8")) as PersistedDbSnapshot;
-  const baseExt = String(baseSummary.externalOrderId);
+  const baseSummary = readJsonObject(path.join(runDir, "summary.json"));
+  const snapFinal = readJsonObject(path.join(runDir, "db-snapshot-final.json")) as unknown as PersistedDbSnapshot;
+  const baseExt = String(baseSummary.externalOrderId ?? "");
   const pkg = (snapFinal.collections.orderPackages ?? []).find(
     (p) => Array.isArray(p.externalOrderIds) && p.externalOrderIds.includes(baseExt),
   );
