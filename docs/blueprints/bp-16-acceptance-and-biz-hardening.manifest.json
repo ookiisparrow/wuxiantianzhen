@@ -186,9 +186,12 @@
       "id": "BP16-10",
       "title": "#391 银行结款与供应商线材 CSV 剥离前单 UTF-8 BOM 严检与公共账本断言",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 399,
+      "netProdLines": 126,
+      "cloudBundleBytes": 976279,
       "dependsOn": [],
       "touchPaths": [
         "scripts/acceptance/financeValidators.ts",

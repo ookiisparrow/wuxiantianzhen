@@ -72,6 +72,34 @@ test("P1-05 raw supplier CSV pre-redaction guard rejects middle-4 phone digit mu
       }),
     /unmasked 11-digit mobile/,
   );
+  const noBomRaw = validBuf.subarray(3);
+  assert.throws(
+    () =>
+      assertRawSupplierYarnCsvMatchesAddress({
+        exportCsvBuf: noBomRaw,
+        redownloadCsvBuf: Buffer.from(noBomRaw),
+        exportBatchId,
+        claimId,
+        addrDoc,
+        weaverNo: "ZJ26902",
+        expectedRawPhone: rawPhone,
+      }),
+    /UTF-8 BOM/,
+  );
+  const doubleBomRaw = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), validBuf]);
+  assert.throws(
+    () =>
+      assertRawSupplierYarnCsvMatchesAddress({
+        exportCsvBuf: doubleBomRaw,
+        redownloadCsvBuf: Buffer.from(doubleBomRaw),
+        exportBatchId,
+        claimId,
+        addrDoc,
+        weaverNo: "ZJ26902",
+        expectedRawPhone: rawPhone,
+      }),
+    /UTF-8 BOM/,
+  );
 });
 
 test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and rejects >=60 domain mutations", async () => {
@@ -443,7 +471,7 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       },
     });
 
-    const makeBaseSupCsv = () => [
+    const makeBaseSupCsv = () => "\uFEFF" + [
       "批次号,申领单号,收件人,手机号,省份,城市,区县,详细地址,供应商标准编码,数量,备注",
       `${exportBatchId},${claimId},林婉织,138****1002,浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-001,2,无限天真代发·ZJ26902`,
       `${exportBatchId},${claimId},林婉织,138****1002,浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-002,1,无限天真代发·ZJ26902`,
@@ -470,7 +498,7 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       },
     });
 
-    const makeBaseBankCsv = () => [
+    const makeBaseBankCsv = () => "\uFEFF" + [
       "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
       `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
       `陈清织,621483******7761,28.00,ZJ26901-202701上·无限天真委托加工费·${batchId}·共1包`,
@@ -593,7 +621,10 @@ test("P1-05-yarn-claim dedicated validator accepts valid 3-order bundle and reje
       ["extra yarnClaim sharing exportBatchId", { s07: (s) => { s.collections.yarnClaims.push({ ...makeBaseClaim("dispatched", 2, { exportBatchId }), _id: "claim_usr_c_2026W53", weaverId: "usr_c" }); } }, /step07: expected 1 non-seed yarnClaim/],
       ["extra yarn_out omitting payeeId in step05", { s05: (s) => { s.collections.ledgerEntries.push({ _id: "yarn_out:sneaky", eventType: "yarn_out", bizId: "sneaky", createdAt: pickup1Ms, lines: [{ accountCode: "LIAB_YARN_POOL", debitFen: 1200, creditFen: 0, subAccountId: "usr_clm" }, { accountCode: "LIAB_SUPPLIER_PAYABLE", debitFen: 0, creditFen: 1200 }] }); } }, /account drifts|expected 0 non-seed yarn_out/],
       ["supplier audit 11 claims false match", { s07: (s) => { s.collections.auditLog[0].summary = "导出 11 笔"; } }, /first exportSupplierYarnCsv audit must match/],
-      ["supplier CSV double BOM", { supCsv: (c) => `\uFEFF\uFEFF${c}` }, /double UTF-8 BOM/],
+      ["supplier CSV missing BOM", { supCsv: (c) => c.replace(/^\uFEFF+/, "") }, /missing leading UTF-8 BOM/],
+      ["supplier CSV double BOM", { supCsv: (c) => `\uFEFF${c}` }, /double UTF-8 BOM/],
+      ["bank CSV missing BOM", { csv: (c) => c.replace(/^\uFEFF+/, "") }, /missing leading UTF-8 BOM/],
+      ["bank CSV double BOM", { csv: (c) => `\uFEFF${c}` }, /double UTF-8 BOM/],
       ["supplier CSV masked phone mismatch addrDoc", { supCsv: (c) => c.replace("138****1002", "139****9999") }, /phone mismatch against address doc/],
       ["deleted address in final", { db: (d) => { d.collections.addresses = []; } }, /sendAddrId missing or mutated/],
       ["double yarn_out+refund laundering in step08", { s08: (s) => { s.collections.ledgerEntries.push({ _id: "yo2", eventType: "yarn_out", bizId: "x", createdAt: receivedMs, lines: [{ accountCode: "LIAB_YARN_POOL", debitFen: 70, creditFen: 0, subAccountId: "usr_clm" }, { accountCode: "LIAB_SUPPLIER_PAYABLE", debitFen: 0, creditFen: 70 }] }, { _id: "yr2", eventType: "yarn_refund", bizId: "x", createdAt: receivedMs + 1, lines: [{ accountCode: "LIAB_SUPPLIER_PAYABLE", debitFen: 70, creditFen: 0 }, { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 70, subAccountId: "usr_clm" }] }); } }, /step08: expected exactly 1 non-seed yarn entry/],
@@ -894,7 +925,7 @@ test("P1-05 Sunday-claim / Monday-sign cross-week timeline accepts 2027W02 and r
           auditLog: [...supAudits, { _id: "aud_0", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 0 单", createdAt: receivedMs + 1000 }, { _id: "aud_1", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 3 单", createdAt: reconcileMs }],
         },
       }), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "supplier-yarn-batch-redacted.csv"), [
+      fs.writeFileSync(path.join(tmpRun, "supplier-yarn-batch-redacted.csv"), "\uFEFF" + [
         "批次号,申领单号,收件人,手机号,省份,城市,区县,详细地址,供应商标准编码,数量,备注",
         `${exportBatchId},${claimId},林婉织,138****1002,浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-001,2,无限天真代发·ZJ26902`,
         `${exportBatchId},${claimId},林婉织,138****1002,浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-002,1,无限天真代发·ZJ26902`,
@@ -926,7 +957,7 @@ test("P1-05 Sunday-claim / Monday-sign cross-week timeline accepts 2027W02 and r
         cancelledTrackingNos: [],
         auditLog: specs.map((s) => ({ pathname: "/api/order/create_online_send_track_nos_and_deliver_goods", note: `booked=${s.trk}` })),
       }), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), [
+      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), "\uFEFF" + [
         "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
         `林织巧,621483******8821,60.00,WV-JZH-001-202701下·无限天真委托加工费·${batchId}·共1包`,
         `陈清织,621483******7761,28.00,ZJ26901-202701下·无限天真委托加工费·${batchId}·共1包`,
@@ -1171,7 +1202,7 @@ test("P1-05 recordRunFromDirectory rejects stripping step 8 screenshots together
         auditLog: [...supAudits, { _id: "aud_0", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 0 单", createdAt: receivedMs + 1000 }, { _id: "aud_1", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 3 单", createdAt: reconcileMs }],
       },
     }), "utf8");
-    fs.writeFileSync(path.join(tmpRun, "supplier-yarn-batch-redacted.csv"), [
+    fs.writeFileSync(path.join(tmpRun, "supplier-yarn-batch-redacted.csv"), "\uFEFF" + [
       "批次号,申领单号,收件人,手机号,省份,城市,区县,详细地址,供应商标准编码,数量,备注",
       `${exportBatchId},${claimId},林婉织,138****1002,浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-001,2,无限天真代发·ZJ26902`,
       `${exportBatchId},${claimId},林婉织,138****1002,浙江省,杭州市,拱墅区,湖墅南路 902 号,JZH-4P-002,1,无限天真代发·ZJ26902`,
@@ -1195,7 +1226,7 @@ test("P1-05 recordRunFromDirectory rejects stripping step 8 screenshots together
       cancelledTrackingNos: [],
       auditLog: specs.map((s) => ({ pathname: "/api/order/create_online_send_track_nos_and_deliver_goods", note: `booked=${s.trk}` })),
     }), "utf8");
-    fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), [
+    fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), "\uFEFF" + [
       "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
       `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
       `陈清织,621483******7761,28.00,ZJ26901-202701上·无限天真委托加工费·${batchId}·共1包`,

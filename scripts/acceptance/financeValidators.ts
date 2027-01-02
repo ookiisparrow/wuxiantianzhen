@@ -13,6 +13,113 @@ import {
   type SimulatedBankReceiptItem,
 } from "./types.ts";
 
+const UTF8_BOM_BYTES = Buffer.from([0xef, 0xbb, 0xbf]);
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const EXPECTED_BANK_CSV_HEADER = ["收款户名", "收款银行账号", "金额(元)", "备注(附订单台账批次)"] as const;
+
+function parseStrictCsvRows(csvBody: string, label: string): string[][] {
+  let rows: string[][];
+  try {
+    rows = parseCsvText(csvBody);
+  } catch (err) {
+    assert.fail(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return rows.filter((r) => r.some((c) => c.trim() !== ""));
+}
+
+function hasLoneSurrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function assertExactSingleUtf8Bom(rawCsv: string | Uint8Array, label: string): string {
+  assert(
+    typeof rawCsv === "string" || rawCsv instanceof Uint8Array,
+    `${label}: CSV payload must be a string or Buffer/Uint8Array`,
+  );
+  let buf: Buffer;
+  let text: string;
+  if (typeof rawCsv === "string") {
+    assert(rawCsv.length > 0, `${label}: CSV content is empty`);
+    assert(!hasLoneSurrogate(rawCsv), `${label}: CSV string contains lone UTF-16 surrogate`);
+    buf = Buffer.from(rawCsv, "utf8");
+    text = rawCsv;
+  } else {
+    try {
+      buf = Buffer.isBuffer(rawCsv)
+        ? rawCsv
+        : Buffer.from(rawCsv.buffer, rawCsv.byteOffset, rawCsv.byteLength);
+    } catch {
+      assert.fail(`${label}: CSV Uint8Array buffer is detached or unreadable`);
+    }
+    assert(buf.length > 3, `${label}: CSV buffer is empty or truncated`);
+    assert(buf.subarray(0, 3).equals(UTF8_BOM_BYTES), `${label}: missing leading UTF-8 BOM (EF BB BF)`);
+    assert(!buf.subarray(3, 6).equals(UTF8_BOM_BYTES), `${label}: double UTF-8 BOM (EF BB BF EF BB BF) detected`);
+    try {
+      text = STRICT_UTF8_DECODER.decode(buf);
+    } catch {
+      assert.fail(`${label}: CSV bytes are not valid UTF-8`);
+    }
+  }
+  assert(text.startsWith("\uFEFF"), `${label}: missing leading UTF-8 BOM (EF BB BF)`);
+  assert(!text.startsWith("\uFEFF\uFEFF"), `${label}: double UTF-8 BOM (EF BB BF EF BB BF) detected`);
+  assert(buf.length > 3, `${label}: CSV body after UTF-8 BOM is empty`);
+  assert(buf.subarray(0, 3).equals(UTF8_BOM_BYTES), `${label}: missing leading UTF-8 BOM (EF BB BF)`);
+  assert(!buf.subarray(3, 6).equals(UTF8_BOM_BYTES), `${label}: double UTF-8 BOM (EF BB BF EF BB BF) detected`);
+  const body = text.slice(1);
+  assert(!body.includes("\uFEFF"), `${label}: unexpected extra UTF-8 BOM (\\uFEFF) inside CSV body`);
+  assert(body.trim().length > 0, `${label}: CSV body after UTF-8 BOM is empty`);
+  return body;
+}
+
+export function assertLedgerPair(
+  entries: ReadonlyArray<Record<string, unknown>>,
+  id: string,
+  drCode: string,
+  crCode: string,
+  fen: number,
+  subAccountId?: string,
+  subSide?: "dr" | "cr",
+  label = "",
+): Record<string, unknown> {
+  const prefix = label ? `${label}: ` : "";
+  assert(Array.isArray(entries) && entries.every(isRecord), `${prefix}ledger entries must be an array of objects`);
+  assert(Number.isSafeInteger(fen) && fen > 0, `${prefix}invalid expected ledger amount (${String(fen)}) on ${id}`);
+  if (subSide !== undefined || subAccountId !== undefined) {
+    assert(
+      subSide === "dr" || subSide === "cr",
+      `${prefix}invalid or missing subSide (${String(subSide)}) when subAccountId is specified on ${id}`,
+    );
+    assert(
+      typeof subAccountId === "string" && subAccountId.trim().length > 0,
+      `${prefix}missing subAccountId for ${subSide} side on ${id}`,
+    );
+  }
+  const matches = entries.filter((e) => e._id === id);
+  assert.equal(matches.length, 1, `${prefix}expected 1 ledger entry ${id}, got ${matches.length}`);
+  const entry = matches[0]!;
+  const rawLines = Array.isArray(entry.lines) ? entry.lines : [];
+  assert(rawLines.every(isRecord), `${prefix}ledger entry ${id} contains non-object line`);
+  assert.deepEqual(
+    rawLines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
+    [
+      [drCode, fen, 0, subSide === "dr" ? subAccountId : undefined],
+      [crCode, 0, fen, subSide === "cr" ? subAccountId : undefined],
+    ],
+    `${prefix}ledger lines mismatch on ${id}`,
+  );
+  return entry;
+}
+
 export function assertReceiptTimestampOrder(params: {
   batchCreatedAt: number;
   reconciledAtUtcMs: number;
@@ -263,6 +370,7 @@ function computeWeaverBatchPayableBreakdown(params: {
 export function assertExportedBankCsvAndRedownload(params: {
   rawCsvBuf: Buffer;
   redownloadCsvContent: string;
+  excelSafeCsvContent?: string;
   batchDoc: Record<string, unknown> | undefined;
   snap: PersistedDbSnapshot;
   targetWeaver: { userId: string; weaverNo: string; realName: string; fullCardNo: string };
@@ -274,8 +382,10 @@ export function assertExportedBankCsvAndRedownload(params: {
 }): { dataRows: string[][]; rawCsvSha256: string; batchTotalFen: number } {
   const { rawCsvBuf, redownloadCsvContent, batchDoc, snap, targetWeaver, targetPkgId, expectedBatchId, expectedPeriodLabel } = params;
   assert(Buffer.isBuffer(rawCsvBuf) && rawCsvBuf.length > 3, "Exported raw CSV buffer is empty");
-  assert(rawCsvBuf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), "Exported raw CSV must start with UTF-8 BOM (EF BB BF)");
-  const redownBuf = Buffer.from(String(redownloadCsvContent ?? ""), "utf8");
+  const csvText = assertExactSingleUtf8Bom(rawCsvBuf, "Exported raw bank payout CSV");
+  assert(typeof redownloadCsvContent === "string", "Redownloaded bank payout CSV content must be a string");
+  assertExactSingleUtf8Bom(redownloadCsvContent, "Redownloaded bank payout CSV");
+  const redownBuf = Buffer.from(redownloadCsvContent, "utf8");
   assert(redownBuf.equals(rawCsvBuf), `Redownloaded CSV raw bytes (${redownBuf.length}B) differ from first browser export (${rawCsvBuf.length}B)`);
 
   assert(isRecord(batchDoc), `Settlement batch ${expectedBatchId} missing from DB`);
@@ -284,11 +394,30 @@ export function assertExportedBankCsvAndRedownload(params: {
   const items = Array.isArray(batchDoc.items) ? (batchDoc.items as Array<Record<string, unknown>>) : [];
   assert(items.length >= 1, "Settlement batch items cannot be empty");
 
-  const csvText = rawCsvBuf.toString("utf8").replace(/^\uFEFF/, "");
-  const csvRows = parseCsvText(csvText).filter((r) => r.some((c) => c.trim() !== ""));
+  const csvRows = parseStrictCsvRows(csvText, "Exported raw bank payout CSV");
   assert(csvRows.length >= 2, `Expected header + >=1 data row in CSV, got ${csvRows.length}`);
-  assert.deepEqual(csvRows[0], ["收款户名", "收款银行账号", "金额(元)", "备注(附订单台账批次)"], `Unexpected CSV header: ${JSON.stringify(csvRows[0])}`);
-  const dataRows = csvRows.slice(1).map((r) => r.map((c) => c.trim()));
+  assert.deepEqual(csvRows[0], [...EXPECTED_BANK_CSV_HEADER], `Unexpected CSV header: ${JSON.stringify(csvRows[0])}`);
+  const rawDataRows = csvRows.slice(1);
+  for (let i = 0; i < rawDataRows.length; i++) {
+    const rawRow = rawDataRows[i]!;
+    assert.equal(rawRow.length, 4, `Expected 4 columns per CSV row, got ${JSON.stringify(rawRow)}`);
+    assert(/^\d{16,19}$/.test(rawRow[1] ?? ""), `Standard CSV row ${i + 1} bank card cell must be raw 16-19 digits without tab prefix`);
+  }
+  const dataRows = rawDataRows.map((r) => r.map((c) => c.trim()));
+  if (params.excelSafeCsvContent !== undefined) {
+    const excelSafeText = assertExactSingleUtf8Bom(params.excelSafeCsvContent, "Excel-safe bank payout CSV");
+    const excelSafeRows = parseStrictCsvRows(excelSafeText, "Excel-safe bank payout CSV");
+    assert.deepEqual(excelSafeRows[0], [...EXPECTED_BANK_CSV_HEADER], `Unexpected Excel-safe CSV header: ${JSON.stringify(excelSafeRows[0])}`);
+    const excelSafeRawDataRows = excelSafeRows.slice(1);
+    assert.equal(excelSafeRawDataRows.length, dataRows.length, `Excel-safe CSV row count (${excelSafeRawDataRows.length}) != standard CSV (${dataRows.length})`);
+    for (let i = 0; i < excelSafeRawDataRows.length; i++) {
+      const rawExcelRow = excelSafeRawDataRows[i]!;
+      const rawStdRow = rawDataRows[i]!;
+      assert.equal(rawExcelRow.length, 4, `Expected 4 columns per Excel-safe CSV row, got ${JSON.stringify(rawExcelRow)}`);
+      assert.equal(rawExcelRow[1], `\t${rawStdRow[1] ?? ""}`, `Excel-safe CSV row ${i + 1} bank card cell must equal leading tab + standard card`);
+      assert.deepEqual([rawExcelRow[0], rawExcelRow[2], rawExcelRow[3]], [rawStdRow[0], rawStdRow[2], rawStdRow[3]], `Excel-safe CSV row ${i + 1} differs from standard CSV`);
+    }
+  }
   assert.equal(dataRows.length, items.length, `CSV row count (${dataRows.length}) must equal settlementBatch.items.length (${items.length})`);
   assert.equal(dataRows.length, Number(batchDoc.payeeCount), `CSV row count (${dataRows.length}) must equal settlementBatch.payeeCount (${String(batchDoc.payeeCount)})`);
 
@@ -398,7 +527,7 @@ export function assertExportedBankCsvAndRedownload(params: {
 }
 
 export function assertRedactedBankCsvMatchesBatch(params: {
-  redactedCsvText: string;
+  redactedCsvText: string | Uint8Array;
   batchDoc: Record<string, unknown> | undefined;
   snap: PersistedDbSnapshot;
   expectedBatchId: string;
@@ -412,9 +541,10 @@ export function assertRedactedBankCsvMatchesBatch(params: {
     assert.equal(items.length, Number(batchDoc.payeeCount), `Batch payeeCount (${String(batchDoc.payeeCount)}) != items.length (${items.length})`);
   }
 
-  const csvRows = parseCsvText(redactedCsvText.replace(/^\uFEFF/, "")).filter((r) => r.some((c) => c.trim() !== ""));
+  const csvBody = assertExactSingleUtf8Bom(redactedCsvText, "bank-payout-redacted.csv");
+  const csvRows = parseStrictCsvRows(csvBody, "bank-payout-redacted.csv");
   assert(csvRows.length >= 2, "Redacted CSV missing data rows");
-  assert.deepEqual(csvRows[0], ["收款户名", "收款银行账号", "金额(元)", "备注(附订单台账批次)"]);
+  assert.deepEqual(csvRows[0], [...EXPECTED_BANK_CSV_HEADER]);
   const dataRows = csvRows.slice(1).map((r) => r.map((c) => c.trim()));
   assert.equal(dataRows.length, items.length, `Redacted CSV row count (${dataRows.length}) != batch items (${items.length})`);
 
@@ -483,7 +613,7 @@ export function assertRedactedBankCsvMatchesBatch(params: {
 
 export function assertRedactedBankReturnReceiptMatchesBatch(params: {
   bankReceiptDoc: unknown;
-  redactedCsvText: string;
+  redactedCsvText: string | Uint8Array;
   batchDoc: Record<string, unknown> | undefined;
   snap: PersistedDbSnapshot;
   expectedBatchId: string;
@@ -538,10 +668,11 @@ export function assertRedactedBankReturnReceiptMatchesBatch(params: {
     `BANK_RECEIPT_COUNT_MISMATCH: expected ${items.length} receipts, got ${receipts.length}`,
   );
 
-  const csvRows = parseCsvText(redactedCsvText.replace(/^\uFEFF/, ""))
-    .filter((r) => r.some((c) => c.trim() !== ""))
-    .slice(1)
-    .map((r) => r.map((c) => c.trim()));
+  const csvBody = assertExactSingleUtf8Bom(redactedCsvText, "bank-payout-redacted.csv");
+  const csvAllRows = parseStrictCsvRows(csvBody, "bank-payout-redacted.csv");
+  assert(csvAllRows.length >= 2, "Redacted CSV missing data rows");
+  assert.deepEqual(csvAllRows[0], [...EXPECTED_BANK_CSV_HEADER], `Unexpected redacted CSV header: ${JSON.stringify(csvAllRows[0])}`);
+  const csvRows = csvAllRows.slice(1).map((r) => r.map((c) => c.trim()));
   assert.equal(csvRows.length, items.length, `Redacted CSV row count (${csvRows.length}) != batch items (${items.length})`);
 
   const users = snap.collections.users ?? [];
@@ -608,9 +739,10 @@ export function assertRedactedBankReturnReceiptMatchesBatch(params: {
       assert.equal(payouts.length, 1, `BANK_RECEIPT_PAYOUT_LEDGER_MISSING: expected 1 payout ledger for ${weaverId}, got ${payouts.length}`);
       const pay = payouts[0]!;
       assert.equal(pay._id, `payout:${expectedBatchId}:${weaverId}`, `Unexpected payout ledger _id: ${String(pay._id)}`);
-      const lines = Array.isArray(pay.lines) ? pay.lines.filter(isRecord) : [];
+      const rawPayLines = Array.isArray(pay.lines) ? pay.lines : [];
+      assert(rawPayLines.every(isRecord), `BANK_RECEIPT_PAYOUT_LEDGER_INVALID_LINE for ${weaverId}`);
       assert.deepEqual(
-        lines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
+        rawPayLines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
         [
           ["LIAB_WEAVER_PAYABLE", itemFen, 0, weaverId],
           ["ASSET_BANK_CASH", 0, itemFen, undefined],
@@ -669,10 +801,17 @@ export function reconcileBankReturnReceipt(params: {
     );
   }
 
-  const csvRows = parseCsvText(rawCsvBuf.toString("utf8").replace(/^\uFEFF/, ""))
-    .filter((r) => r.some((c) => c.trim() !== ""))
-    .slice(1)
-    .map((r) => r.map((c) => c.trim()));
+  const csvBody = assertExactSingleUtf8Bom(rawCsvBuf, "Bank return reconciliation raw CSV");
+  const csvAllRows = parseStrictCsvRows(csvBody, "Bank return reconciliation raw CSV");
+  assert(csvAllRows.length >= 2, `Expected header + >=1 data row in reconciliation CSV, got ${csvAllRows.length}`);
+  assert.deepEqual(csvAllRows[0], [...EXPECTED_BANK_CSV_HEADER], `Unexpected reconciliation CSV header: ${JSON.stringify(csvAllRows[0])}`);
+  const rawCsvDataRows = csvAllRows.slice(1);
+  for (let i = 0; i < rawCsvDataRows.length; i++) {
+    const rawRow = rawCsvDataRows[i]!;
+    assert.equal(rawRow.length, 4, `Expected 4 columns per reconciliation CSV row, got ${JSON.stringify(rawRow)}`);
+    assert(/^\d{16,19}$/.test(rawRow[1] ?? ""), `BANK_RECEIPT_CSV_CARD_NOT_UNMASKED at row ${i + 1}`);
+  }
+  const csvRows = rawCsvDataRows.map((r) => r.map((c) => c.trim()));
   assert.equal(receipts.length, items.length, `BANK_RECEIPT_COUNT_MISMATCH: expected ${items.length} receipts, got ${receipts.length}`);
   assert.equal(csvRows.length, items.length, `CSV row count (${csvRows.length}) != batch items (${items.length})`);
 
@@ -853,27 +992,10 @@ export function assertFinalSettlementAndLedger(params: {
   );
   assert.equal(targetLedger.length, 4, `Expected exactly 4 target ledger entries, got ${targetLedger.length}`);
 
-  const assertPair = (id: string, drCode: string, crCode: string, fen: number, subSide?: "dr" | "cr"): Record<string, unknown> => {
-    const matches = targetLedger.filter((e) => e._id === id);
-    assert.equal(matches.length, 1, `Expected 1 ledger entry ${id}, got ${matches.length}`);
-    const entry = matches[0];
-    assert(entry, `Missing ledger entry ${id}`);
-    const lines = Array.isArray(entry.lines) ? (entry.lines as Array<Record<string, unknown>>) : [];
-    assert.deepEqual(
-      lines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
-      [
-        [drCode, fen, 0, subSide === "dr" ? targetWeaverId : undefined],
-        [crCode, 0, fen, subSide === "cr" ? targetWeaverId : undefined],
-      ],
-      `Ledger lines mismatch on ${id}`,
-    );
-    return entry;
-  };
-
-  const yarnEntry = assertPair(`accrue_yarn:${pkgId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, "cr");
-  const shipEntry = assertPair(`ship_fee:${pkgId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350);
-  const craftEntry = assertPair(`accrue:${pkgId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, "cr");
-  const payEntry = assertPair(`payout:${batchId}:${targetWeaverId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 2800, "dr");
+  const yarnEntry = assertLedgerPair(targetLedger, `accrue_yarn:${pkgId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, targetWeaverId, "cr");
+  const shipEntry = assertLedgerPair(targetLedger, `ship_fee:${pkgId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350);
+  const craftEntry = assertLedgerPair(targetLedger, `accrue:${pkgId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, targetWeaverId, "cr");
+  const payEntry = assertLedgerPair(targetLedger, `payout:${batchId}:${targetWeaverId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 2800, targetWeaverId, "dr");
   assert.equal(payEntry.createdAt, targetItem.paidAt, "payout ledger createdAt must match batch item paidAt");
   assert(Number(payEntry.createdAt) > Number(craftEntry.createdAt), "payout must occur after craft accrual");
 

@@ -247,7 +247,7 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
         `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
         ...specs.map((s) => `${s.name},621483******${s.cardLast4},28.00,${s.no}-202701上·无限天真委托加工费·${batchId}·共1包`),
       ].join("\n");
-      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), `${csvLines}\n`, "utf8");
+      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), `\uFEFF${csvLines}\n`, "utf8");
       fs.writeFileSync(path.join(tmpRun, "bank-receipt-controls.json"), JSON.stringify({
         negativeControls: {
           missingReceiptRow: "rejected: ok",
