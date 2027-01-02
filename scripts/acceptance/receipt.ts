@@ -107,6 +107,7 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
   assert(typeof raw.runId === "string" && raw.runId.length > 0 && !raw.runId.includes(".."), `${fileLabel}: invalid runId`);
   assert(raw.outcome === "passed" || raw.outcome === "failed", `${fileLabel}: invalid outcome`);
   assert(typeof raw.gitHead === "string" && /^[0-9a-f]{7,40}$/.test(raw.gitHead), `${fileLabel}: invalid gitHead`);
+  assert(typeof raw.watchedWorktreeClean === "boolean", `${fileLabel}: invalid watchedWorktreeClean`);
   assert(typeof raw.watchedTreeHash === "string" && /^[0-9a-f]{64}$/.test(raw.watchedTreeHash), `${fileLabel}: invalid watchedTreeHash`);
   assert(typeof raw.validatorDigest === "string" && /^[0-9a-f]{64}$/.test(raw.validatorDigest), `${fileLabel}: invalid validatorDigest`);
   assert(typeof raw.receiptDigest === "string" && /^[0-9a-f]{64}$/.test(raw.receiptDigest), `${fileLabel}: invalid receiptDigest`);
@@ -135,9 +136,16 @@ export function validateReceiptIntegrity(raw: unknown, fileLabel = "receipt"): A
   const spec = getScenarioSpec(receipt.scenarioId);
   if (receipt.outcome === "passed") {
     assert(
-      spec.hasDedicatedValidator,
-      `${fileLabel}: scenario ${receipt.scenarioId} has no dedicated domain validator and cannot hold a passed receipt`,
+      !spec.manualOnly && spec.hasDedicatedValidator,
+      `${fileLabel}: scenario ${receipt.scenarioId} is manual-only or has no dedicated domain validator and cannot hold a passed receipt`,
     );
+    if (receipt.receiptKind === "milestone") {
+      assert.equal(
+        receipt.watchedWorktreeClean,
+        true,
+        `${fileLabel}: passed milestone receipt requires watchedWorktreeClean=true`,
+      );
+    }
     assert.equal(receipt.failureClass, null, `${fileLabel}: passed receipt must have failureClass=null`);
     assert.equal(receipt.firstBreakpoint, null, `${fileLabel}: passed receipt must have firstBreakpoint=null`);
     assert(Object.keys(receipt.evidenceDigests).length > 0, `${fileLabel}: passed receipt requires non-empty evidenceDigests`);
@@ -515,6 +523,19 @@ function verifyArtifactVersionBinding(params: {
     `ARTIFACT_MISSING_RUN_VERSION: summary.json must declare a valid gitHead (got "${rawGitHead}")`,
   );
 
+  if (summary.watchedWorktreeClean !== undefined) {
+    assert(
+      typeof summary.watchedWorktreeClean === "boolean",
+      "ARTIFACT_INVALID_RUN_CLEAN_FLAG: summary.watchedWorktreeClean must be a boolean",
+    );
+  }
+  if (commitMilestone) {
+    assert(
+      summary.watchedWorktreeClean !== false,
+      "ARTIFACT_DIRTY_RUN_FOR_MILESTONE: cannot promote a run executed on a dirty watched worktree",
+    );
+  }
+
   const runCommitTree = computeCommittedWatchedTreeState(repoRoot, rawGitHead);
 
   if (summary.watchedTreeHash !== undefined) {
@@ -524,10 +545,6 @@ function verifyArtifactVersionBinding(params: {
       `ARTIFACT_INVALID_RUN_TREE_HASH: invalid summary.watchedTreeHash "${runTreeHash}"`,
     );
     if (commitMilestone) {
-      assert(
-        summary.watchedWorktreeClean !== false,
-        "ARTIFACT_DIRTY_RUN_FOR_MILESTONE: cannot promote a run executed on a dirty watched worktree",
-      );
       assert.equal(
         runTreeHash,
         runCommitTree.watchedTreeHash,
@@ -622,7 +639,7 @@ export async function recordRunFromDirectory(params: {
     recordedAtCst: formatCstDateTimeMs(nowMs),
     gitHead: boundRunCommit.gitHead,
     shortCommit: boundRunCommit.shortCommit,
-    watchedWorktreeClean: treeState.watchedWorktreeClean,
+    watchedWorktreeClean: verified.summary.watchedWorktreeClean !== false && treeState.watchedWorktreeClean,
     watchedTreeHash: treeState.watchedTreeHash,
     packageTreeHashes: treeState.packageTreeHashes,
     validatorDigest: treeState.validatorDigest,
@@ -689,11 +706,25 @@ export async function recordRunFromDirectory(params: {
   return { receipt: returnedReceipt, localPath: localOut, milestonePath: milestoneOut };
 }
 
-function loadReceiptSafe(filePath: string): { exists: false } | { exists: true; ok: true; receipt: AcceptanceReceipt } | { exists: true; ok: false; error: string } {
+function loadReceiptSafe(
+  filePath: string,
+  expectedScenarioId: ScenarioId,
+  expectedKind: AcceptanceReceipt["receiptKind"],
+): { exists: false } | { exists: true; ok: true; receipt: AcceptanceReceipt } | { exists: true; ok: false; error: string } {
   if (!fs.existsSync(filePath)) return { exists: false };
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
     const receipt = validateReceiptIntegrity(parsed, path.basename(filePath));
+    assert.equal(
+      receipt.scenarioId,
+      expectedScenarioId,
+      `${path.basename(filePath)}: receipt scenarioId "${receipt.scenarioId}" does not match expected "${expectedScenarioId}"`,
+    );
+    assert.equal(
+      receipt.receiptKind,
+      expectedKind,
+      `${path.basename(filePath)}: receipt receiptKind "${receipt.receiptKind}" does not match expected "${expectedKind}"`,
+    );
     return { exists: true, ok: true, receipt };
   } catch (err) {
     return { exists: true, ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -706,8 +737,8 @@ export function evaluateScenarioStatus(
   liveState: WatchedTreeState,
 ): ScenarioEvaluation {
   const spec = getScenarioSpec(scenarioId);
-  const milestoneLoaded = loadReceiptSafe(milestoneReceiptPath(repoRoot, scenarioId));
-  const localLoaded = loadReceiptSafe(localReceiptPath(repoRoot, scenarioId));
+  const milestoneLoaded = loadReceiptSafe(milestoneReceiptPath(repoRoot, scenarioId), scenarioId, "milestone");
+  const localLoaded = loadReceiptSafe(localReceiptPath(repoRoot, scenarioId), scenarioId, "local");
 
   if (milestoneLoaded.exists && !milestoneLoaded.ok) {
     return {
@@ -821,7 +852,48 @@ export function evaluateScenarioStatus(
     };
   }
 
+  if (spec.manualOnly || !spec.hasDedicatedValidator) {
+    return {
+      scenarioId,
+      phase: spec.phase,
+      title: spec.title,
+      status: "blocked",
+      source,
+      receiptCommit: active.shortCommit,
+      runId: active.runId,
+      failureClass: "harness_bug",
+      firstBreakpoint: {
+        stepId: "receipt_integrity",
+        reason: `scenario ${scenarioId} is manual-only or has no dedicated domain validator and cannot be marked verified`,
+        issueRef: null,
+      },
+      lastPassedStep: active.lastPassedStep,
+      changedPackages,
+      validatorChanged,
+      detail: `manual_or_unvalidated_scenario_cannot_be_verified (${scenarioId})`,
+      nextCommand: spec.runCommand,
+    };
+  }
+
   if (treeMatches && !validatorChanged) {
+    if (active.watchedWorktreeClean !== true) {
+      return {
+        scenarioId,
+        phase: spec.phase,
+        title: spec.title,
+        status: "stale",
+        source,
+        receiptCommit: active.shortCommit,
+        runId: active.runId,
+        failureClass: null,
+        firstBreakpoint: null,
+        lastPassedStep: active.lastPassedStep,
+        changedPackages: [],
+        validatorChanged: false,
+        detail: `receipt_recorded_on_dirty_worktree (run=${active.runId})`,
+        nextCommand: spec.runCommand,
+      };
+    }
     if (source === "milestone") {
       const finSummary = active.financialSummary
         ? `, debit=credit=${active.financialSummary.ledgerTotalDebitFen}f`

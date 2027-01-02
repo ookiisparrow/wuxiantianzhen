@@ -14,6 +14,8 @@ import {
   MILESTONE_RECEIPTS_REL_DIR,
   computeReceiptDigest,
   evaluateAllScenarios,
+  evaluateScenarioStatus,
+  localReceiptPath,
   milestoneReceiptPath,
   recordRunFromDirectory,
   validateReceiptIntegrity,
@@ -37,7 +39,7 @@ import { ADDITIONAL_TEST_CARDS, VALIDATOR_HASH_FILES } from "../../acceptance/ty
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
-function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
+function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order", overrides = {}) {
   const tree = computeWatchedTreeState(repoRoot);
   const contract = getScenarioEvidenceContract(scenarioId);
   const stepCount = contract ? contract.stepCount : scenarioId === "P0-single-order" ? 12 : scenarioId === "P1-05-yarn-claim" ? 11 : scenarioId === "P2-stability-soak" ? 6 : 10;
@@ -109,6 +111,7 @@ function makeMinimalValidReceipt(repoRoot, scenarioId = "P0-single-order") {
       bankNegativeControlsRejected: 5,
       consoleProbesVerified: ["[PROBE_1]", "[PROBE_2]"],
     },
+    ...overrides,
   };
   return { ...unsigned, receiptDigest: computeReceiptDigest(unsigned) };
 }
@@ -870,5 +873,126 @@ test("canonicalJson normalizes undefined fields, redactText preserves hex digest
     assert.ok(res.leaks.some((l) => l.file === "nested/sub/leak.log" && l.kind === "mobile_phone"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, legacy dirty summaries, and historical dirty receipts (#385)", async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-07-repo-"));
+  const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-07-run-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmpRepo, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
+  const writeJson = (filePath, doc) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+  };
+  try {
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@wxtz.local"]);
+    git(["config", "user.name", "wxtz-test"]);
+    for (const rel of [
+      "packages/shared/src/index.ts",
+      "packages/cloud/src/index.ts",
+      "packages/workstation/src/index.ts",
+      "packages/admin/src/index.js",
+      "packages/mp-weaver/app.ts",
+      ...VALIDATOR_HASH_FILES,
+    ]) {
+      const abs = path.join(tmpRepo, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, `export const v = 1;\n`, "utf8");
+    }
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "chore: seed"]);
+    const liveClean = computeWatchedTreeState(tmpRepo);
+    assert.equal(liveClean.watchedWorktreeClean, true);
+
+    const p0Local = makeMinimalValidReceipt(tmpRepo, "P0-single-order", { receiptKind: "local" });
+    const p0Milestone = makeMinimalValidReceipt(tmpRepo, "P0-single-order", { receiptKind: "milestone" });
+
+    const p3LocalPath = localReceiptPath(tmpRepo, "P3-real-store-wave1");
+    writeJson(p3LocalPath, p0Local);
+    const p3LocalEval = evaluateScenarioStatus(tmpRepo, "P3-real-store-wave1", liveClean);
+    assert.equal(p3LocalEval.status, "blocked");
+    assert.equal(p3LocalEval.source, "local");
+    assert.match(p3LocalEval.detail, /local_receipt_integrity_failed.*scenarioId/);
+    assert.notEqual(evaluateAllScenarios(tmpRepo).scenarios.find((s) => s.scenarioId === "P3-real-store-wave1")?.status, "verified");
+    fs.rmSync(p3LocalPath);
+
+    const p3MilestonePath = milestoneReceiptPath(tmpRepo, "P3-real-store-wave1");
+    writeJson(p3MilestonePath, p0Milestone);
+    const p3MilestoneEval = evaluateScenarioStatus(tmpRepo, "P3-real-store-wave1", liveClean);
+    assert.equal(p3MilestoneEval.status, "blocked");
+    assert.equal(p3MilestoneEval.source, "milestone");
+    assert.match(p3MilestoneEval.detail, /receipt_integrity_failed.*scenarioId/);
+    assert.throws(() => verifyCommittedReceipts(tmpRepo), /must match scenarioId/);
+    fs.rmSync(p3MilestonePath);
+
+    const p0LocalPath = localReceiptPath(tmpRepo, "P0-single-order");
+    const p0MilestonePath = milestoneReceiptPath(tmpRepo, "P0-single-order");
+    writeJson(p0LocalPath, p0Milestone);
+    const swappedLocalEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
+    assert.equal(swappedLocalEval.status, "blocked");
+    assert.equal(swappedLocalEval.source, "local");
+    assert.match(swappedLocalEval.detail, /receiptKind/);
+    fs.rmSync(p0LocalPath);
+
+    writeJson(p0MilestonePath, p0Local);
+    const swappedMilestoneEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
+    assert.equal(swappedMilestoneEval.status, "blocked");
+    assert.equal(swappedMilestoneEval.source, "milestone");
+    assert.match(swappedMilestoneEval.detail, /receiptKind/);
+    assert.throws(() => verifyCommittedReceipts(tmpRepo), /receiptKind="milestone"/);
+    fs.rmSync(p0MilestonePath);
+
+    fs.writeFileSync(path.join(tmpRun, "cloud.log"), "ok\n", "utf8");
+    const legacyDirtySummary = {
+      ok: false,
+      verdict: "失败",
+      gitHead: liveClean.gitHead,
+      watchedWorktreeClean: false,
+      runId: "run-legacy-dirty-no-hash",
+      externalOrderId: "6926123287248621582",
+      failureDetail: { failedStep: "1　进单", error: "simulated" },
+      steps: [{ step: "1　进单", verdict: "失败", evidence: "cloud.log" }],
+    };
+    writeJson(path.join(tmpRun, "summary.json"), legacyDirtySummary);
+    await assert.rejects(
+      () => recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun, commitMilestone: true }),
+      /ARTIFACT_DIRTY_RUN_FOR_MILESTONE/,
+    );
+
+    const recordedDirtyLocal = await recordRunFromDirectory({
+      repoRoot: tmpRepo,
+      scenarioId: "P0-single-order",
+      runDir: tmpRun,
+      commitMilestone: false,
+    });
+    assert.equal(recordedDirtyLocal.receipt.watchedWorktreeClean, false);
+    assert.equal(JSON.parse(fs.readFileSync(recordedDirtyLocal.localPath, "utf8")).watchedWorktreeClean, false);
+    fs.rmSync(p0LocalPath);
+
+    const dirtyLocalPass = makeMinimalValidReceipt(tmpRepo, "P0-single-order", {
+      receiptKind: "local",
+      watchedWorktreeClean: false,
+    });
+    assert.equal(validateReceiptIntegrity(dirtyLocalPass, "dirty-local-pass").watchedWorktreeClean, false);
+    writeJson(p0LocalPath, dirtyLocalPass);
+    const dirtyLocalEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
+    assert.equal(dirtyLocalEval.status, "stale");
+    assert.match(dirtyLocalEval.detail, /receipt_recorded_on_dirty_worktree/);
+    fs.rmSync(p0LocalPath);
+
+    const dirtyMilestonePass = makeMinimalValidReceipt(tmpRepo, "P0-single-order", {
+      receiptKind: "milestone",
+      watchedWorktreeClean: false,
+    });
+    assert.throws(() => validateReceiptIntegrity(dirtyMilestonePass, "dirty-milestone-pass"), /watchedWorktreeClean/);
+    writeJson(p0MilestonePath, dirtyMilestonePass);
+    assert.throws(() => verifyCommittedReceipts(tmpRepo), /watchedWorktreeClean/);
+    const dirtyMilestoneEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
+    assert.equal(dirtyMilestoneEval.status, "blocked");
+    assert.match(dirtyMilestoneEval.detail, /receipt_integrity_failed.*watchedWorktreeClean/);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(tmpRun, { recursive: true, force: true });
   }
 });
