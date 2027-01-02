@@ -1,7 +1,8 @@
+import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asUserId, asYarnCode, buildNormalizedPackageAftersalePatch, canTransition, computeBomConsumedG, extractOrderAftersaleMap, mulFen, type BagStickerDoc,
+  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asTicketId, asUserId, asYarnCode, buildNormalizedPackageAftersalePatch, canTransition, computeBomConsumedG, extractOrderAftersaleMap, mulFen, type BagStickerDoc,
   type ExternalOrderIndexDoc, type Fen, type FulfillmentExternalOrderIndex, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageId, type PackageItemSnapshot,
-  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type RefundId, type ResaleDedupExternalOrderIndex, type ShipmentDoc, type StyleDoc, type UserId, type WeaverStockDoc
+  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type RefundId, type ResaleDedupExternalOrderIndex, type ShipmentDoc, type StyleDoc, type TicketId, type UserId, type WeaverStockDoc
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, findWhereChunked, getManyByIds, type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
@@ -662,11 +663,79 @@ export function classifyExternalOrderIndex(doc: ExternalOrderIndexDoc): Classifi
     return { kind: "ambiguous", doc, reason: "returnStationResale 字段类型非法" };
   }
   const hasRef = hasNonEmptyStr(doc.resaleRefundId), p = doc.indexPurpose;
-  if (p === "fulfillment") return doc.returnStationResale === true || hasRef ? { kind: "ambiguous", doc, reason: "indexPurpose=fulfillment 与退货重售字段冲突" } : { kind: "fulfillment", doc };
-  if (p === "resale_dedup") return doc.returnStationResale === false || !hasRef ? { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 缺少退货单归属或标记冲突" } : { kind: "resale_dedup", doc };
+  const hasExpSku = doc.resaleExpectedSkuCode !== undefined, hasExpQty = doc.resaleExpectedQty !== undefined, hasAnyExp = hasExpSku || hasExpQty;
+  const hasSupOrd = doc.supersededOrderId !== undefined;
+  const validSupOrd = !hasSupOrd || hasNonEmptyStr(doc.supersededOrderId);
+  const validExpSnapshot = !hasAnyExp || (hasNonEmptyStr(doc.resaleExpectedSkuCode) && typeof doc.resaleExpectedQty === "number" && Number.isSafeInteger(doc.resaleExpectedQty) && doc.resaleExpectedQty > 0);
+  if (p === "fulfillment") {
+    return doc.returnStationResale === true || hasRef || hasAnyExp || hasSupOrd ? { kind: "ambiguous", doc, reason: "indexPurpose=fulfillment 与退货重售字段冲突" } : { kind: "fulfillment", doc };
+  }
+  if (p === "resale_dedup") {
+    if (doc.returnStationResale === false || !hasRef) return { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 缺少退货单归属或标记冲突" };
+    return validExpSnapshot && validSupOrd ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 预期款号/数量或关联订单快照非法" };
+  }
   if (p !== undefined) return { kind: "ambiguous", doc, reason: `未知 indexPurpose 取值 (${String(p)})` };
-  if (doc.returnStationResale === true) return hasRef ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "历史 returnStationResale=true 缺少 resaleRefundId 归属" };
-  return hasRef ? { kind: "ambiguous", doc, reason: "历史记录含 resaleRefundId 但未标 returnStationResale=true" } : { kind: "fulfillment", doc };
+  if (doc.returnStationResale === true) {
+    if (!hasRef) return { kind: "ambiguous", doc, reason: "历史 returnStationResale=true 缺少 resaleRefundId 归属" };
+    return validExpSnapshot && validSupOrd ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "历史退货重售索引预期款号/数量或关联订单快照非法" };
+  }
+  return hasRef || hasAnyExp || hasSupOrd ? { kind: "ambiguous", doc, reason: "历史记录含退货重售字段但未标 returnStationResale=true" } : { kind: "fulfillment", doc };
+}
+
+export const resaleMismatchTicketId = (externalOrderId: string): TicketId =>
+  asTicketId(`tkt_dy_resale_mismatch_${externalOrderId.trim()}`);
+
+export const resaleMismatchDlqId = (externalOrderId: string): string => {
+  const raw = externalOrderId.trim();
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const part = clean === raw && clean.length <= 32 ? clean : `${clean.slice(0, 23)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
+  return `dlq_douyin_resale_mismatch_${part}`;
+};
+
+export type ResaleDedupMatchOutcome =
+  | { readonly matched: true }
+  | { readonly matched: false; readonly resaleRefundId: string; readonly expectedSkuCode?: string; readonly expectedQty?: number; readonly reason: string };
+
+export function checkResaleDedupRowMatch(
+  idx: ExternalOrderIndexDoc,
+  row: { readonly skuCode: string; readonly qty: number },
+  fallbackPkg?: Pick<OrderPackageDoc, "_id" | "itemsSnapshot"> | null,
+): ResaleDedupMatchOutcome {
+  const refundId = idx.resaleRefundId ? String(idx.resaleRefundId) : "";
+  const hasSnap = hasNonEmptyStr(idx.resaleExpectedSkuCode) && typeof idx.resaleExpectedQty === "number" && Number.isSafeInteger(idx.resaleExpectedQty) && idx.resaleExpectedQty > 0;
+  if (hasSnap) {
+    if (row.skuCode === idx.resaleExpectedSkuCode && row.qty === idx.resaleExpectedQty) return { matched: true };
+    return {
+      matched: false,
+      resaleRefundId: refundId,
+      expectedSkuCode: idx.resaleExpectedSkuCode,
+      expectedQty: idx.resaleExpectedQty,
+      reason: `重售占号明细冲突（退货单 ${refundId}）：CSV 为 ${row.skuCode}×${row.qty}，退货重售实物为 ${idx.resaleExpectedSkuCode}×${idx.resaleExpectedQty}`,
+    };
+  }
+  if (!fallbackPkg) {
+    return {
+      matched: false,
+      resaleRefundId: refundId,
+      reason: `重售占号明细无法核验（退货单 ${refundId}）：关联退货包裹 ${idx.packageId} 不存在`,
+    };
+  }
+  const expected = summarizeSingleSkuPackageItems(fallbackPkg.itemsSnapshot);
+  if (!expected) {
+    return {
+      matched: false,
+      resaleRefundId: refundId,
+      reason: `重售占号明细冲突（退货单 ${refundId}）：关联退货包裹 ${fallbackPkg._id} 非单一有效款式，无法与 ${row.skuCode}×${row.qty} 自动核销`,
+    };
+  }
+  if (row.skuCode === expected.skuCode && row.qty === expected.qty) return { matched: true };
+  return {
+    matched: false,
+    resaleRefundId: refundId,
+    expectedSkuCode: expected.skuCode,
+    expectedQty: expected.qty,
+    reason: `重售占号明细冲突（退货单 ${refundId}）：CSV 为 ${row.skuCode}×${row.qty}，退货重售实物为 ${expected.skuCode}×${expected.qty}`,
+  };
 }
 
 export const isFulfillmentExternalOrderIndex = (doc: ExternalOrderIndexDoc | null | undefined): doc is ExternalOrderIndexDoc =>
@@ -767,13 +836,24 @@ export async function rebindFulfillmentExternalOrderIndexTx(
 
 export async function claimResaleDedupExternalOrderIndexTx(
   tx: DbReadWrite,
-  p: { externalOrderId: string; orderId: OrderId; packageId: PackageId; resaleRefundId: RefundId; createdAt: number; onExistingFulfillment: (existing: ExternalOrderIndexDoc) => Promise<void> },
+  p: {
+    externalOrderId: string; orderId: OrderId; packageId: PackageId; resaleRefundId: RefundId;
+    resaleExpectedSkuCode?: PackageItemSnapshot["skuCode"]; resaleExpectedQty?: number;
+    createdAt: number; onExistingFulfillment: (existing: ExternalOrderIndexDoc) => Promise<void>;
+  },
 ): Promise<ResaleDedupExternalOrderIndex> {
   assertTxAdapter(tx, "claimResaleDedupExternalOrderIndexTx");
+  const hasExpSku = p.resaleExpectedSkuCode !== undefined, hasExpQty = p.resaleExpectedQty !== undefined;
+  if (hasExpSku || hasExpQty) {
+    if (!hasNonEmptyStr(p.resaleExpectedSkuCode) || typeof p.resaleExpectedQty !== "number" || !Number.isSafeInteger(p.resaleExpectedQty) || p.resaleExpectedQty <= 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "重售占号预期款号与数量快照须同时为有效款号和正整数");
+    }
+  }
   const extId = p.externalOrderId.trim(), key = externalOrderIndexId("douyin_online", extId);
   const existing = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, key);
   const resaleDoc: ResaleDedupExternalOrderIndex = {
     _id: key, orderId: p.orderId, packageId: p.packageId, indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: p.resaleRefundId,
+    ...(hasExpSku && hasExpQty ? { resaleExpectedSkuCode: p.resaleExpectedSkuCode, resaleExpectedQty: p.resaleExpectedQty } : {}),
     createdAt: existing?.createdAt ?? p.createdAt,
   };
   if (!existing) {
@@ -784,7 +864,57 @@ export async function claimResaleDedupExternalOrderIndexTx(
   if (cls.kind === "ambiguous") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${extId} 的历史索引存在字段冲突或归属不明（${cls.reason}），已隔离禁止自动覆盖，请人工核查`, { idxId: existing._id, reason: cls.reason });
   if (cls.kind === "resale_dedup") {
     if (existing.resaleRefundId !== p.resaleRefundId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被其他退货重售单占用`);
-  } else await p.onExistingFulfillment(existing);
+  } else {
+    await p.onExistingFulfillment(existing);
+    if (existing.orderId !== p.orderId) resaleDoc.supersededOrderId = existing.orderId;
+  }
   await tx.put<ResaleDedupExternalOrderIndex>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc);
   return resaleDoc;
+}
+
+export async function verifyResaleDedupExternalOrderIndexTx(
+  tx: DbReadWrite,
+  p: { externalOrderId: string; expectedRefundId: RefundId; expectedPackageId: PackageId; releasedExternalOrderId?: string },
+): Promise<ExternalOrderIndexDoc> {
+  assertTxAdapter(tx, "verifyResaleDedupExternalOrderIndexTx");
+  const extId = p.externalOrderId.trim();
+  const targetIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId));
+  const targetCls = targetIdx ? classifyExternalOrderIndex(targetIdx) : null;
+  if (!targetIdx || targetCls?.kind !== "resale_dedup" || targetIdx.resaleRefundId !== p.expectedRefundId || targetIdx.packageId !== p.expectedPackageId) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `目标重售占号索引 ${extId} 缺失或归属不匹配，无法确认幂等纠错`);
+  }
+  const releasedExtId = p.releasedExternalOrderId?.trim();
+  if (releasedExtId && releasedExtId !== extId) {
+    const staleOldIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", releasedExtId));
+    if (staleOldIdx) {
+      const oldCls = classifyExternalOrderIndex(staleOldIdx);
+      if (oldCls.kind === "resale_dedup" && staleOldIdx.resaleRefundId === p.expectedRefundId) {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `原错单索引 ${releasedExtId} 仍被本退货单占用，状态不一致，请人工核查`);
+      }
+    }
+  }
+  return targetIdx;
+}
+
+export async function releaseResaleDedupExternalOrderIndexTx(
+  tx: DbReadWrite,
+  p: { externalOrderId: string; expectedRefundId: RefundId; expectedPackageId: PackageId; nowUtcMs: number },
+): Promise<void> {
+  assertTxAdapter(tx, "releaseResaleDedupExternalOrderIndexTx");
+  const extId = p.externalOrderId.trim(), key = externalOrderIndexId("douyin_online", extId);
+  const oldIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, key);
+  if (!oldIdx) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `原重售占号索引 ${extId} 不存在，拒绝自动重绑`);
+  }
+  const oldCls = classifyExternalOrderIndex(oldIdx);
+  if (oldCls.kind !== "resale_dedup" || oldIdx.resaleRefundId !== p.expectedRefundId || oldIdx.packageId !== p.expectedPackageId) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `原单号 ${extId} 索引用途或归属不匹配（${oldCls.kind}），拒绝释放重绑`);
+  }
+  if (oldIdx.supersededOrderId && oldIdx.supersededOrderId !== oldIdx.orderId) {
+    const supRes = await transitionOrderStatus(tx, oldIdx.supersededOrderId, "refunded", (cur) => cur.status === "fulfilled", undefined, p.nowUtcMs);
+    if (!supRes.updated && supRes.doc && supRes.doc.status !== "refunded") {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `原重售关联订单 ${oldIdx.supersededOrderId} 状态并发变更（${supRes.doc.status}），请刷新重试`);
+    }
+  }
+  await tx.remove(COLLECTIONS.EXTERNAL_ORDER_INDEX, key);
 }

@@ -17,9 +17,12 @@
       "id": "BP16-01",
       "title": "#374 反向重售冲突独立分类、人工重绑纠错、释放恢复履约与幂等",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
+      "prNumber": 393,
+      "netProdLines": 496,
+      "cloudBundleBytes": 973260,
       "dependsOn": [],
       "touchPaths": [
         "packages/shared/src/schemas.ts",

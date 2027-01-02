@@ -33,7 +33,7 @@ export const auditedCall = <R, Pay = P>(action: string, run: (rc: RC, p: Pay, ad
 
 const PKG_SCALAR_SPEC = "_id channel legalEntityId doudianShopId poolTarget buyerUserId buyerProvince buyerCity preferredWeaverId totalMin status preHoldStatus pendingRiskHoldReason assignedWeaverId queueSeq isReadyStockReuse reservedStockDocId attemptCount lastManualResetAttempt reviewMode bagQrCode passportClaimedByUserId passportClaimedAt dispatchableAt promisedShipDeadlineAt buyerNote regionProtectUntilAt earlyRefundPendingAt pendingStockQcAt aftersaleState aftersaleRequestedAt aftersaleReturnTrackingNo aftersaleInterceptFeeFen aftersaleNote syncedDoudianFlagColor acceptedAt lastProgressAt stallPromptedAt dueAt shippedAt signedAt settleEligibleAt settledBatchId weaverStatCountedAt version updatedAt";
 const SHIPMENT_SCALAR_SPEC = "_id packageId fulfillMode hubId pickupWindow sealedPhotoFileId doudianAddressAlias senderAddrId receiverAddrId kuaidi100TaskId kuaidi100OrderId pickupCode carrierCode trackingNo courierName courierPhone stationPhone expectedPickupText dispatchEligibleAt preferJdUrgentRelay reshipRequestedAt reshipReason autoReshipCount doudianFlagColor pickupScheduledAt pickedUpAt labelVerifiedAt shippingCostFen selfShipReimbFen insuredFeeFen pickupRetryCount pickupAmbiguousRetryCount pickupSchedulingLockAt reconciledWaybillNetFen shipFeeLedgerSeq shipFeeLedgerNetFen wxShippingUploadedAt wxShippingSyncStatus wxShippingLastError wxShippingRetryCount status version updatedAt";
-const REFUND_SCALAR_SPEC = "_id orderId packageId channel trigger autoApproved amountFen wxRefundId weaverCraftPolicy restockQcPassed status operatorId reason returnStationStatus returnAdvanceFen returnBalanceFen resaleOrderId resalePriceFen resoldAt courierClaimStatus courierClaimedFen courierClaimRefNo courierClaimUpdatedAt version createdAt completedAt";
+const REFUND_SCALAR_SPEC = "_id orderId packageId channel trigger autoApproved amountFen wxRefundId weaverCraftPolicy restockQcPassed status operatorId reason returnStationStatus returnAdvanceFen returnBalanceFen resaleOrderId resaleCorrectedFromOrderId resalePriceFen resoldAt courierClaimStatus courierClaimedFen courierClaimRefNo courierClaimUpdatedAt version createdAt completedAt";
 const ADDR_TODO_DETAIL_SPEC = "contactName contactPhone province city district detail";
 const compact = compactObject;
 const optSA = <S extends string>(v: readonly S[] | undefined): S[] | undefined => (v !== undefined ? pickStrArr(v) : undefined);
@@ -97,13 +97,16 @@ export const projectDoudianAddressTodo = (t: DoudianAddressTodoItem): DoudianAdd
   ...pickScalars(t, "userId weaverNo doudianShopId doudianAddressAlias doudianAddrSyncState smartFillLine"),
   ...projectOptObj("address", pickOrNull(t.address, ADDR_TODO_DETAIL_SPEC)),
 });
+const SKIPPED_ORDER_ERR_SPEC = "externalOrderId parentExternalOrderId reason";
+const RESALE_CONFLICT_ERR_SPEC = "externalOrderId parentExternalOrderId resaleRefundId expectedSkuCode expectedQty actualSkuCode actualQty reason";
 const projectDouyinCommit = (r: DouyinCommitResultView): DouyinCommitResultView => compact({
   ...pickScalars(r, "createdPackages mergedOrders cancelledPreMake cancelledInMake earlyRefundChoiceQueued heldForRiskReview pendingReviewHeld autoUnfrozenCount pickupScheduledUpdated shippedUpdated signedUpdated"),
   cancelPickupPendingPackageIds: pickStrArr(r.cancelPickupPendingPackageIds),
   inTransitInterceptPackageIds: pickStrArr(r.inTransitInterceptPackageIds),
   signedReturnPendingPackageIds: pickStrArr(r.signedReturnPendingPackageIds),
   needsAdminRefundExternalIds: pickStrArr(r.needsAdminRefundExternalIds),
-  skippedOrderErrors: r.skippedOrderErrors !== undefined ? pickList(r.skippedOrderErrors, "externalOrderId parentExternalOrderId reason") : undefined,
+  skippedOrderErrors: pickList(r.skippedOrderErrors ?? [], SKIPPED_ORDER_ERR_SPEC),
+  resaleConflictErrors: pickList(r.resaleConflictErrors ?? [], RESALE_CONFLICT_ERR_SPEC),
 });
 const projectFulfillmentCard = (c: OrderFulfillmentCard): OrderFulfillmentCard => {
   const qcPhotos = isPlainObject(c.qcPhotos) ? pickScalars(c.qcPhotos, "frontOnScaleCard sidePlumpness", true) : undefined;
@@ -124,7 +127,12 @@ const pkgTargetId = (r: { _id: string }) => r._id;
 export const adminDispatchRoutes = defineRoutes({
   "admin.previewDouyinCsv": adminRead(async ({ ctx }, p) => {
     const res = await douyin.previewDouyinImport(ctx.db, adminConsole.parseDouyinCsvImportArgs(p));
-    return { ...pickScalars(res, "valid newOrderCount mergedIntoExistingPkgCount refundSignalsCount logisticsUpdatesCount"), blockingErrors: pickStrArr(res.blockingErrors) };
+    return {
+      ...pickScalars(res, "valid newOrderCount mergedIntoExistingPkgCount refundSignalsCount logisticsUpdatesCount"),
+      blockingErrors: pickStrArr(res.blockingErrors),
+      skippedOrderErrors: pickList(res.skippedOrderErrors ?? [], SKIPPED_ORDER_ERR_SPEC),
+      resaleConflictErrors: pickList(res.resaleConflictErrors ?? [], RESALE_CONFLICT_ERR_SPEC),
+    };
   }),
   "admin.commitDouyinCsv": auditedCall("commitDouyinCsv", async ({ ctx, now }, p) => {
     const prep = await adminConsole.prepareCommitDouyinCsvContext(ctx.db, {

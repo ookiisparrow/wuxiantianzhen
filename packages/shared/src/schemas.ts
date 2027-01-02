@@ -159,15 +159,18 @@ interface ExternalOrderIndexBase {
 export interface FulfillmentExternalOrderIndex extends ExternalOrderIndexBase {
   parentExternalOrderId?: string; indexPurpose: "fulfillment";
   returnStationResale?: never; resaleRefundId?: never;
+  resaleExpectedSkuCode?: never; resaleExpectedQty?: never; supersededOrderId?: never;
 }
 export interface ResaleDedupExternalOrderIndex extends ExternalOrderIndexBase {
   parentExternalOrderId?: never; indexPurpose: "resale_dedup";
   returnStationResale: true; resaleRefundId: RefundId;
+  resaleExpectedSkuCode?: SkuCode; resaleExpectedQty?: number; supersededOrderId?: OrderId;
 }
 export type ExternalOrderIndexWriteDoc = FulfillmentExternalOrderIndex | ResaleDedupExternalOrderIndex;
 export interface ExternalOrderIndexDoc extends ExternalOrderIndexBase {
   parentExternalOrderId?: string; indexPurpose?: ExternalOrderIndexPurpose;
   returnStationResale?: boolean; resaleRefundId?: RefundId;
+  resaleExpectedSkuCode?: SkuCode; resaleExpectedQty?: number; supersededOrderId?: OrderId;
 }
 export interface DispatchOfferDoc {
   _id: DispatchOfferId; packageId: PackageId; attemptNo: number; weaverId: UserId;
@@ -222,7 +225,7 @@ export interface RefundDoc {
   restockQcPassed?: boolean;
   status: RefundStatus; operatorId?: string; reason: string;
   returnStationStatus?: "received_at_station" | "resold" | "scrapped";
-  returnAdvanceFen?: Fen; returnBalanceFen?: Fen; resaleOrderId?: string; resalePriceFen?: Fen; resoldAt?: number;
+  returnAdvanceFen?: Fen; returnBalanceFen?: Fen; resaleOrderId?: string; resaleCorrectedFromOrderId?: string; resalePriceFen?: Fen; resoldAt?: number;
   courierClaimStatus?: "pending" | "claimed" | "written_off";
   courierClaimedFen?: Fen; courierClaimRefNo?: string; courierClaimUpdatedAt?: number;
   version: number; createdAt: number; completedAt?: number;

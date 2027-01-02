@@ -144,7 +144,7 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
   "admin.confirmBankPayoutPaid": { ...f("batchId @failedWeaverIds $failReasons", "failedWeaverIds"), required: REQ_BATCH, mapValues: { failReasons: S } },
   "admin.resolveRefund": { ...f("refundId ?approve"), required: ["refundId", "approve"] },
   "admin.recordDouyinReturnAtStation": { ...f("packageId #advanceRatioBp #advanceFen reason"), required: REQ_PKG },
-  "admin.completeReturnStationResale": { ...f("refundId resaleOrderId #resalePriceFen"), required: ["refundId", "resaleOrderId"] },
+  "admin.completeReturnStationResale": { ...f("refundId resaleOrderId #resalePriceFen correctFromResaleOrderId reason"), required: ["refundId", "resaleOrderId"] },
   "admin.recordPackageLogisticsLoss": { ...f("packageId #buyerRefundFen reason"), required: REQ_PKG },
   "admin.recordCourierClaimRecovery": { ...f("refundId #claimedFen claimRefNo ?writeOff"), required: ["refundId"] },
   "admin.releaseAftersaleHold": { ...f("packageId reason ?resetScheduledWaybill"), required: REQ_PKG },

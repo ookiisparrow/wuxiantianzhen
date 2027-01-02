@@ -376,9 +376,17 @@ export const routes = defineRoutes({
     return { refund: projectAdminRefund(res.refund), ...pickScalars(res, "advanceFen remainingBalanceFen yarnAccrualFen") };
   }, (r) => `抖店7天退回平台站点 ${r.refund.packageId}，先付织女 ${r.advanceFen} 分，待重售尾款 ${r.remainingBalanceFen} 分`, (r) => r.refund._id),
   "admin.completeReturnStationResale": auditedCall("completeReturnStationResale", async ({ ctx, now }, p, adm) => {
-    const res = await mall.completeReturnStationResale(ctx.db, { refundId: asRefundId(reqS(p, "refundId")), adminUserId: adm.sub, resaleOrderId: reqS(p, "resaleOrderId"), resalePriceFen: optI(p, "resalePriceFen"), nowUtcMs: now });
-    return { refund: projectAdminRefund(res.refund), ...pickScalars(res, "paidBalanceFen") };
-  }, (r) => `退货站点重售 (${r.refund.resaleOrderId})，补付织女尾款 ${r.paidBalanceFen} 分`, (r) => r.refund._id),
+    const res = await mall.completeReturnStationResale(ctx.db, {
+      refundId: asRefundId(reqS(p, "refundId")), adminUserId: adm.sub, resaleOrderId: reqS(p, "resaleOrderId"),
+      resalePriceFen: optI(p, "resalePriceFen"),
+      correctFromResaleOrderId: p.correctFromResaleOrderId !== undefined ? reqS(p, "correctFromResaleOrderId", 80) : undefined,
+      reason: optS(p, "reason", 300), nowUtcMs: now,
+    });
+    return { refund: projectAdminRefund(res.refund), ...pickScalars(res, "paidBalanceFen correctedFromResaleOrderId idempotent") };
+  }, (r) => r.correctedFromResaleOrderId
+    ? `退货站点重售纠错改绑 (${r.correctedFromResaleOrderId} -> ${r.refund.resaleOrderId})${r.idempotent ? "（幂等重放）" : ""}，零账本冲正/补款`
+    : `退货站点重售 (${r.refund.resaleOrderId})，补付织女尾款 ${r.paidBalanceFen} 分`,
+  (r) => r.refund._id),
   "admin.recordPackageLogisticsLoss": auditedCall("recordPackageLogisticsLoss", async ({ ctx, now }, p, adm) => projectAdminRefund(await mall.recordPackageLogisticsLoss(ctx.db, { packageId: asPackageId(reqS(p, "packageId")), adminUserId: adm.sub, buyerRefundFen: optI(p, "buyerRefundFen"), reason: optS(p, "reason", 500), paymentPort: ctx.ports.payment, nowUtcMs: now })), (r) => `包裹 ${r.packageId} 快递丢件先结织女全额工价，立项快递理赔`, (r) => r._id),
   "admin.recordCourierClaimRecovery": auditedCall("recordCourierClaimRecovery", async ({ ctx, now }, p, adm) => projectAdminRefund(await mall.recordCourierClaimRecovery(ctx.db, { refundId: asRefundId(reqS(p, "refundId")), adminUserId: adm.sub, claimedFen: optPI(p, "claimedFen"), claimRefNo: optS(p, "claimRefNo", 80), writeOff: optB(p, "writeOff"), nowUtcMs: now })), (r) => `快递丢件理赔结案 ${r._id} -> ${r.courierClaimStatus} (${r.courierClaimedFen ?? 0} 分)`, (r) => r._id),
   "admin.upsertYarn": catalogUpsert("upsertYarn", adminSession.parseUpsertYarnPayload, (db, b) => catalog.upsertYarnCatalogItem(db, b), (r) => ({ ...projectYarnCatalog(r), impactedStyleIds: pickStrArr(r.impactedStyleIds) }), (r) => `维护线材/辅料目录 ${r._id} (${r.name})`),
