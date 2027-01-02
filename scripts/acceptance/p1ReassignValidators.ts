@@ -40,6 +40,47 @@ function readJsonObject(filePath: string): Record<string, unknown> {
   return parsed;
 }
 
+function requireFiniteTimestamp(value: unknown, label: string): number {
+  assert(
+    typeof value === "number" && Number.isFinite(value) && value > 0,
+    `${label} must be a positive finite timestamp, got ${String(value)}`,
+  );
+  return value;
+}
+
+function assertAcceptedOfferWindowAndPackageBinding(params: {
+  offer: Record<string, unknown> | undefined;
+  attemptNo: number;
+  label: string;
+  packageId: string;
+  fulfillWeaverId: string;
+  snapFinal: PersistedDbSnapshot;
+}): { offeredAt: number; expireAt: number; respondedAt: number } {
+  const { offer, attemptNo, label, packageId, fulfillWeaverId, snapFinal } = params;
+  assert(offer, `${label}: missing accepted offer${attemptNo}`);
+  assert.equal(offer.attemptNo, attemptNo, `${label}: offer${attemptNo}.attemptNo mismatch`);
+  assert.equal(offer.weaverId, fulfillWeaverId, `${label}: offer${attemptNo}.weaverId mismatch`);
+  assert.equal(offer.status, "accepted", `${label}: offer${attemptNo}.status must be accepted`);
+  const offeredAt = requireFiniteTimestamp(offer.offeredAt, `${label}: offer${attemptNo}.offeredAt`);
+  const expireAt = requireFiniteTimestamp(offer.expireAt, `${label}: offer${attemptNo}.expireAt`);
+  const respondedAt = requireFiniteTimestamp(offer.respondedAt, `${label}: offer${attemptNo}.respondedAt`);
+  assert(expireAt > offeredAt, `${label}: offer${attemptNo}.expireAt (${expireAt}) must be > offeredAt (${offeredAt})`);
+  assert(
+    respondedAt >= offeredAt && respondedAt <= expireAt,
+    `${label}: offer${attemptNo}.respondedAt (${respondedAt}) must be within [${offeredAt}, ${expireAt}]`,
+  );
+  const pkgDoc = (snapFinal.collections.orderPackages ?? []).find((p) => p._id === packageId);
+  assert(pkgDoc, `${label}: missing orderPackage ${packageId}`);
+  assert.equal(pkgDoc.attemptCount, attemptNo, `${label}: package.attemptCount must equal ${attemptNo}`);
+  const acceptedAt = requireFiniteTimestamp(pkgDoc.acceptedAt, `${label}: package.acceptedAt`);
+  assert.equal(
+    acceptedAt,
+    respondedAt,
+    `${label}: package.acceptedAt (${acceptedAt}) must equal offer${attemptNo}.respondedAt (${respondedAt})`,
+  );
+  return { offeredAt, expireAt, respondedAt };
+}
+
 function parseBranchRef(raw: unknown, label: string): BranchRef {
   assert(isRecord(raw), `Missing P1-01 branch summary "${label}"`);
   const externalOrderId = String(raw.externalOrderId ?? "");
@@ -85,6 +126,11 @@ function assertSingleFulfillmentAndLedger(params: {
   assert.equal(reviews.length, 1, `${label}: expected 1 photoReview, got ${reviews.length}`);
   assert.equal(reviews[0]?._id, branch.reviewId, `${label}: reviewId mismatch`);
   assert.equal(reviews[0]?.status, "approved", `${label}: expected blind QC approved (not archived_skip), got ${String(reviews[0]?.status)}`);
+  assert.equal(
+    reviews[0]?.weaverId,
+    branch.fulfillWeaverId,
+    `${label}: photoReview.weaverId mismatch (expected ${branch.fulfillWeaverId}, got ${String(reviews[0]?.weaverId)})`,
+  );
 
   const stickers = (snapFinal.collections.bagStickers ?? []).filter((s) => s.boundPackageId === branch.packageId);
   assert.equal(stickers.length, 1, `${label}: expected 1 bound bagSticker, got ${stickers.length}`);
@@ -171,6 +217,9 @@ function assertZeroActivityForOriginalWeaver(params: {
   const boundStickers = (snapFinal.collections.bagStickers ?? []).filter((s) => s.weaverId === weaverId && s.status === "bound");
   assert.equal(boundStickers.length, 0, `${label}: original weaver ${weaverId} must hold 0 bound stickers`);
 
+  const weaverReviews = (snapFinal.collections.photoReviews ?? []).filter((r) => r.weaverId === weaverId);
+  assert.equal(weaverReviews.length, 0, `${label}: original weaver ${weaverId} must hold 0 photoReviews`);
+
   const acc = (snapFinal.collections.weaverAccounts ?? []).find((a) => a.userId === weaverId);
   if (acc) {
     assert.equal(Number(acc.payableBalanceFen ?? 0), 0, `${label}: original weaver payableBalanceFen must be 0`);
@@ -250,9 +299,14 @@ export function validateP1ReassignArtifacts(params: {
   const offers = snapFinal.collections.dispatchOffers ?? [];
   const controlOffers = offers.filter((o) => o.packageId === control.packageId).sort((a, b) => Number(a.attemptNo) - Number(b.attemptNo));
   assert.equal(controlOffers.length, 1, `control: expected 1 dispatchOffer, got ${controlOffers.length}`);
-  assert.equal(controlOffers[0]?.attemptNo, 1);
-  assert.equal(controlOffers[0]?.weaverId, control.fulfillWeaverId);
-  assert.equal(controlOffers[0]?.status, "accepted");
+  assertAcceptedOfferWindowAndPackageBinding({
+    offer: controlOffers[0],
+    attemptNo: 1,
+    label: "control",
+    packageId: control.packageId,
+    fulfillWeaverId: control.fulfillWeaverId,
+    snapFinal,
+  });
   checksPassed.push("p1_01_normal_control_single_offer");
 
   const rejectOffers = offers.filter((o) => o.packageId === rejectBranch.packageId).sort((a, b) => Number(a.attemptNo) - Number(b.attemptNo));
@@ -260,11 +314,29 @@ export function validateP1ReassignArtifacts(params: {
   assert.equal(rejectOffers[0]?.attemptNo, 1);
   assert.equal(rejectOffers[0]?.weaverId, rejectedWeaverId);
   assert.equal(rejectOffers[0]?.status, "rejected");
-  assert(typeof rejectOffers[0]?.respondedAt === "number" && Number(rejectOffers[0].respondedAt) >= Number(rejectOffers[0].offeredAt));
-  assert.equal(rejectOffers[1]?.attemptNo, 2);
-  assert.equal(rejectOffers[1]?.weaverId, rejectBranch.fulfillWeaverId);
-  assert.equal(rejectOffers[1]?.status, "accepted");
-  assert(Number(rejectOffers[1]?.offeredAt) >= Number(rejectOffers[0]?.respondedAt), "rejectBranch: offer2.offeredAt must be >= offer1.respondedAt");
+  const rejectOffer1OfferedAt = requireFiniteTimestamp(rejectOffers[0]?.offeredAt, "rejectBranch: offer1.offeredAt");
+  const rejectOffer1ExpireAt = requireFiniteTimestamp(rejectOffers[0]?.expireAt, "rejectBranch: offer1.expireAt");
+  const rejectOffer1RespondedAt = requireFiniteTimestamp(rejectOffers[0]?.respondedAt, "rejectBranch: offer1.respondedAt");
+  assert(
+    rejectOffer1ExpireAt > rejectOffer1OfferedAt,
+    `rejectBranch: offer1.expireAt (${rejectOffer1ExpireAt}) must be > offeredAt (${rejectOffer1OfferedAt})`,
+  );
+  assert(
+    rejectOffer1RespondedAt >= rejectOffer1OfferedAt && rejectOffer1RespondedAt <= rejectOffer1ExpireAt,
+    `rejectBranch: offer1.respondedAt (${rejectOffer1RespondedAt}) must be within [${rejectOffer1OfferedAt}, ${rejectOffer1ExpireAt}]`,
+  );
+  const rejectOffer2 = assertAcceptedOfferWindowAndPackageBinding({
+    offer: rejectOffers[1],
+    attemptNo: 2,
+    label: "rejectBranch",
+    packageId: rejectBranch.packageId,
+    fulfillWeaverId: rejectBranch.fulfillWeaverId,
+    snapFinal,
+  });
+  assert(
+    rejectOffer2.offeredAt >= rejectOffer1RespondedAt,
+    `rejectBranch: offer2.offeredAt must be >= offer1.respondedAt (got ${rejectOffer2.offeredAt} < ${rejectOffer1RespondedAt})`,
+  );
 
   const staleOfferChecks = isRecord(summary.staleOfferChecks) ? summary.staleOfferChecks : {};
   const idempotencyChecks = isRecord(summary.idempotencyChecks) ? summary.idempotencyChecks : {};
@@ -277,11 +349,26 @@ export function validateP1ReassignArtifacts(params: {
   assert.equal(timeoutOffers[0]?.attemptNo, 1);
   assert.equal(timeoutOffers[0]?.weaverId, timedOutWeaverId);
   assert.equal(timeoutOffers[0]?.status, "timeout");
-  assert.equal(Number(timeoutOffers[0]?.expireAt) - Number(timeoutOffers[0]?.offeredAt), 3_600_000, "timeoutBranch: offer1 window must be 60m");
-  assert(typeof timeoutOffers[0]?.respondedAt === "number" && Number(timeoutOffers[0].respondedAt) >= Number(timeoutOffers[0].expireAt));
-  assert.equal(timeoutOffers[1]?.attemptNo, 2);
-  assert.equal(timeoutOffers[1]?.weaverId, timeoutBranch.fulfillWeaverId);
-  assert.equal(timeoutOffers[1]?.status, "accepted");
+  const timeoutOffer1OfferedAt = requireFiniteTimestamp(timeoutOffers[0]?.offeredAt, "timeoutBranch: offer1.offeredAt");
+  const timeoutOffer1ExpireAt = requireFiniteTimestamp(timeoutOffers[0]?.expireAt, "timeoutBranch: offer1.expireAt");
+  const timeoutOffer1RespondedAt = requireFiniteTimestamp(timeoutOffers[0]?.respondedAt, "timeoutBranch: offer1.respondedAt");
+  assert.equal(timeoutOffer1ExpireAt - timeoutOffer1OfferedAt, 3_600_000, "timeoutBranch: offer1 window must be 60m");
+  assert(
+    timeoutOffer1RespondedAt >= timeoutOffer1ExpireAt,
+    `timeoutBranch: offer1.respondedAt (${timeoutOffer1RespondedAt}) must be >= offer1.expireAt (${timeoutOffer1ExpireAt})`,
+  );
+  const timeoutOffer2 = assertAcceptedOfferWindowAndPackageBinding({
+    offer: timeoutOffers[1],
+    attemptNo: 2,
+    label: "timeoutBranch",
+    packageId: timeoutBranch.packageId,
+    fulfillWeaverId: timeoutBranch.fulfillWeaverId,
+    snapFinal,
+  });
+  assert(
+    timeoutOffer2.offeredAt >= timeoutOffer1RespondedAt,
+    `timeoutBranch: offer2.offeredAt must be >= offer1.respondedAt (got ${timeoutOffer2.offeredAt} < ${timeoutOffer1RespondedAt})`,
+  );
 
   const timeoutBoundaryChecks = isRecord(summary.timeoutBoundaryChecks) ? summary.timeoutBoundaryChecks : {};
   assert.equal(timeoutBoundaryChecks.at59mTimedOutOffers, 0, "timeoutBranch: 59m watchdog boundary must time out 0 offers");
@@ -315,8 +402,16 @@ export function validateP1ReassignArtifacts(params: {
   for (const br of [control, rejectBranch, timeoutBranch]) {
     const unsignPkg = (snapStep10Ctrl.collections.orderPackages ?? []).find((p) => p._id === br.packageId);
     const unsignShip = (snapStep10Ctrl.collections.shipments ?? []).find((s) => s.packageId === br.packageId);
+    const finalPkg = (snapFinal.collections.orderPackages ?? []).find((p) => p._id === br.packageId);
     assert.equal(unsignPkg?.status, "shipped", `Step 10 zero-sign control expected shipped for ${br.packageId}`);
     assert.equal(unsignPkg?.signedAt, undefined, `Step 10 zero-sign control expected signedAt=undefined for ${br.packageId}`);
+    if (unsignPkg?.acceptedAt !== undefined) {
+      assert.equal(
+        unsignPkg.acceptedAt,
+        finalPkg?.acceptedAt,
+        `Step 10 zero-sign control acceptedAt mismatch for ${br.packageId}`,
+      );
+    }
     assert.equal(unsignShip?.status, "in_transit", `Step 10 zero-sign control expected in_transit for ${br.packageId}`);
   }
 
