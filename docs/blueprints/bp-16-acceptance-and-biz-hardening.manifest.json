@@ -532,7 +532,9 @@
       "id": "BP16-19",
       "title": "统一重跑 P0、全部 P1、P2 并签发七份同树哈希新验收回执（保持 P3 未验证）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
+      "netProdLines": 0,
+      "cloudBundleBytes": 981472,
       "profile": "heavy",
       "allowNetGrowth": false,
       "dependsOn": [
