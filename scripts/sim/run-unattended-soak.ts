@@ -3,39 +3,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import {
+  ALL_COLLECTION_NAMES,
   AppError,
   COLLECTIONS,
   DAY_MS,
   ERROR_CODES,
   HOUR_MS,
   MINUTE_MS,
-  asAddressId,
   asFen,
   asOrderId,
   asPackageId,
-  asPatternId,
-  asProductId,
   asRefundId,
-  asSkuCode,
   asTicketId,
-  asTrackingNo,
   asUserId,
-  asYarnCode,
-  toCstDate,
-  type AddressDoc,
   type OrderDoc,
   type OrderPackageDoc,
-  type PackageItemSnapshot,
-  type PatternDoc,
-  type PaymentDoc,
-  type ProductDoc,
   type RefundDoc,
-  type ShipmentDoc,
-  type StyleDoc,
   type TicketDoc,
-  type UserDoc,
-  type WeaverAccountDoc,
-  type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -43,114 +27,54 @@ import {
   checkWorldInvariants,
   createMockExternalPorts,
   dispatchCloudAction,
-  paymentId,
-  shipmentId,
   signAdminJwt,
-  weaverAccountId,
   type ApiResponse,
   type CloudRequestContext,
   type WebhookSecretsConfig,
 } from "@wxtz/cloud";
+import {
+  SOAK_EXPECTED_MISMATCH_USER_ID,
+  SOAK_FIVE_MIN_TICKS,
+  SOAK_OUTAGE_END_MS,
+  SOAK_OUTAGE_START_MS,
+  SOAK_T0_UTC_MS,
+  SOAK_TOTAL_HOURS,
+  classifyWatchdogTickError,
+  getCstHour,
+  inspectConfigLeases,
+  makeSignedWxPayRefundEvent,
+  recordDailyReconcileRun,
+  recordDispatchTickFailure,
+  seedSoakWorld,
+  writeRedactedSoakDbSnapshot,
+  type DailyReconcileRunRecord,
+  type DispatchTickFailureRecord,
+  type ExternalBookingRecord,
+  type InvariantResult,
+  type WatchdogTickErrorRecord,
+  type WebhookAttempt,
+} from "./_lib/unattendedSoakChecks.ts";
 
 const SOAK_JWT_SECRET = "wxtz-soak-admin-jwt-secret-key-2026-min32";
 const SOAK_BANK_KEY = "wxtz-soak-bank-aes256-key-2026-min32";
 const SOAK_PASSCODE = "wxtz-soak-passcode-2026";
 const SOAK_WEBHOOK_URL = "https://hooks.example.com/wxtz-soak-alert";
 
-// 2026-12-14 00:00:00 CST (Monday) -> 72h spans 3 full CST days including overnight + daytime windows
-const T0 = Date.UTC(2026, 11, 13, 16, 0, 0);
-const TOTAL_HOURS = 72;
-const FIVE_MIN_TICKS = (TOTAL_HOURS * 60) / 5; // 864
+const T0 = SOAK_T0_UTC_MS;
+const TOTAL_HOURS = SOAK_TOTAL_HOURS;
+const FIVE_MIN_TICKS = SOAK_FIVE_MIN_TICKS;
 
-const OUTAGE_START_MS = T0 + 2 * HOUR_MS; // Day 1 02:00 CST
-const OUTAGE_END_MS = T0 + 5 * HOUR_MS; // Day 1 05:00 CST (3h webhook outage)
-const CRITICAL_HALT_START_MS = T0 + 9 * HOUR_MS; // Day 1 09:00 CST
-const CRITICAL_HALT_END_MS = T0 + 10 * HOUR_MS; // Day 1 10:00 CST
-const REFRESH_DROP_AT_MS = T0 + 12 * HOUR_MS; // Day 1 12:00 CST
-const RISK_PAUSE_START_MS = T0 + 32 * HOUR_MS; // Day 2 08:00 CST
-const RISK_PAUSE_END_MS = T0 + 44 * HOUR_MS; // Day 2 20:00 CST (12h daytime = three 4h windows)
+const OUTAGE_START_MS = SOAK_OUTAGE_START_MS;
+const OUTAGE_END_MS = SOAK_OUTAGE_END_MS;
+const CRITICAL_HALT_START_MS = T0 + 9 * HOUR_MS;
+const CRITICAL_HALT_END_MS = T0 + 10 * HOUR_MS;
+const REFRESH_DROP_AT_MS = T0 + 12 * HOUR_MS;
+const RISK_PAUSE_START_MS = T0 + 32 * HOUR_MS;
+const RISK_PAUSE_END_MS = T0 + 44 * HOUR_MS;
 const CLOCK_SKEW_AHEAD_MS = 40 * MINUTE_MS;
+const REFUND_WEBHOOK_AT_MS = T0 + HOUR_MS + 10 * MINUTE_MS;
 
-interface WebhookAttempt {
-  simNowUtcMs: number;
-  cstHour: number;
-  kind: string;
-  severity: string;
-  title: string;
-  delivered: boolean;
-  httpStatus: number;
-  inOutageWindow: boolean;
-}
-
-interface ExternalBookingRecord {
-  packageId: string;
-  thirdOrderId: string;
-  taskId: string;
-  bookedAt: number;
-}
-
-interface InvariantResult {
-  passed: boolean;
-  details: Record<string, unknown>;
-}
-
-function makeSignedWxPayRefundEvent(params: {
-  payload: Record<string, unknown>;
-  platformPrivateKeyPem: string;
-  apiV3Key: string;
-  nowUtcMs: number;
-}): { headers: Record<string, string>; rawBody: string } {
-  const nonce = "1234567890ab";
-  const aad = "refund";
-  const cipher = crypto.createCipheriv("aes-256-gcm", Buffer.from(params.apiV3Key, "utf8"), Buffer.from(nonce, "utf8"));
-  cipher.setAAD(Buffer.from(aad, "utf8"));
-  const ciphertext = Buffer.concat([
-    cipher.update(JSON.stringify(params.payload), "utf8"),
-    cipher.final(),
-    cipher.getAuthTag(),
-  ]).toString("base64");
-  const rawBody = JSON.stringify({
-    id: `EV_SOAK_REFUND_${params.nowUtcMs}`,
-    event_type: "REFUND.SUCCESS",
-    resource_type: "encrypt-resource",
-    resource: {
-      algorithm: "AEAD_AES_256_GCM",
-      ciphertext,
-      nonce,
-      associated_data: aad,
-    },
-  });
-  const ts = String(Math.floor(params.nowUtcMs / 1000));
-  const hdrNonce = "hdr_nonce_soak_wxpay";
-  const signer = crypto.createSign("RSA-SHA256");
-  signer.update(`${ts}\n${hdrNonce}\n${rawBody}\n`, "utf8");
-  signer.end();
-  return {
-    headers: {
-      "Wechatpay-Timestamp": ts,
-      "Wechatpay-Nonce": hdrNonce,
-      "Wechatpay-Signature": signer.sign(params.platformPrivateKeyPem, "base64"),
-    },
-    rawBody,
-  };
-}
-
-function makeItemSnapshot(): PackageItemSnapshot {
-  return {
-    skuCode: asSkuCode("TZ-SOAK-01"),
-    skuName: "天真宝宝·仿真款",
-    qty: 1,
-    standardMin: 90,
-    yarnBomSnapshot: [],
-    materialCostFen: asFen(176),
-    craftFeeFen: asFen(2800),
-    yarnPoolAccrualFen: asFen(510),
-    weaverShipShareFen: asFen(300),
-    saleType: "made_to_order",
-  };
-}
-
-async function runSoak(): Promise<{
+async function runSoak(opts?: { saveRedactedDbPath?: string; runId?: string; gitHead?: string }): Promise<{
   ok: boolean;
   simulation: Record<string, unknown>;
   invariants: Record<string, InvariantResult>;
@@ -213,7 +137,7 @@ async function runSoak(): Promise<{
   };
   ports.payment.queryRefund = async (req) => {
     const hit = gatewaySucceededRefunds.get(req.outRefundNo);
-    if (hit) {
+    if (hit && !(hit.orderId === "ord_soak_refund_wh" && simNow < REFUND_WEBHOOK_AT_MS)) {
       return { refundId: hit.wxRefundId, wxRefundId: hit.wxRefundId, status: "SUCCESS", amountFen: asFen(hit.amountFen) };
     }
     return { refundId: `wx_unknown_${req.outRefundNo}`, status: "PROCESSING" };
@@ -235,10 +159,9 @@ async function runSoak(): Promise<{
     }
     const inOutageWindow = simNow >= OUTAGE_START_MS && simNow < OUTAGE_END_MS;
     const httpStatus = inOutageWindow ? 503 : 200;
-    const cstHour = toCstDate(simNow).getUTCHours();
     webhookAttempts.push({
       simNowUtcMs: simNow,
-      cstHour,
+      cstHour: getCstHour(simNow),
       kind: String(parsed.event ?? parsed.kind ?? "unknown"),
       severity: String(parsed.severity ?? "unknown"),
       title: String(parsed.title ?? ""),
@@ -293,396 +216,7 @@ async function runSoak(): Promise<{
       throw new Error(`Soak setup admin.setAlertWebhook failed: ${whCfgRes.code}: ${whCfgRes.message}`);
     }
 
-    // Seed catalog, users, addresses
-    const yarn: YarnCatalogDoc = {
-      _id: asYarnCode("YARN-SOAK-01"),
-      name: "奶白4股棉",
-      brand: "江南线厂",
-      itemType: "yarn",
-      isBase12: true,
-      isMaterialPack: false,
-      unitWeightG: 50,
-      unitCostFen: asFen(400),
-      supplierId: "SUP_SOAK_01",
-      supplierSkuCode: "SOAK-4P-001",
-      status: "active",
-    };
-    const pattern: PatternDoc = {
-      _id: asPatternId("pat_soak_01"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      version: 1,
-      parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起 6X", stitchCount: 6 }] }],
-      authorUserId: "usr_admin_soak",
-      status: "approved",
-      updatedAt: T0,
-    };
-    const style: StyleDoc = {
-      _id: asSkuCode("TZ-SOAK-01"),
-      name: "天真宝宝·仿真款",
-      riskClass: "core",
-      standardMin: 90,
-      patternId: asPatternId("pat_soak_01"),
-      yarnBom: [{ yarnCode: "YARN-SOAK-01", netWeightG: 20 }],
-      wasteRateBp: 1000,
-      extraAccessoryCostFen: asFen(0),
-      materialCostFen: asFen(176),
-      yarnPoolAccrualFen: asFen(510),
-      craftFeeFen: asFen(2800),
-      weaverShipShareFen: asFen(300),
-      ownerType: "platform",
-      qcOwner: "reviewer_or_admin",
-      royaltyFen: asFen(0),
-      creatorQcFeeFen: asFen(0),
-      trafficCommissionBp: 0,
-      requiresEnrollment: false,
-      status: "active",
-    };
-    const product: ProductDoc = {
-      _id: asProductId("prod_soak_01"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      saleType: "made_to_order",
-      title: "天真宝宝·仿真款",
-      coverFileIds: ["c1"],
-      detailFileIds: ["d1"],
-      priceFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      etaText: "3-5天",
-      sortOrder: 1,
-      isOnSale: true,
-      updatedAt: T0,
-    };
-    const weaver1: UserDoc = {
-      _id: asUserId("usr_w_soak_1"),
-      roles: ["weaver"],
-      weaverOpenid: "oid_w_soak_1",
-      phone: "13800001001",
-      nickname: "织女仿真1",
-      realName: "林芳",
-      weaverNo: "ZJ26101",
-      regionCode: "jzh",
-      cityQuotaKey: "浙江省-杭州市",
-      pool: "mp",
-      funnelStage: "approved",
-      verifyLevel: "payee",
-      tags: [],
-      acceptingOrders: true,
-      acceptsTrial: false,
-      restDays: [],
-      dailyCapacityMin: 240,
-      speedFactor: 1.0,
-      creditScore: 100,
-      stockQuota: {},
-      consecutiveTimeouts: 0,
-      shippingMode: "auto_pickup",
-      defaultSendAddrId: asAddressId("addr_w_soak_1"),
-      exitStatus: "active",
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const weaverMismatch: UserDoc = {
-      ...weaver1,
-      _id: asUserId("usr_w_mismatch"),
-      weaverOpenid: "oid_w_mismatch",
-      phone: "13800001002",
-      nickname: "织女对账异常",
-      weaverNo: "ZJ26102",
-      acceptingOrders: false,
-    };
-    const buyer1: UserDoc = {
-      _id: asUserId("usr_soak_buyer"),
-      roles: ["buyer"],
-      buyerOpenid: "oid_soak_buyer",
-      phone: "13900001001",
-      nickname: "买家仿真1",
-      funnelStage: "none",
-      verifyLevel: "phone",
-      tags: [],
-      acceptingOrders: false,
-      acceptsTrial: false,
-      restDays: [],
-      dailyCapacityMin: 0,
-      speedFactor: 1.0,
-      creditScore: 100,
-      stockQuota: {},
-      consecutiveTimeouts: 0,
-      shippingMode: "auto_pickup",
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const weaverAddr: AddressDoc = {
-      _id: asAddressId("addr_w_soak_1"),
-      ownerUserId: asUserId("usr_w_soak_1"),
-      type: "weaver_send",
-      contactName: "林芳",
-      contactPhone: "13800001001",
-      province: "浙江省",
-      city: "杭州市",
-      district: "西湖区",
-      detail: "文三路88号",
-      isDefault: true,
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const buyerAddr: AddressDoc = {
-      _id: asAddressId("addr_b_soak_1"),
-      ownerUserId: asUserId("usr_soak_buyer"),
-      type: "buyer_recv",
-      contactName: "陈买家",
-      contactPhone: "13900001001",
-      province: "浙江省",
-      city: "杭州市",
-      district: "拱墅区",
-      detail: "湖墅南路10号",
-      isDefault: true,
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const mismatchAccount: WeaverAccountDoc = {
-      _id: weaverAccountId("usr_w_mismatch"),
-      userId: asUserId("usr_w_mismatch"),
-      yarnPoolBalanceFen: asFen(0),
-      payableBalanceFen: asFen(500),
-      depositFen: asFen(0),
-      version: 1,
-      updatedAt: T0,
-    };
-
-    // Fault 2 seed: mp_wechat ready_to_ship package scheduled for kuaidi100 pickup
-    const kdOrder: OrderDoc = {
-      _id: asOrderId("ord_soak_kd"),
-      channel: "mp_wechat",
-      buyerUserId: asUserId("usr_soak_buyer"),
-      receiverAddrId: asAddressId("addr_b_soak_1"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      qty: 1,
-      totalPaidFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      status: "paid",
-      paidAt: T0,
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const kdPkg: OrderPackageDoc = {
-      _id: asPackageId("pkg_soak_kd"),
-      channel: "mp_wechat",
-      poolTarget: "mp",
-      orderIds: [asOrderId("ord_soak_kd")],
-      externalOrderIds: ["ord_soak_kd"],
-      buyerUserId: asUserId("usr_soak_buyer"),
-      buyerProvince: "浙江省",
-      buyerCity: "杭州市",
-      itemsSnapshot: [makeItemSnapshot()],
-      totalMin: 90,
-      status: "ready_to_ship",
-      assignedWeaverId: asUserId("usr_w_soak_1"),
-      isReadyStockReuse: false,
-      attemptCount: 1,
-      reviewMode: "required",
-      dispatchableAt: T0,
-      version: 1,
-      updatedAt: T0,
-    };
-    const kdShip: ShipmentDoc = {
-      _id: shipmentId("pkg_soak_kd"),
-      packageId: asPackageId("pkg_soak_kd"),
-      fulfillMode: "kuaidi100_pickup",
-      senderAddrId: asAddressId("addr_w_soak_1"),
-      receiverAddrId: asAddressId("addr_b_soak_1"),
-      pickupRetryCount: 0,
-      status: "ready_to_ship",
-      version: 1,
-      updatedAt: T0,
-    };
-
-    // Fault 3 seed: mp_wechat paid order for refund timeout + later REFUND.SUCCESS webhook
-    const refOrder: OrderDoc = {
-      _id: asOrderId("ord_soak_refund"),
-      channel: "mp_wechat",
-      buyerUserId: asUserId("usr_soak_buyer"),
-      receiverAddrId: asAddressId("addr_b_soak_1"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      qty: 1,
-      totalPaidFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      status: "paid",
-      paidAt: T0,
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const refPayment: PaymentDoc = {
-      _id: paymentId("ord_soak_refund"),
-      orderId: asOrderId("ord_soak_refund"),
-      buyerUserId: asUserId("usr_soak_buyer"),
-      mchId: "MCH_01",
-      outTradeNo: "WXTZ_ord_soak_refund",
-      wxTransactionId: "wx_tx_soak_refund_1",
-      amountFen: asFen(5800),
-      status: "paid",
-      paidAt: T0,
-    };
-    const refPkg: OrderPackageDoc = {
-      _id: asPackageId("pkg_soak_refund"),
-      channel: "mp_wechat",
-      poolTarget: "mp",
-      orderIds: [asOrderId("ord_soak_refund")],
-      externalOrderIds: ["ord_soak_refund"],
-      buyerUserId: asUserId("usr_soak_buyer"),
-      buyerProvince: "浙江省",
-      buyerCity: "杭州市",
-      itemsSnapshot: [makeItemSnapshot()],
-      totalMin: 90,
-      status: "waiting_dispatch",
-      isReadyStockReuse: false,
-      attemptCount: 0,
-      reviewMode: "required",
-      dispatchableAt: T0 + 10 * DAY_MS, // keep in waiting_dispatch until buyer triggers refund at T0+1h
-      version: 1,
-      updatedAt: T0,
-    };
-
-    // Fault 6 seeds: aged open states (manual_hold > 24h, shipped > 10d, pending_review > 24h)
-    const agedManualHoldOrder: OrderDoc = {
-      _id: asOrderId("ord_aged_mh"),
-      channel: "douyin_online",
-      externalOrderId: "6948000000000001001",
-      buyerUserId: asUserId("usr_soak_buyer"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      qty: 1,
-      totalPaidFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      status: "paid",
-      paidAt: T0,
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const agedManualHoldPkg: OrderPackageDoc = {
-      _id: asPackageId("pkg_aged_manual_hold"),
-      channel: "douyin_online",
-      poolTarget: "live",
-      doudianShopId: "D1",
-      orderIds: [asOrderId("ord_aged_mh")],
-      externalOrderIds: ["6948000000000001001"],
-      buyerProvince: "浙江省",
-      buyerCity: "杭州市",
-      itemsSnapshot: [makeItemSnapshot()],
-      totalMin: 90,
-      status: "manual_hold",
-      preHoldStatus: "waiting_dispatch",
-      isReadyStockReuse: false,
-      attemptCount: 0,
-      reviewMode: "required",
-      dispatchableAt: T0,
-      version: 1,
-      updatedAt: T0,
-    };
-    const agedShippedOrder: OrderDoc = {
-      _id: asOrderId("ord_aged_shipped"),
-      channel: "mp_wechat",
-      buyerUserId: asUserId("usr_soak_buyer"),
-      receiverAddrId: asAddressId("addr_b_soak_1"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      qty: 1,
-      totalPaidFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      status: "paid",
-      paidAt: T0 - 11 * DAY_MS,
-      createdAt: T0 - 11 * DAY_MS,
-      updatedAt: T0 - 10 * DAY_MS,
-    };
-    const agedShippedPkg: OrderPackageDoc = {
-      _id: asPackageId("pkg_aged_shipped"),
-      channel: "mp_wechat",
-      poolTarget: "mp",
-      orderIds: [asOrderId("ord_aged_shipped")],
-      externalOrderIds: ["ord_aged_shipped"],
-      buyerUserId: asUserId("usr_soak_buyer"),
-      buyerProvince: "浙江省",
-      buyerCity: "杭州市",
-      itemsSnapshot: [makeItemSnapshot()],
-      totalMin: 90,
-      status: "shipped",
-      assignedWeaverId: asUserId("usr_w_soak_1"),
-      isReadyStockReuse: false,
-      attemptCount: 1,
-      reviewMode: "required",
-      dispatchableAt: T0 - 11 * DAY_MS,
-      shippedAt: T0 - 10 * DAY_MS,
-      version: 1,
-      updatedAt: T0 - 10 * DAY_MS,
-    };
-    const agedShippedShip: ShipmentDoc = {
-      _id: shipmentId("pkg_aged_shipped"),
-      packageId: asPackageId("pkg_aged_shipped"),
-      fulfillMode: "weaver_self_ship",
-      carrierCode: "yunda",
-      trackingNo: asTrackingNo("YD777000111222"),
-      pickupRetryCount: 0,
-      status: "in_transit",
-      pickedUpAt: T0 - 10 * DAY_MS,
-      version: 1,
-      updatedAt: T0 - 10 * DAY_MS,
-    };
-    const agedPendingReviewOrder: OrderDoc = {
-      _id: asOrderId("ord_aged_pr"),
-      channel: "douyin_online",
-      externalOrderId: "6948000000000001002",
-      buyerUserId: asUserId("usr_soak_buyer"),
-      skuCode: asSkuCode("TZ-SOAK-01"),
-      qty: 1,
-      totalPaidFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      status: "paid",
-      paidAt: T0,
-      createdAt: T0,
-      updatedAt: T0,
-    };
-    const agedPendingReviewPkg: OrderPackageDoc = {
-      _id: asPackageId("pkg_aged_pending_review"),
-      channel: "douyin_online",
-      poolTarget: "live",
-      doudianShopId: "D1",
-      orderIds: [asOrderId("ord_aged_pr")],
-      externalOrderIds: ["6948000000000001002"],
-      buyerProvince: "浙江省",
-      buyerCity: "杭州市",
-      itemsSnapshot: [makeItemSnapshot()],
-      totalMin: 90,
-      status: "waiting_dispatch",
-      aftersaleState: "pending_review",
-      aftersaleRequestedAt: T0,
-      isReadyStockReuse: false,
-      attemptCount: 0,
-      reviewMode: "required",
-      dispatchableAt: T0,
-      version: 1,
-      updatedAt: T0,
-    };
-
-    await db.put(COLLECTIONS.YARN_CATALOG, yarn);
-    await db.put(COLLECTIONS.PATTERNS, pattern);
-    await db.put(COLLECTIONS.STYLES, style);
-    await db.put(COLLECTIONS.PRODUCTS, product);
-    await db.put(COLLECTIONS.USERS, weaver1);
-    await db.put(COLLECTIONS.USERS, weaverMismatch);
-    await db.put(COLLECTIONS.USERS, buyer1);
-    await db.put(COLLECTIONS.ADDRESSES, weaverAddr);
-    await db.put(COLLECTIONS.ADDRESSES, buyerAddr);
-    await db.put(COLLECTIONS.WEAVER_ACCOUNTS, mismatchAccount);
-    await db.transaction(async (tx) => {
-      if (!(await tx.insert(COLLECTIONS.ORDERS, kdOrder)).inserted) throw new Error(`Failed to insert ${kdOrder._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, kdPkg)).inserted) throw new Error(`Failed to insert ${kdPkg._id}`);
-      if (!(await tx.insert(COLLECTIONS.SHIPMENTS, kdShip)).inserted) throw new Error(`Failed to insert ${kdShip._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDERS, refOrder)).inserted) throw new Error(`Failed to insert ${refOrder._id}`);
-      if (!(await tx.insert(COLLECTIONS.PAYMENTS, refPayment)).inserted) throw new Error(`Failed to insert ${refPayment._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, refPkg)).inserted) throw new Error(`Failed to insert ${refPkg._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDERS, agedManualHoldOrder)).inserted) throw new Error(`Failed to insert ${agedManualHoldOrder._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedManualHoldPkg)).inserted) throw new Error(`Failed to insert ${agedManualHoldPkg._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDERS, agedShippedOrder)).inserted) throw new Error(`Failed to insert ${agedShippedOrder._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedShippedPkg)).inserted) throw new Error(`Failed to insert ${agedShippedPkg._id}`);
-      if (!(await tx.insert(COLLECTIONS.SHIPMENTS, agedShippedShip)).inserted) throw new Error(`Failed to insert ${agedShippedShip._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDERS, agedPendingReviewOrder)).inserted) throw new Error(`Failed to insert ${agedPendingReviewOrder._id}`);
-      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedPendingReviewPkg)).inserted) throw new Error(`Failed to insert ${agedPendingReviewPkg._id}`);
-    });
+    await seedSoakWorld(db, T0);
 
     // Fault 1 setup: initial workstation device login at T0
     const loginRes = await call(
@@ -698,31 +232,50 @@ async function runSoak(): Promise<{
     const initialRefreshToken = loginData.refreshToken;
 
     let refreshDropMetrics: Record<string, unknown> = { executed: false };
+    let fallbackReplayWebhookResponse: ApiResponse | null = null;
+    let unsignedWebhookResponse: ApiResponse | null = null;
     let refundWebhookResponse: ApiResponse | null = null;
     let refundCreatedId: string | null = null;
+    let refundWhCreatedId: string | null = null;
+    let fallbackResolvedBeforeWebhook = false;
+    let webhookTargetWasRefundingBeforeCallback = false;
     let fiveMinWatchdogRuns = 0;
     let hourlyDispatchRuns = 0;
-    let watchdogErrorTicks = 0;
+    let hourlyDispatchSucceededTicks = 0;
+    const watchdogErrorRecords: WatchdogTickErrorRecord[] = [];
+    const dispatchTickFailures: DispatchTickFailureRecord[] = [];
+    const dailyReconcileRuns: DailyReconcileRunRecord[] = [];
 
-    // Main 72h simulated-clock loop (864 five-minute ticks + 72 hourly dispatch ticks)
     for (let tick = 1; tick <= FIVE_MIN_TICKS; tick += 1) {
       simNow = T0 + tick * 5 * MINUTE_MS;
 
-      // Fault 3a: at T0 + 1h, buyer requests refund -> gateway succeeds then times out
       if (simNow === T0 + HOUR_MS) {
         await call(
           "buyer.requestRefund",
-          { orderId: "ord_soak_refund", reason: "模拟超时退款" },
+          { orderId: "ord_soak_refund", reason: "模拟超时退款兜底" },
           simNow,
           { app: "mp-buyer", openid: "oid_soak_buyer", invocationSource: "mp_client" },
         );
-        const refs = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: "ord_soak_refund" });
-        refundCreatedId = refs[0]?._id ?? null;
+        await call(
+          "buyer.requestRefund",
+          { orderId: "ord_soak_refund_wh", reason: "模拟超时退款回调" },
+          simNow,
+          { app: "mp-buyer", openid: "oid_soak_buyer", invocationSource: "mp_client" },
+        );
+        const refsFb = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: "ord_soak_refund" });
+        const refsWh = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: "ord_soak_refund_wh" });
+        refundCreatedId = refsFb[0]?._id ?? null;
+        refundWhCreatedId = refsWh[0]?._id ?? null;
       }
 
-      // Fault 3b: at T0 + 1h10m, WeChat Pay delivers signed REFUND.SUCCESS webhook
-      if (simNow === T0 + HOUR_MS + 10 * MINUTE_MS && refundCreatedId) {
-        const ev = makeSignedWxPayRefundEvent({
+      if (simNow === REFUND_WEBHOOK_AT_MS && refundCreatedId && refundWhCreatedId) {
+        const preFb = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(refundCreatedId));
+        fallbackResolvedBeforeWebhook = preFb?.status === "succeeded";
+        const preWh = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(refundWhCreatedId));
+        webhookTargetWasRefundingBeforeCallback = preWh?.status === "refunding";
+
+        const evFb = makeSignedWxPayRefundEvent({
+          eventId: `EV_SOAK_REFUND_FB_${simNow}`,
           payload: {
             out_refund_no: refundCreatedId,
             refund_id: `wx_soak_ref_${refundCreatedId}`,
@@ -735,10 +288,38 @@ async function runSoak(): Promise<{
           apiV3Key,
           nowUtcMs: simNow,
         });
+        fallbackReplayWebhookResponse = await call(
+          "webhook.wxpay",
+          { headers: evFb.headers, rawBody: evFb.rawBody },
+          simNow,
+          { invocationSource: "http_gateway" },
+        );
+
+        const evWh = makeSignedWxPayRefundEvent({
+          eventId: `EV_SOAK_REFUND_WH_${simNow}`,
+          payload: {
+            out_refund_no: refundWhCreatedId,
+            refund_id: `wx_soak_ref_${refundWhCreatedId}`,
+            out_trade_no: "WXTZ_ord_soak_refund_wh",
+            mchid: "MCH_01",
+            refund_status: "SUCCESS",
+            amount: { refund: 5800 },
+          },
+          platformPrivateKeyPem: rsa.privateKey,
+          apiV3Key,
+          nowUtcMs: simNow,
+        });
+        unsignedWebhookResponse = await call(
+          "webhook.wxpay",
+          { rawBody: evWh.rawBody },
+          simNow,
+          { invocationSource: "http_gateway" },
+        );
         refundWebhookResponse = await call(
           "webhook.wxpay",
-          { headers: ev.headers, rawBody: ev.rawBody },
+          { headers: evWh.headers, rawBody: evWh.rawBody },
           simNow,
+          { invocationSource: "http_gateway" },
         );
       }
 
@@ -817,17 +398,25 @@ async function runSoak(): Promise<{
       };
       await call("admin.workstationHeartbeat", hbPayload, simNow, { adminToken: heartbeatAdminToken });
 
-      // Drive cron.fiveMinuteWatchdog every 5 simulated minutes
       const wdRes = await call("cron.fiveMinuteWatchdog", {}, simNow, { invocationSource: "timer" });
       fiveMinWatchdogRuns += 1;
-      if (!wdRes.ok || (wdRes.ok && wdRes.data && typeof wdRes.data === "object" && "errors" in (wdRes.data as Record<string, unknown>))) {
-        watchdogErrorTicks += 1;
+      const wdErrRec = classifyWatchdogTickError(wdRes, tick, simNow, OUTAGE_START_MS, OUTAGE_END_MS);
+      if (wdErrRec) watchdogErrorRecords.push(wdErrRec);
+
+      if (tick % 12 === 0) {
+        const dtRes = await call("cron.dispatchTick", {}, simNow, { invocationSource: "timer" });
+        hourlyDispatchRuns += 1;
+        if (dtRes.ok) hourlyDispatchSucceededTicks += 1;
+        else {
+          const failRec = recordDispatchTickFailure(dtRes, tick, simNow);
+          if (failRec) dispatchTickFailures.push(failRec);
+        }
       }
 
-      // Drive cron.dispatchTick every simulated hour
-      if (tick % 12 === 0) {
-        await call("cron.dispatchTick", {}, simNow, { invocationSource: "timer" });
-        hourlyDispatchRuns += 1;
+      if (tick === 288 || tick === 576) {
+        const dayLabel = tick === 288 ? "day1_24h" : "day2_48h";
+        const recRes = await call("cron.dailySettleAndReconcile", {}, simNow, { invocationSource: "timer" });
+        dailyReconcileRuns.push(recordDailyReconcileRun(recRes, dayLabel, simNow));
       }
     }
 
@@ -900,11 +489,34 @@ async function runSoak(): Promise<{
         });
       }
     }
+    const whHandled =
+      refundWebhookResponse?.ok === true
+      && refundWebhookResponse.data
+      && typeof refundWebhookResponse.data === "object"
+      && "refundHandled" in (refundWebhookResponse.data as Record<string, unknown>)
+        ? ((refundWebhookResponse.data as { refundHandled?: { refundId?: string; refundStatus?: string } }).refundHandled ?? null)
+        : null;
+    const unsignedWebhookRejected = unsignedWebhookResponse !== null && unsignedWebhookResponse.ok === false;
     const invNoDroppedRefund: InvariantResult = {
-      passed: gatewaySucceededRefunds.size > 0 && droppedRefunds.length === 0,
+      passed:
+        gatewaySucceededRefunds.size >= 2
+        && droppedRefunds.length === 0
+        && fallbackResolvedBeforeWebhook
+        && fallbackReplayWebhookResponse?.ok === true
+        && webhookTargetWasRefundingBeforeCallback
+        && unsignedWebhookRejected
+        && refundWebhookResponse?.ok === true
+        && whHandled?.refundStatus === "succeeded",
       details: {
         gatewaySucceededCount: gatewaySucceededRefunds.size,
         droppedRefunds,
+        fallbackRefundId: refundCreatedId,
+        fallbackResolvedBeforeWebhook,
+        fallbackReplayWebhookResponse,
+        webhookTargetRefundId: refundWhCreatedId,
+        webhookTargetWasRefundingBeforeCallback,
+        unsignedWebhookRejected,
+        unsignedWebhookResponse,
         webhookResponse: refundWebhookResponse,
       },
     };
@@ -1007,37 +619,48 @@ async function runSoak(): Promise<{
 
     await assertWorldInvariants(db, { skipLedgerReplay: true });
     const fullViolations = await checkWorldInvariants(db, { skipLedgerReplay: false });
-    const unexpectedFullViolations = fullViolations.filter((v) => !v.includes("usr_w_mismatch"));
+    const unexpectedFullViolations = fullViolations.filter((v) => !v.includes(SOAK_EXPECTED_MISMATCH_USER_ID));
     if (unexpectedFullViolations.length > 0) {
       throw new Error(`Unexpected full world invariant violations: ${unexpectedFullViolations.join("; ")}`);
     }
 
-    const configDocs = await db.findWhere<{ _id: string } & Record<string, unknown>>(COLLECTIONS.CONFIG, {});
-    let expiredStuckLeaseCount = 0;
-    for (const doc of configDocs) {
-      const id = String(doc._id ?? "");
-      const isLease = id === "settlementBatchLock" || id === "dispatchTickLock" || id.startsWith("cronJob_");
-      if (!isLease) continue;
-      const status = typeof doc.status === "string" ? doc.status : "";
-      const expiresAt = typeof doc.expiresAt === "number" ? doc.expiresAt : 0;
-      const holderId = typeof doc.holderId === "string" ? doc.holderId : "";
-      if ((status === "running" || holderId.length > 0) && expiresAt > 0 && expiresAt < endNow) {
-        expiredStuckLeaseCount += 1;
-      }
-    }
     const finalReconcile = await call("cron.dailySettleAndReconcile", {}, endNow, { invocationSource: "timer" });
-    const finalMismatches = finalReconcile.ok && finalReconcile.data && typeof finalReconcile.data === "object"
-      ? ((finalReconcile.data as { mismatches?: unknown[] }).mismatches ?? [])
-      : [];
-    const unexpectedDailyReconcileMismatches = finalMismatches.filter((m) => !String(m).includes("usr_w_mismatch")).length;
+    dailyReconcileRuns.push(recordDailyReconcileRun(finalReconcile, "day3_72h_final", endNow));
+    const unexpectedDailyReconcileMismatches = dailyReconcileRuns.reduce(
+      (sum, r) => sum + r.unexpectedMismatches.length + (!r.ok || r.failedCount !== 0 ? 1 : 0),
+      0,
+    );
+    const dailyReconcileOk = dailyReconcileRuns.length === 3 && unexpectedDailyReconcileMismatches === 0;
+
+    const configDocs = await db.findWhere<{ _id: string } & Record<string, unknown>>(COLLECTIONS.CONFIG, {});
+    const leaseCheck = inspectConfigLeases(configDocs, endNow);
     const unexpectedLedgerDriftCount = unexpectedFullViolations.length;
+    const watchdogErrorTicks = watchdogErrorRecords.length;
+    const unexpectedWatchdogErrorTicks = watchdogErrorRecords.filter((r) => r.reason !== "outage_webhook_503").length;
+    const unexpectedDispatchTickFailures = dispatchTickFailures.filter((r) => !r.inFaultWindow || !r.faultReason).length;
+
+    if (opts?.saveRedactedDbPath) {
+      const rawCollections: Record<string, unknown> = {};
+      for (const col of ALL_COLLECTION_NAMES) {
+        rawCollections[col] = await db.findWhere(col, {});
+      }
+      writeRedactedSoakDbSnapshot(opts.saveRedactedDbPath, rawCollections, {
+        runId: opts.runId ?? "soak-local",
+        gitHead: opts.gitHead ?? "0000000",
+        endNowUtcMs: endNow,
+      });
+    }
 
     const ok =
       Object.values(invariants).every((inv) => inv.passed)
       && uncaughtExceptions === 0
       && unexpectedLedgerDriftCount === 0
+      && dailyReconcileOk
       && unexpectedDailyReconcileMismatches === 0
-      && expiredStuckLeaseCount === 0;
+      && leaseCheck.expiredStuckLeaseCount === 0
+      && unexpectedWatchdogErrorTicks === 0
+      && unexpectedDispatchTickFailures === 0
+      && hourlyDispatchSucceededTicks === TOTAL_HOURS;
     return {
       ok,
       simulation: {
@@ -1046,11 +669,22 @@ async function runSoak(): Promise<{
         simulatedHours: TOTAL_HOURS,
         fiveMinuteWatchdogTicks: fiveMinWatchdogRuns,
         hourlyDispatchTicks: hourlyDispatchRuns,
+        hourlyDispatchSucceededTicks,
+        dispatchTickFailures,
+        unexpectedDispatchTickFailures,
         watchdogErrorTicks,
+        unexpectedWatchdogErrorTicks,
+        watchdogErrorRecords,
+        faultWindows: {
+          webhookOutage: { startUtcMs: OUTAGE_START_MS, endUtcMs: OUTAGE_END_MS },
+        },
+        dailyReconcileOk,
+        dailyReconcileRuns,
         uncaughtExceptions,
         unexpectedLedgerDriftCount,
         unexpectedDailyReconcileMismatches,
-        expiredStuckLeaseCount,
+        expiredStuckLeaseCount: leaseCheck.expiredStuckLeaseCount,
+        stuckLeases: leaseCheck.stuckLeases,
       },
       invariants,
     };
@@ -1061,8 +695,27 @@ async function runSoak(): Promise<{
   }
 }
 
-const cli = parseArgs({ options: { out: { type: "string" } }, strict: false, allowPositionals: false });
-const summary = await runSoak();
+const cli = parseArgs({
+  options: {
+    out: { type: "string" },
+    "save-redacted-db": { type: "string" },
+    "run-id": { type: "string" },
+    "git-head": { type: "string" },
+  },
+  strict: false,
+  allowPositionals: false,
+});
+const summary = await runSoak({
+  ...(typeof cli.values["save-redacted-db"] === "string" && cli.values["save-redacted-db"].trim()
+    ? { saveRedactedDbPath: path.resolve(cli.values["save-redacted-db"].trim()) }
+    : {}),
+  ...(typeof cli.values["run-id"] === "string" && cli.values["run-id"].trim()
+    ? { runId: cli.values["run-id"].trim() }
+    : {}),
+  ...(typeof cli.values["git-head"] === "string" && cli.values["git-head"].trim()
+    ? { gitHead: cli.values["git-head"].trim() }
+    : {}),
+});
 const outJson = JSON.stringify(summary, null, 2);
 if (typeof cli.values.out === "string" && cli.values.out.trim()) {
   const target = path.resolve(cli.values.out.trim());
