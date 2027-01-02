@@ -212,9 +212,12 @@
       "id": "BP16-11",
       "title": "#388 P1-01 改派邀约不重叠、有效期接单与审照织女归属校验",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 400,
+      "netProdLines": 374,
+      "cloudBundleBytes": 976279,
       "dependsOn": [],
       "touchPaths": [
         "scripts/acceptance/p1ReassignValidators.ts"
