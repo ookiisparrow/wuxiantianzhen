@@ -31,6 +31,7 @@ import {
   scanTextForPiiLeaks,
 } from "../../acceptance/redaction.ts";
 import {
+  PRIMARY_BRANCH_BY_SCENARIO,
   assertBundleCrossSnapshotProvenanceAndOwnership,
   getScenarioEvidenceContract,
 } from "../../acceptance/stepContracts.ts";
@@ -187,9 +188,10 @@ test("receipt anti-forgery rejects tampered digest, missing P0 steps, and forged
   try {
     const ext1 = "6926123287248621901";
     const ext2 = "6926123287248621902";
+    const ext3 = "6926123287248621903";
     const runId = "xsnap-01";
     const gitHead = "92e8e7fd";
-    fs.writeFileSync(path.join(swapDir, "00-doctor.json"), JSON.stringify({ runId, gitHead, strictAuth: true, allowedOrderIds: [ext1, ext2] }), "utf8");
+    fs.writeFileSync(path.join(swapDir, "00-doctor.json"), JSON.stringify({ runId, gitHead, strictAuth: true, allowedOrderIds: [ext1, ext2, ext3] }), "utf8");
     const makeSnap = (swapped) => ({
       runId,
       gitHead,
@@ -197,14 +199,17 @@ test("receipt anti-forgery rejects tampered digest, missing P0 steps, and forged
         orders: [
           { _id: "ord_1", externalOrderId: ext1 },
           { _id: "ord_2", externalOrderId: ext2 },
+          { _id: "ord_3", externalOrderId: ext3 },
         ],
         orderPackages: [
           { _id: "pkg_1", orderIds: [swapped ? "ord_2" : "ord_1"], externalOrderIds: [swapped ? ext2 : ext1], assignedWeaverId: "usr_1" },
           { _id: "pkg_2", orderIds: [swapped ? "ord_1" : "ord_2"], externalOrderIds: [swapped ? ext1 : ext2], assignedWeaverId: "usr_2" },
+          { _id: "pkg_3", orderIds: ["ord_3"], externalOrderIds: [ext3], assignedWeaverId: "usr_3" },
         ],
         externalOrderIndex: [
           { _id: `douyin_online:${ext1}`, orderId: "ord_1", packageId: "pkg_1" },
           { _id: `douyin_online:${ext2}`, orderId: "ord_2", packageId: "pkg_2" },
+          { _id: `douyin_online:${ext3}`, orderId: "ord_3", packageId: "pkg_3" },
         ],
       },
     });
@@ -213,10 +218,13 @@ test("receipt anti-forgery rejects tampered digest, missing P0 steps, and forged
     const swapSummary = {
       runId,
       gitHead,
-      allowedOrderIds: [ext1, ext2],
+      externalOrderId: ext1,
+      allowedOrderIds: [ext1, ext2, ext3],
+      chain: { orderId: "ord_1", packageId: "pkg_1" },
       branches: {
         control: { orderId: "ord_1", packageId: "pkg_1", externalOrderId: ext1, fulfillWeaverId: "usr_1" },
         rejectBranch: { orderId: "ord_2", packageId: "pkg_2", externalOrderId: ext2, fulfillWeaverId: "usr_2" },
+        timeoutBranch: { orderId: "ord_3", packageId: "pkg_3", externalOrderId: ext3, fulfillWeaverId: "usr_3" },
       },
     };
     assert.throws(
@@ -1006,5 +1014,350 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
     fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+});
+
+test("multi-branch primary order binding rejects secondary/mixed orderRef and P0 forbids injected branches (#386)", () => {
+  assert.deepEqual(PRIMARY_BRANCH_BY_SCENARIO, {
+    "P1-01-reassign": "control",
+    "P1-02-rework": "control",
+    "P1-03-cancel-restock": "control",
+    "P1-04-return-resale": "control",
+    "P1-05-yarn-claim": "control",
+    "P2-stability-soak": "walCrashBranch",
+  });
+  assert.equal(Object.hasOwn(PRIMARY_BRANCH_BY_SCENARIO, "P0-single-order"), false);
+
+  const multiCases = [
+    { scenarioId: "P1-01-reassign", primaryKey: "control", keys: ["control", "rejectBranch", "timeoutBranch"] },
+    { scenarioId: "P1-02-rework", primaryKey: "control", keys: ["control", "rejectReworkBranch", "duplicatePhotoBranch"] },
+    { scenarioId: "P1-03-cancel-restock", primaryKey: "control", keys: ["control", "prePickupCancelBranch", "postPickupInterceptBranch"] },
+    { scenarioId: "P1-04-return-resale", primaryKey: "control", keys: ["control", "returnResaleBranch"], resaleExt: "6926123287248622399" },
+    { scenarioId: "P1-05-yarn-claim", primaryKey: "control", keys: ["control", "claimBatchA", "claimBatchB"] },
+    { scenarioId: "P2-stability-soak", primaryKey: "walCrashBranch", keys: ["walCrashBranch", "dupCallbackBranch", "concurrentSettleBranch"] },
+  ];
+
+  const writeSnapshotBundle = (dir, runId, gitHead, tuples, doctorExtra, extraExtIdx = []) => {
+    fs.writeFileSync(
+      path.join(dir, "00-doctor.json"),
+      JSON.stringify({ runId, gitHead, strictAuth: true, ...doctorExtra }),
+      "utf8",
+    );
+    const snap = {
+      runId,
+      gitHead,
+      collections: {
+        orders: tuples.map((t) => ({ _id: t.orderId, externalOrderId: t.externalOrderId })),
+        orderPackages: tuples.map((t) => ({
+          _id: t.packageId,
+          orderIds: [t.orderId],
+          externalOrderIds: [t.externalOrderId],
+          assignedWeaverId: t.fulfillWeaverId,
+        })),
+        externalOrderIndex: [
+          ...tuples.map((t) => ({
+            _id: `douyin_online:${t.externalOrderId}`,
+            orderId: t.orderId,
+            packageId: t.packageId,
+            indexPurpose: "fulfillment",
+          })),
+          ...extraExtIdx,
+        ],
+      },
+    };
+    fs.writeFileSync(path.join(dir, "db-snapshot-final.json"), JSON.stringify(snap), "utf8");
+  };
+
+  for (const [idx, c] of multiCases.entries()) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-bp16-08-multi-${idx}-`));
+    try {
+      const runId = `bp16-08-${idx}`;
+      const gitHead = "085215dc";
+      const tuples = c.keys.map((key, kIdx) => ({
+        key,
+        orderId: `ord_${idx}_${kIdx}`,
+        packageId: `pkg_${idx}_${kIdx}`,
+        externalOrderId: `6926123287248622${idx}0${kIdx + 1}`,
+        fulfillWeaverId: `usr_${idx}_${kIdx}`,
+        ...(c.resaleExt && key === "returnResaleBranch" ? { resaleExternalOrderId: c.resaleExt } : {}),
+      }));
+      const primaryTuple = tuples[0];
+      const secondaryTuple = tuples[1];
+      const allowedOrderIds = [...tuples.map((t) => t.externalOrderId), ...(c.resaleExt ? [c.resaleExt] : [])];
+      const extraExtIdx = c.resaleExt
+        ? [{ _id: `douyin_online:${c.resaleExt}`, orderId: secondaryTuple.orderId, packageId: secondaryTuple.packageId, indexPurpose: "resale_dedup", returnStationResale: true }]
+        : [];
+      writeSnapshotBundle(dir, runId, gitHead, tuples, { allowedOrderIds }, extraExtIdx);
+
+      const makeSummary = () => ({
+        runId,
+        gitHead,
+        externalOrderId: primaryTuple.externalOrderId,
+        allowedOrderIds: [...allowedOrderIds],
+        chain: { orderId: primaryTuple.orderId, packageId: primaryTuple.packageId, settlementBatchId: "batch_20270116" },
+        branches: Object.fromEntries(
+          tuples.map((t) => {
+            const { key, ...rest } = t;
+            return [key, rest];
+          }),
+        ),
+      });
+
+      assert.doesNotThrow(() =>
+        assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: makeSummary() }),
+      );
+
+      const swappedExt = { ...makeSummary(), externalOrderId: secondaryTuple.externalOrderId };
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: swappedExt }),
+        /summary\.externalOrderId/,
+        `${c.scenarioId}: must reject secondary externalOrderId`,
+      );
+
+      const swappedOrderId = makeSummary();
+      swappedOrderId.chain.orderId = secondaryTuple.orderId;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: swappedOrderId }),
+        /summary\.chain\.orderId/,
+        `${c.scenarioId}: must reject secondary chain.orderId`,
+      );
+
+      const swappedPkgId = makeSummary();
+      swappedPkgId.chain.packageId = secondaryTuple.packageId;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: swappedPkgId }),
+        /summary\.chain\.packageId/,
+        `${c.scenarioId}: must reject secondary chain.packageId`,
+      );
+
+      const mixedRef = makeSummary();
+      mixedRef.externalOrderId = secondaryTuple.externalOrderId;
+      mixedRef.chain.orderId = primaryTuple.orderId;
+      mixedRef.chain.packageId = secondaryTuple.packageId;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: mixedRef }),
+        /summary\.(externalOrderId|chain)/,
+        `${c.scenarioId}: must reject mixed branch orderRef`,
+      );
+
+      const missingChain = makeSummary();
+      delete missingChain.chain;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: missingChain }),
+        /missing chain object/,
+        `${c.scenarioId}: must reject missing chain`,
+      );
+
+      const missingPrimaryBranch = makeSummary();
+      delete missingPrimaryBranch.branches[c.primaryKey];
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: missingPrimaryBranch }),
+        new RegExp(`missing required primary branch "${c.primaryKey}"`),
+        `${c.scenarioId}: must reject missing primary branch`,
+      );
+
+      const strippedSecondary = makeSummary();
+      delete strippedSecondary.branches[secondaryTuple.key];
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: strippedSecondary }),
+        /summary\.branches keys must exactly match/,
+        `${c.scenarioId}: must reject stripped secondary branch`,
+      );
+
+      const aliasedSecondary = makeSummary();
+      aliasedSecondary.branches[secondaryTuple.key] = { ...aliasedSecondary.branches[c.primaryKey] };
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: aliasedSecondary }),
+        /duplicate orderId/,
+        `${c.scenarioId}: must reject aliased duplicate branch tuple`,
+      );
+
+      const protoAlias = makeSummary();
+      protoAlias.branches = JSON.parse(
+        `${JSON.stringify(protoAlias.branches).slice(0, -1)},"__proto__":${JSON.stringify(protoAlias.branches[c.primaryKey])}}`,
+      );
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: protoAlias }),
+        /summary\.branches keys must exactly match/,
+        `${c.scenarioId}: must reject smuggled JSON __proto__ branch key`,
+      );
+
+      const missingBranchesFallback = {
+        runId,
+        gitHead,
+        externalOrderId: primaryTuple.externalOrderId,
+        allowedOrderIds: [...allowedOrderIds],
+        chain: { orderId: primaryTuple.orderId, packageId: primaryTuple.packageId, weaverId: primaryTuple.fulfillWeaverId },
+      };
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: missingBranchesFallback }),
+        /missing branches object/,
+        `${c.scenarioId}: must reject omitted branches fallback`,
+      );
+
+      const wrongChainWeaver = makeSummary();
+      wrongChainWeaver.chain.weaverId = secondaryTuple.fulfillWeaverId;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: wrongChainWeaver }),
+        /summary\.chain\.weaverId/,
+        `${c.scenarioId}: must reject mismatched optional chain.weaverId`,
+      );
+
+      const paddedOrderId = makeSummary();
+      paddedOrderId.chain.orderId = ` ${primaryTuple.orderId} `;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: paddedOrderId }),
+        /summary\.chain\.orderId/,
+        `${c.scenarioId}: must reject whitespace-padded chain.orderId`,
+      );
+
+      const omittedAllowed = makeSummary();
+      delete omittedAllowed.allowedOrderIds;
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: omittedAllowed }),
+        /summary\.allowedOrderIds must be a non-empty string array/,
+        `${c.scenarioId}: must reject omitted summary.allowedOrderIds`,
+      );
+
+      const smuggledCard = makeSummary();
+      smuggledCard.allowedOrderIds.push("6222020200119988");
+      fs.writeFileSync(
+        path.join(dir, "00-doctor.json"),
+        JSON.stringify({ runId, gitHead, strictAuth: true, allowedOrderIds: smuggledCard.allowedOrderIds }),
+        "utf8",
+      );
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: c.scenarioId, runDir: dir, summary: smuggledCard }),
+        /summary\.allowedOrderIds must exactly match scenario branch externalOrderIds/,
+        `${c.scenarioId}: must reject smuggled bank card in allowedOrderIds`,
+      );
+      fs.writeFileSync(
+        path.join(dir, "00-doctor.json"),
+        JSON.stringify({ runId, gitHead, strictAuth: true, allowedOrderIds }),
+        "utf8",
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const p0Dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-08-p0-"));
+  const extSnapTargetDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-08-sym-"));
+  try {
+    const runId = "bp16-08-p0";
+    const gitHead = "085215dc";
+    const extReal = "6926123287248623001";
+    const extForged = "6926123287248623999";
+    const realTuple = { orderId: "ord_p0_1", packageId: "pkg_p0_1", externalOrderId: extReal, fulfillWeaverId: "usr_p0_1" };
+    writeSnapshotBundle(p0Dir, runId, gitHead, [realTuple], { externalOrderId: extReal });
+
+    const validP0 = {
+      runId,
+      gitHead,
+      externalOrderId: extReal,
+      chain: { orderId: realTuple.orderId, packageId: realTuple.packageId, weaverId: realTuple.fulfillWeaverId },
+    };
+    assert.doesNotThrow(() =>
+      assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P0-single-order", runDir: p0Dir, summary: validP0 }),
+    );
+
+    const p0InjectedBranchesWithForgedExt = {
+      ...structuredClone(validP0),
+      externalOrderId: extForged,
+      branches: { control: { ...realTuple } },
+    };
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P0-single-order", runDir: p0Dir, summary: p0InjectedBranchesWithForgedExt }),
+      /must not declare summary\.branches/,
+      "P0 must reject injected branches + forged top-level externalOrderId",
+    );
+
+    const p0InjectedBranchesMatching = {
+      ...structuredClone(validP0),
+      branches: { control: { ...realTuple } },
+    };
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P0-single-order", runDir: p0Dir, summary: p0InjectedBranchesMatching }),
+      /must not declare summary\.branches/,
+      "P0 must reject injected branches even when externalOrderId matches",
+    );
+
+    for (const badBranches of [{}, null, []]) {
+      assert.throws(
+        () =>
+          assertBundleCrossSnapshotProvenanceAndOwnership({
+            scenarioId: "P0-single-order",
+            runDir: p0Dir,
+            summary: { ...structuredClone(validP0), branches: badBranches },
+          }),
+        /must not declare summary\.branches/,
+      );
+    }
+
+    assert.throws(
+      () =>
+        assertBundleCrossSnapshotProvenanceAndOwnership({
+          scenarioId: "P0-single-order",
+          runDir: p0Dir,
+          summary: { ...structuredClone(validP0), allowedOrderIds: [extReal, "6222020200119988"] },
+        }),
+      /summary\.allowedOrderIds must exactly match/,
+    );
+
+    fs.writeFileSync(
+      path.join(p0Dir, "00-doctor.json"),
+      JSON.stringify({ runId, gitHead, strictAuth: true, externalOrderId: extForged }),
+      "utf8",
+    );
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P0-single-order", runDir: p0Dir, summary: validP0 }),
+      /00-doctor\.json externalOrderId mismatch/,
+    );
+    fs.writeFileSync(
+      path.join(p0Dir, "00-doctor.json"),
+      JSON.stringify({ runId, gitHead, strictAuth: true, externalOrderId: extReal }),
+      "utf8",
+    );
+
+    assert.throws(
+      () =>
+        assertBundleCrossSnapshotProvenanceAndOwnership({
+          scenarioId: "P0-single-order",
+          runDir: p0Dir,
+          summary: { ...structuredClone(validP0), externalOrderId: extForged },
+        }),
+      /00-doctor\.json externalOrderId mismatch|order\.externalOrderId mismatch|expected 1 unique order/,
+    );
+
+    const badTarget = path.join(extSnapTargetDir, "bogus.json");
+    fs.writeFileSync(badTarget, JSON.stringify({ runId: "other", gitHead: "deadbeef", collections: {} }), "utf8");
+    const symSnap = path.join(p0Dir, "db-snapshot-step01-symlink.json");
+    fs.symlinkSync(badTarget, symSnap);
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P0-single-order", runDir: p0Dir, summary: validP0 }),
+      /must be a regular file/,
+    );
+    fs.rmSync(symSnap);
+
+    writeSnapshotBundle(
+      p0Dir,
+      runId,
+      gitHead,
+      [realTuple],
+      { externalOrderId: extReal },
+      [{ _id: `douyin_online:${extForged}`, orderId: realTuple.orderId, packageId: realTuple.packageId, indexPurpose: "fulfillment" }],
+    );
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P0-single-order", runDir: p0Dir, summary: validP0 }),
+      /expected 1 unique externalOrderIndex/,
+    );
+
+    assert.throws(
+      () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P3-real-store-wave1", runDir: p0Dir, summary: validP0 }),
+      /unsupported scenario/,
+    );
+  } finally {
+    fs.rmSync(p0Dir, { recursive: true, force: true });
+    fs.rmSync(extSnapTargetDir, { recursive: true, force: true });
   }
 });
