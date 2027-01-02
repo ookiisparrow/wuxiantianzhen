@@ -83,9 +83,11 @@
       "id": "BP16-04",
       "title": "#379 织女端退回页统一重拍正侧双图与纯部位标签原因去重",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
+      "netProdLines": 21,
+      "cloudBundleBytes": 974919,
       "dependsOn": [],
       "touchPaths": [
         "packages/mp-weaver/pages/submit/index.ts",

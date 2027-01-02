@@ -32,6 +32,24 @@ const CARRIER_OPTIONS: ReadonlyArray<{ code: string; label: string }> = [
   { code: "jd", label: "京东" },
 ];
 const ALLOWED_CARRIERS = new Set(CARRIER_OPTIONS.map((c) => c.code));
+const RETAKE_BOTH_PHOTOS_HINT = "请按上方提示调整后，重新拍正面和侧面两张新照片";
+const REJECT_REASON_SPLIT_RE = /[\s、，,；;。．.·/／|｜+＋:：!！?？()（）【】[\]]+/;
+
+function isTagOnlyRejectReason(rawReason: string, tags: readonly string[]): boolean {
+  const cleanTags = tags.map((t) => t.trim()).filter(Boolean);
+  if (!cleanTags.length) return false;
+  const trimmed = rawReason.trim();
+  if (!trimmed) return true;
+  const stripped = trimmed
+    .replace(/^[\s、，,；;。．.·/／|｜+＋:：!！?？()（）【】[\]]*/, "")
+    .replace(/^需调整部位[:：]\s*/, "")
+    .trim();
+  if (!stripped) return true;
+  const tagSet = new Set(cleanTags);
+  if (tagSet.has(stripped)) return true;
+  const tokens = stripped.split(REJECT_REASON_SPLIT_RE).filter(Boolean);
+  return tokens.length === 0 || tokens.every((tok) => tagSet.has(tok));
+}
 
 function inferCarrierCodeFromTracking(rawTrackingNo: string): string {
   const clean = String(rawTrackingNo || "").trim().toUpperCase();
@@ -72,7 +90,7 @@ createWeaverPage({
     bagStickerCode: "", sealedPhotoFileId: "", pickupWindow: "明天 09:00-11:00", shippingMode: "auto_pickup" as "auto_pickup" | "self_dropoff",
     shipWay: "pickup" as "pickup" | "self", selfDropoffTrackingNo: "", selfDropoffCarrierCode: "", carrierOptions: CARRIER_OPTIONS,
     aftersaleFrozen: false, aftersaleNoticeText: "",
-    hasRejectHint: false, rejectHeadline: "需要调整后重拍", rejectPartTagsText: "", rejectReasonText: "请按合格示例调整后重拍照片。",
+    hasRejectHint: false, rejectHeadline: "需要调整后重拍", rejectPartTagsText: "", rejectReasonText: RETAKE_BOTH_PHOTOS_HINT,
     inlineError: "", windowOptions: ["明天 09:00-11:00", "明天 14:00-16:00"],
   },
 
@@ -124,8 +142,11 @@ createWeaverPage({
       const weaverShortCode = /^[A-Z]{2}\d{5}$/i.test(rawNo) ? rawNo.toUpperCase() : digits ? digits.padStart(6, "6").slice(-6) : this.data.weaverShortCode;
       const channel: "mp_wechat" | "douyin_online" = fmt ? fmt.channel : this.data.channel;
       const bagCode = fmt?.bagQrCode || String(this.data.bagStickerCode || "").trim();
-      const firstTag = fmt?.rejectTagsText ? fmt.rejectTagsText.split("、")[0] : "";
-      const sameTagsAndReason = Boolean(fmt?.rejectTagsText && fmt?.rejectReasonText === fmt?.rejectTagsText);
+      const rejectTags = (curPkg?.latestRejectPartTags || []).map((t) => String(t || "").trim()).filter(Boolean);
+      const rawRejectReason = fmt?.rejectReasonText || "";
+      const rejectReasonText = isTagOnlyRejectReason(rawRejectReason, rejectTags)
+        ? RETAKE_BOTH_PHOTOS_HINT
+        : rawRejectReason || RETAKE_BOTH_PHOTOS_HINT;
       const aftersaleState = fmt?.aftersaleState || "";
       const aftersaleFrozen = Boolean((aftersaleState && aftersaleState !== "resolved") || fmt?.earlyRefundPending);
       const aftersaleNoticeText = fmt?.earlyRefundPending ? "这单买家刚退单了，请先回到「干活」页选择处理方式"
@@ -142,9 +163,9 @@ createWeaverPage({
         destArea: fmt && (fmt.buyerProvince || fmt.buyerCity) ? `${fmt.buyerProvince}${fmt.buyerCity}` : this.data.destArea,
         nextOrderTitle: nextMaking?.itemsSnapshot?.[0]?.skuName || "", aftersaleFrozen, aftersaleNoticeText,
         hasRejectHint: Boolean(fmt?.hasRejectionHint),
-        rejectHeadline: sameTagsAndReason ? "照片需要调整重拍" : firstTag ? `需要调整：${firstTag}` : fmt?.rejectReasonText ? "照片需要调整重拍" : this.data.rejectHeadline,
+        rejectHeadline: fmt?.hasRejectionHint ? "照片需要调整重拍" : this.data.rejectHeadline,
         rejectPartTagsText: fmt?.rejectTagsText || "",
-        rejectReasonText: sameTagsAndReason ? `请重点调整：${fmt!.rejectTagsText}，调整后重拍上传。` : fmt?.rejectReasonText || (fmt?.rejectTagsText ? `请重点调整：${fmt.rejectTagsText}，调整后重拍上传。` : this.data.rejectReasonText),
+        rejectReasonText,
         douyinSealEtaText: computeLocalDouyinPickupEtaText(),
         ...(bagCode && !this.data.bagStickerCode ? { bagStickerCode: bagCode } : {}),
         ...(curPkg
