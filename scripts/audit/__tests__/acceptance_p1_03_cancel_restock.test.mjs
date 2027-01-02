@@ -6,7 +6,7 @@ import test from "node:test";
 import { validateP1CancelRestockArtifacts } from "../../acceptance/p1CancelRestockValidators.ts";
 import { makeSolidPng } from "../../acceptance/redaction.ts";
 
-test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and rejects 16 domain mutations", () => {
+test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and rejects domain mutations", () => {
   const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-p103-"));
   try {
     const extCtrl = "6926123487248621581";
@@ -138,18 +138,30 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       return {
         collections: {
           orders: [
-            { _id: "ord_c", externalOrderId: extCtrl, totalPaidFen: 5800, status: "fulfilled" },
-            { _id: "ord_p", externalOrderId: extPre, totalPaidFen: 5800, status: "refunded" },
-            { _id: "ord_i", externalOrderId: extPost, totalPaidFen: 5800, status: "refunded" },
+            { _id: "ord_c", externalOrderId: extCtrl, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "fulfilled" },
+            { _id: "ord_p", externalOrderId: extPre, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "refunded" },
+            { _id: "ord_i", externalOrderId: extPost, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "refunded" },
           ],
           orderPackages: [
             { _id: "pkg_seed", status: "settled_ready", assignedWeaverId: "usr_w_live_01" },
-            { _id: "pkg_c", externalOrderIds: [extCtrl], status: "settled", assignedWeaverId: "usr_c", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, settledBatchId: batchId },
-            { _id: "pkg_p", externalOrderIds: [extPre], status: "cancelled_made", aftersaleState: "resolved", assignedWeaverId: "usr_p" },
-            { _id: "pkg_i", externalOrderIds: [extPost], status: "cancelled_made", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF103RET20260001", assignedWeaverId: "usr_i" },
+            { _id: "pkg_c", orderIds: ["ord_c"], externalOrderIds: [extCtrl], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "settled", assignedWeaverId: "usr_c", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, settledBatchId: batchId },
+            { _id: "pkg_p", orderIds: ["ord_p"], externalOrderIds: [extPre], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "cancelled_made", aftersaleState: "resolved", assignedWeaverId: "usr_p" },
+            { _id: "pkg_i", orderIds: ["ord_i"], externalOrderIds: [extPost], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "cancelled_made", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF103RET20260001", assignedWeaverId: "usr_i" },
           ],
-          photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved", finalDecisionBy: "revacc_rev_01" })),
-          reviewDecisions: specs.map((s) => ({ _id: `dec_${s.rev}`, reviewId: s.rev, reviewerId: "revacc_rev_01", verdict: "pass" })),
+          photoReviews: specs.map((s) => ({
+            _id: s.rev,
+            targetId: s.pkg,
+            weaverId: s.w,
+            status: "approved",
+            verdict: s.key === "control" ? "exquisite" : "pass",
+            finalDecisionBy: "revacc_rev_01",
+          })),
+          reviewDecisions: specs.map((s) => ({
+            _id: `dec_${s.rev}`,
+            reviewId: s.rev,
+            reviewerId: "revacc_rev_01",
+            verdict: s.key === "control" ? "exquisite" : "pass",
+          })),
           bagStickers: [
             { _id: "bs_c", code: "BAG-C1", weaverId: "usr_c", status: "bound", boundPackageId: "pkg_c" },
             { _id: "bs_p", code: "BAG-P1", weaverId: "usr_p", status: "void", boundPackageId: "pkg_p" },
@@ -161,7 +173,7 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
             { _id: "ship_pkg_i", packageId: "pkg_i", trackingNo: "YD203", status: "cancelled", labelVerifiedAt: baseMs + 900, pickedUpAt: pickedUpMs, shippingCostFen: 350 },
           ],
           refunds: [
-            { _id: "ref_pkg_i", orderId: "ord_i", packageId: "pkg_i", channel: "douyin_online", amountFen: 5800, trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded" },
+            { _id: "ref_pkg_i", orderId: "ord_i", packageId: "pkg_i", channel: "douyin_online", amountFen: 5800, trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded", createdAt: aftersaleReqMs + 30_000 },
           ],
           tickets: [
             { _id: `tkt_dy_postship_ref_${extPost}`, relatedId: "pkg_i", type: "after_sale", status: "resolved" },
@@ -219,8 +231,17 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
 
     const makeBaseStep07 = () => ({
       collections: {
-        orderPackages: specs.map((s) => ({ _id: s.pkg, status: "ready_to_ship" })),
+        orders: specs.map((s) => ({ _id: s.ord, externalOrderId: s.ext, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "paid" })),
+        orderPackages: specs.map((s) => ({
+          _id: s.pkg,
+          orderIds: [s.ord],
+          externalOrderIds: [s.ext],
+          itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }],
+          assignedWeaverId: s.w,
+          status: "ready_to_ship",
+        })),
         shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "pickup_scheduled", shippingCostFen: 350 })),
+        refunds: [],
         weaverStock: [],
         ledgerEntries: specs.map((s) => ({
           _id: `ship_fee:${s.pkg}`,
@@ -236,10 +257,80 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
 
     const makeBaseStep08 = () => ({
       collections: {
-        orderPackages: [{ _id: "pkg_i", status: "shipped", aftersaleState: "in_transit_intercept", aftersaleRequestedAt: aftersaleReqMs }],
-        shipments: [{ _id: "ship_pkg_i", packageId: "pkg_i", status: "in_transit", pickedUpAt: pickedUpMs }],
+        orders: [
+          { _id: "ord_c", externalOrderId: extCtrl, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "paid" },
+          { _id: "ord_p", externalOrderId: extPre, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "refunded" },
+          { _id: "ord_i", externalOrderId: extPost, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "paid" },
+        ],
+        orderPackages: [
+          { _id: "pkg_i", orderIds: ["ord_i"], externalOrderIds: [extPost], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_i", status: "shipped", aftersaleState: "in_transit_intercept", aftersaleRequestedAt: aftersaleReqMs },
+          { _id: "pkg_c", orderIds: ["ord_c"], externalOrderIds: [extCtrl], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_c", status: "shipped" },
+          { _id: "pkg_p", orderIds: ["ord_p"], externalOrderIds: [extPre], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_p", status: "cancelled_made", aftersaleState: "resolved" },
+        ],
+        shipments: [
+          { _id: "ship_pkg_i", packageId: "pkg_i", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_p", packageId: "pkg_p", status: "cancelled", shippingCostFen: 0 },
+        ],
         tickets: [{ _id: `tkt_dy_postship_ref_${extPost}`, relatedId: "pkg_i", status: "open" }],
-        weaverStock: [],
+        refunds: [],
+        weaverStock: [
+          {
+            _id: "stock_usr_p_TZ-SASA-01",
+            weaverId: "usr_p",
+            skuCode: "TZ-SASA-01",
+            availableQty: 1,
+            reservedQty: 0,
+            items: [{ sourceType: "cancelled_order", sourcePkgId: "pkg_p", createdAt: baseMs + 4000 }],
+            creditedByPkg: { pkg_p: 1 },
+          },
+        ],
+        ledgerEntries: [],
+      },
+    });
+
+    const makeBaseStep10 = () => ({
+      collections: {
+        orders: [
+          { _id: "ord_c", externalOrderId: extCtrl, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "paid" },
+          { _id: "ord_p", externalOrderId: extPre, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "refunded" },
+          { _id: "ord_i", externalOrderId: extPost, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 5800, status: "refunded" },
+        ],
+        orderPackages: [
+          { _id: "pkg_c", orderIds: ["ord_c"], externalOrderIds: [extCtrl], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_c", status: "shipped" },
+          { _id: "pkg_p", orderIds: ["ord_p"], externalOrderIds: [extPre], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_p", status: "cancelled_made", aftersaleState: "resolved" },
+          { _id: "pkg_i", orderIds: ["ord_i"], externalOrderIds: [extPost], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_i", status: "cancelled_made", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF103RET20260001" },
+        ],
+        shipments: [
+          { _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_p", packageId: "pkg_p", status: "cancelled", shippingCostFen: 0 },
+          { _id: "ship_pkg_i", packageId: "pkg_i", status: "cancelled", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+        ],
+        refunds: [
+          { _id: "ref_pkg_i", orderId: "ord_i", packageId: "pkg_i", channel: "douyin_online", amountFen: 5800, trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded", createdAt: aftersaleReqMs + 30_000 },
+        ],
+        tickets: [{ _id: `tkt_dy_postship_ref_${extPost}`, relatedId: "pkg_i", type: "after_sale", status: "resolved" }],
+        weaverStock: [
+          {
+            _id: "stock_usr_p_TZ-SASA-01",
+            weaverId: "usr_p",
+            skuCode: "TZ-SASA-01",
+            availableQty: 1,
+            reservedQty: 0,
+            items: [{ sourceType: "cancelled_order", sourcePkgId: "pkg_p", createdAt: baseMs + 4000 }],
+            creditedByPkg: { pkg_p: 1 },
+          },
+          {
+            _id: "stock_usr_i_TZ-SASA-01",
+            weaverId: "usr_i",
+            skuCode: "TZ-SASA-01",
+            availableQty: 1,
+            reservedQty: 0,
+            items: [{ sourceType: "cancelled_order", sourcePkgId: "pkg_i", createdAt: aftersaleReqMs + 30_000 }],
+            creditedByPkg: { pkg_i: 1 },
+          },
+        ],
+        ledgerEntries: [],
       },
     });
 
@@ -293,13 +384,9 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       const s08 = makeBaseStep08();
       if (mut.s08) mut.s08(s08);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step08-in-transit-intercept.json"), JSON.stringify(s08), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify({
-        collections: {
-          orderPackages: [{ _id: "pkg_c", status: "shipped" }],
-          shipments: [{ _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit" }],
-          weaverStock: [],
-        },
-      }), "utf8");
+      const s10 = makeBaseStep10();
+      if (mut.s10) mut.s10(s10);
+      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify(s10), "utf8");
       const chaos = makeBaseChaos();
       if (mut.chaos) mut.chaos(chaos);
       fs.writeFileSync(path.join(tmpRun, "twin-chaos-state-final.json"), JSON.stringify(chaos), "utf8");
@@ -370,6 +457,24 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       ["postIntercept refund amountFen mutated to 1 (#360)", { db: (db) => { db.collections.refunds[0].amountFen = 1; } }, /refund\.amountFen must be 5800/],
       ["step07 control branch missing pre-pickup freight (#360)", { s07: (s) => { s.collections.shipments[0].shippingCostFen = 0; s.collections.ledgerEntries = s.collections.ledgerEntries.filter((e) => e._id !== "ship_fee:pkg_c"); } }, /control step07: expected shippingCostFen=350/],
       ["twin extra uncancelled rebooking for preCancel (#360)", { chaos: (c) => { c.submittedOnlinePosts.push({ ts: baseMs + 900, carrierCode: "yunda", orderIds: [extPre], trackingNos: ["YT_REBOOK"] }); } }, /expected exactly 3 submittedOnlinePosts/],
+      ["step08 preCancel restock duplicated onto seed weaver usr_w_live_01 (#390)", { s08: (s) => { s.collections.weaverStock.push({ _id: "stock_usr_w_live_01_TZ-SASA-01", weaverId: "usr_w_live_01", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, items: [{ sourceType: "cancelled_order", sourcePkgId: "pkg_p", createdAt: baseMs + 4000 }], creditedByPkg: { pkg_p: 1 } }); } }, /step08 global restock.*unexpectedly restocked on weaver usr_w_live_01/],
+      ["step10 preCancel restock duplicated onto seed weaver usr_w_live_01 (#390)", { s10: (s) => { s.collections.weaverStock.push({ _id: "stock_usr_w_live_01_TZ-SASA-01", weaverId: "usr_w_live_01", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, items: [{ sourceType: "cancelled_order", sourcePkgId: "pkg_p", createdAt: baseMs + 4000 }], creditedByPkg: { pkg_p: 1 } }); } }, /step10 global restock.*unexpectedly restocked on weaver usr_w_live_01/],
+      ["step10 postIntercept refund amountFen mutated to 1 while final remains 5800 (#390)", { s10: (s) => { s.collections.refunds[0].amountFen = 1; } }, /postIntercept step10: refund\.amountFen must be 5800/],
+      ["all snapshots preCancel order & package SKU mutated to TZ-PAPA-01 while restocked as TZ-SASA-01 (#390)", {
+        s07: (s) => { s.collections.orders.find((o) => o._id === "ord_p").skuCode = "TZ-PAPA-01"; s.collections.orderPackages.find((p) => p._id === "pkg_p").itemsSnapshot[0].skuCode = "TZ-PAPA-01"; },
+        s08: (s) => { s.collections.orders.find((o) => o._id === "ord_p").skuCode = "TZ-PAPA-01"; s.collections.orderPackages.find((p) => p._id === "pkg_p").itemsSnapshot[0].skuCode = "TZ-PAPA-01"; },
+        s10: (s) => { s.collections.orders.find((o) => o._id === "ord_p").skuCode = "TZ-PAPA-01"; s.collections.orderPackages.find((p) => p._id === "pkg_p").itemsSnapshot[0].skuCode = "TZ-PAPA-01"; },
+        db: (db) => { db.collections.orders.find((o) => o._id === "ord_p").skuCode = "TZ-PAPA-01"; db.collections.orderPackages.find((p) => p._id === "pkg_p").itemsSnapshot[0].skuCode = "TZ-PAPA-01"; },
+      }, /skuCode/],
+      ["step08 preCancel order & package qty mutated to 2 (#390)", { s08: (s) => { s.collections.orders.find((o) => o._id === "ord_p").qty = 2; s.collections.orderPackages.find((p) => p._id === "pkg_p").itemsSnapshot[0].qty = 2; } }, /qty/],
+      ["step10 postIntercept order & package SKU mutated to TZ-PAPA-01 (#390)", { s10: (s) => { s.collections.orders.find((o) => o._id === "ord_i").skuCode = "TZ-PAPA-01"; s.collections.orderPackages.find((p) => p._id === "pkg_i").itemsSnapshot[0].skuCode = "TZ-PAPA-01"; } }, /skuCode/],
+      ["step08 preCancel restock availableQty mutated to 2 while final intact (#390)", { s08: (s) => { s.collections.weaverStock[0].availableQty = 2; } }, /step08 global restock.*availableQty=1/],
+      ["control accrue:pkg_c.createdAt precedes externalSignMs (#390)", { db: (db) => { db.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs - 1000; } }, /D\+7|settleEligibleAt/],
+      ["control accrue:pkg_c.createdAt 1s before D+7 settleEligibleAt (#390)", { db: (db) => { db.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs + 7 * 86_400_000 - 1000; } }, /D\+7|settleEligibleAt/],
+      ["step10 premature accrue:pkg_c before sign (#390)", { s10: (s) => { s.collections.ledgerEntries.push({ _id: "accrue:pkg_c", eventType: "pkg_accrue", bizId: "pkg_c", createdAt: baseMs + 2000, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] }); } }, /step10.*0 craft accrual/],
+      ["control reviewDecisions.verdict mutated to reject while photoReview stays approved (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").verdict = "reject"; } }, /reviewDecision\.verdict|verdict/],
+      ["preCancel reviewDecisions.verdict mutated to invalid value (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_p").verdict = "unknown"; } }, /reviewDecision\.verdict|verdict/],
+      ["control reviewDecisions.reviewerId mutated to self weaver usr_c (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").reviewerId = "usr_c"; } }, /reviewerId/],
     ];
 
     for (const [label, mut, pattern] of mutations) {

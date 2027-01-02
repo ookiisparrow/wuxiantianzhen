@@ -6,7 +6,7 @@ import test from "node:test";
 import { validateP1ReturnResaleArtifacts } from "../../acceptance/p1ReturnResaleValidators.ts";
 import { makeSolidPng } from "../../acceptance/redaction.ts";
 
-test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and rejects 49 domain mutations", () => {
+test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and rejects domain mutations", () => {
   const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-accept-p104-"));
   try {
     const extCtrl = "6926124087248621581";
@@ -54,8 +54,20 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
           { _id: `douyin_online:${extRet}`, orderId: "ord_r", packageId: "pkg_r", indexPurpose: "fulfillment" },
           { _id: `douyin_online:${extResale}`, orderId: "ord_r", packageId: "pkg_r", indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: "ref_ord_r_1" },
         ],
-        photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved", finalDecisionBy: "revacc_rev_01" })),
-        reviewDecisions: specs.map((s) => ({ _id: `dec_${s.rev}`, reviewId: s.rev, reviewerId: "revacc_rev_01", verdict: "pass" })),
+        photoReviews: specs.map((s) => ({
+          _id: s.rev,
+          targetId: s.pkg,
+          weaverId: s.w,
+          status: "approved",
+          verdict: s.key === "control" ? "exquisite" : "pass",
+          finalDecisionBy: "revacc_rev_01",
+        })),
+        reviewDecisions: specs.map((s) => ({
+          _id: `dec_${s.rev}`,
+          reviewId: s.rev,
+          reviewerId: "revacc_rev_01",
+          verdict: s.key === "control" ? "exquisite" : "pass",
+        })),
         dispatchOffers: [
           { _id: "offer_pkg_c_1", packageId: "pkg_c", attemptNo: 1, weaverId: "usr_c", status: "accepted", offeredAt: baseMs + 100, expireAt: baseMs + 3_600_100, respondedAt: baseMs + 500 },
           { _id: "offer_pkg_r_1", packageId: "pkg_r", attemptNo: 1, weaverId: "usr_r", status: "accepted", offeredAt: baseMs + 100, expireAt: baseMs + 3_600_100, respondedAt: baseMs + 500 },
@@ -206,7 +218,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
     const makeBaseStep07 = () => ({
       collections: {
         orderPackages: [
-          { _id: "pkg_c", status: "settled_ready", assignedWeaverId: "usr_c" },
+          { _id: "pkg_c", status: "settled_ready", assignedWeaverId: "usr_c", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000 },
           { _id: "pkg_r", status: "signed", assignedWeaverId: "usr_r", aftersaleState: "signed_return_pending", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000, aftersaleRequestedAt: aftersaleReqMs, aftersaleReturnTrackingNo: "SF104RET20260001" },
         ],
         tickets: [{ _id: `tkt_dy_postship_ref_${extRet}`, relatedId: "pkg_r", status: "open" }],
@@ -215,7 +227,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
           { _id: "wa_r", userId: "usr_r", payableBalanceFen: 0 },
         ],
         ledgerEntries: [
-          { _id: "accrue:pkg_c", eventType: "pkg_accrue", bizId: "pkg_c", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] },
+          { _id: "accrue:pkg_c", eventType: "pkg_accrue", bizId: "pkg_c", createdAt: d7Ms, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] },
         ],
       },
     });
@@ -306,7 +318,9 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       const db = makeBaseDb();
       if (mut.db) mut.db(db);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-final.json"), JSON.stringify(db), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step06-unsign-control.json"), JSON.stringify(makeBaseStep06()), "utf8");
+      const s06 = makeBaseStep06();
+      if (mut.s06) mut.s06(s06);
+      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step06-unsign-control.json"), JSON.stringify(s06), "utf8");
       const s07 = makeBaseStep07();
       if (mut.s07) mut.s07(s07);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step07-signed-return-pending.json"), JSON.stringify(s07), "utf8");
@@ -406,6 +420,16 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["resale cancelled package snapshot wrong qty only", { db: (db) => { db.collections.orderPackages[3].itemsSnapshot[0].qty = 2; } }, /resale dup package qty mismatch/],
       ["step08 return_advance createdAt precedes externalSignMs (#360)", { s08: (s) => { s.collections.ledgerEntries.find((e) => e._id === "ret_adv:pkg_r").createdAt = signMs - 1000; } }, /step08: return_advance createdAt/],
       ["step08 refund createdAt mutated from final (#360)", { s08: (s) => { s.collections.refunds[0].createdAt = stationMs - 1; } }, /refund\.createdAt must remain immutable/],
+      ["ret_bal.createdAt 1s before refund.resoldAt while still >= resale paidAt (#390)", { db: (db) => { db.collections.ledgerEntries.find((e) => e._id === "ret_bal:pkg_r").createdAt = resaleMs - 1000; } }, /return_resale_balance createdAt.*must equal refund\.resoldAt/],
+      ["ret_bal.createdAt 1s after refund.resoldAt (#390)", { db: (db) => { db.collections.ledgerEntries.find((e) => e._id === "ret_bal:pkg_r").createdAt = resaleMs + 1000; } }, /return_resale_balance createdAt.*must equal refund\.resoldAt/],
+      ["control accrue:pkg_c.createdAt precedes externalSignMs in step07 & final (#390)", { s07: (s) => { s.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs - 1000; }, db: (db) => { db.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs - 1000; } }, /D\+7|settleEligibleAt/],
+      ["control accrue:pkg_c.createdAt 1s before D+7 settleEligibleAt in final (#390)", { s07: (s) => { s.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs + 7 * 86_400_000 - 1000; }, db: (db) => { db.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs + 7 * 86_400_000 - 1000; } }, /D\+7|settleEligibleAt/],
+      ["step07 control accrue:pkg_c.createdAt precedes D+7 while final intact (#390)", { s07: (s) => { s.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs - 1000; } }, /step07.*D\+7|settleEligibleAt/],
+      ["step06 premature accrue:pkg_c before sign (#390)", { s06: (s) => { s.collections.ledgerEntries = [{ _id: "accrue:pkg_c", eventType: "pkg_accrue", bizId: "pkg_c", createdAt: pickedUpMs + 1000, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] }]; } }, /step06.*0 craft accrual/],
+      ["control reviewDecisions.verdict mutated to reject while photoReview stays approved (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").verdict = "reject"; } }, /reviewDecision\.verdict|verdict/],
+      ["returnResaleBranch reviewDecisions.verdict mutated to reject while photoReview stays approved (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_r").verdict = "reject"; } }, /reviewDecision\.verdict|verdict/],
+      ["control reviewDecisions.verdict mutated to invalid string (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").verdict = "bogus"; } }, /reviewDecision\.verdict|verdict/],
+      ["returnResaleBranch reviewDecisions.reviewerId mutated to self weaver usr_r (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_r").reviewerId = "usr_r"; } }, /reviewerId/],
     ];
 
     for (const [label, mut, pattern] of mutations) {
