@@ -1473,6 +1473,11 @@ test("multi-branch primary order binding rejects secondary/mixed orderRef and P0
         ? [{ _id: `douyin_online:${c.resaleExt}`, orderId: secondaryTuple.orderId, packageId: secondaryTuple.packageId, indexPurpose: "resale_dedup", returnStationResale: true }]
         : [];
       writeSnapshotBundle(dir, runId, gitHead, tuples, { allowedOrderIds }, extraExtIdx);
+      if (c.scenarioId === "P2-stability-soak") {
+        for (const artName of ["03-plan-b-30day.json", "plan-b-30day-persisted-db.json"]) {
+          fs.writeFileSync(path.join(dir, artName), JSON.stringify({ runId, gitHead }), "utf8");
+        }
+      }
 
       const makeSummary = () => ({
         runId,

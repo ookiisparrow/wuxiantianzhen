@@ -335,6 +335,10 @@ const REQUIRED_BRANCH_KEYS_BY_SCENARIO: Readonly<Partial<Record<ScenarioId, read
   "P2-stability-soak": ["walCrashBranch", "dupCallbackBranch", "concurrentSettleBranch"],
 });
 
+export const PERSISTED_DB_PROVENANCE_ARTIFACTS_BY_SCENARIO: Readonly<Partial<Record<ScenarioId, readonly string[]>>> = Object.freeze({
+  "P2-stability-soak": ["03-plan-b-30day.json", "plan-b-30day-persisted-db.json"],
+});
+
 interface BranchOwnershipTuple {
   label: string;
   orderId: string;
@@ -554,6 +558,21 @@ export function assertBundleCrossSnapshotProvenanceAndOwnership(params: {
 
   const tuples = extractBranchOwnershipTuples(scenarioId, summary);
   assertDoctorAndAllowedOrderIdsBinding({ scenarioId, doctorDoc, summary, tuples });
+
+  for (const artName of PERSISTED_DB_PROVENANCE_ARTIFACTS_BY_SCENARIO[scenarioId] ?? []) {
+    const artPath = path.join(runDir, artName);
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.lstatSync(artPath);
+    } catch {
+      stat = null;
+    }
+    assert(stat, `${scenarioId}: missing required provenance artifact ${artName}`);
+    assert(stat.isFile(), `${scenarioId}: ${artName} must be a regular file`);
+    const artDoc = readJsonObjectStrict(artPath);
+    assert.equal(artDoc.runId, runId, `${scenarioId}:${artName} runId mismatch`);
+    assertHexGitHeadPrefix(artDoc.gitHead, gitHead, `${scenarioId}:${artName}`);
+  }
 
   const snapshotEntries = fs
     .readdirSync(runDir, { withFileTypes: true })

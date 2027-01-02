@@ -478,9 +478,11 @@
       "id": "BP16-17",
       "title": "#384 30 天持续每日吞吐、同波新单对账验证与产物溯源双向核验",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "netProdLines": 599,
+      "cloudBundleBytes": 981472,
       "dependsOn": [
         "BP16-08",
         "BP16-16"

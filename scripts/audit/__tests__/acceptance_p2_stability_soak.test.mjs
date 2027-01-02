@@ -138,6 +138,7 @@ function buildSyntheticP2Bundle(runDir) {
     }));
     snap.collections.orderPackages = snap.collections.orders.map((o, i) => ({
       _id: `pkg_pb_${i}`,
+      channel: "douyin_online",
       orderIds: [o._id],
       externalOrderIds: [o.externalOrderId],
       status: i < 1510 ? "cancelled_full" : "settled",
@@ -149,6 +150,21 @@ function buildSyntheticP2Bundle(runDir) {
     }));
     snap.collections.shipments = [
       { _id: "ship_pkg_pb_1510", packageId: "pkg_pb_1510", trackingNo: "YD_PB_1", status: "signed", shippingCostFen: 350 },
+      ...Array.from({ length: 240 }, (_, i) => {
+        const w = Math.floor(i / 20);
+        const trk = `ZT7998W${String(w).padStart(2, "0")}${String(i % 20).padStart(6, "0")}`;
+        return {
+          _id: `ship_pkg_pb_${1511 + i}`,
+          packageId: `pkg_pb_${1511 + i}`,
+          trackingNo: trk,
+          status: "signed",
+          shippingCostFen: 350,
+          reconciledBillKeys: [`BILL_FRESH_W${w}_${trk}`],
+        };
+      }),
+    ];
+    snap.collections.refunds = [
+      { _id: "ref_pb_0", orderId: "ord_pb_0", status: "succeeded", amountFen: 5200 },
     ];
     return snap;
   };
@@ -333,9 +349,18 @@ function buildSyntheticP2Bundle(runDir) {
   };
   const planBJson = {
     ok: true,
-    scale: { weaversSeeded: 150, phase1Orders: 1600, totalDouyinOrders: 8370 },
+    runId,
+    gitHead,
+    scale: { weaversSeeded: 150, phase1Orders: 1600, totalDouyinOrders: 8370, simDouyinOrders: 8370, seedDouyinOrders: 0 },
+    dailyThroughput: Array.from({ length: 30 }, (_, i) => ({
+      day: i + 1,
+      newDouyinOrders: i < 10 ? 160 : i === 10 || i === 11 ? 2485 : i === 28 ? 100 : i === 29 ? 100 : 100,
+    })),
+    refundStorm: { refundedDouyinOrders: 1510, refundRatePct: 18.04 },
+    integrity: { duplicateOrders: 0, duplicateShipments: 0, orphanedPackages: 0, orphanedShipments: 0, strandedCancelPickupPending: 0, anomaliesCount: 0 },
     p2Thresholds: {
       wave20SyncReconcile: {
+        billReconcileMode: "mixed_baseline_signed",
         wavesRun: 12,
         rowsPerWave: 20,
         ordersCommitted: 240,
@@ -343,6 +368,20 @@ function buildSyntheticP2Bundle(runDir) {
         p50Ms: 160,
         p95Ms: 220,
         maxMs: 220,
+      },
+      wave20FreshOrderReconcile: {
+        wavesRun: 12,
+        rowsPerWave: 20,
+        ordersCommitted: 240,
+        logisticsSignedCount: 240,
+        billsUpdatedCount: 240,
+        notFoundTrackingCount: 0,
+        allShippingCost350Fen: true,
+        billKeyPrefix: "BILL_FRESH_W",
+        samplesMs: [110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 230],
+        p50Ms: 160,
+        p95Ms: 230,
+        maxMs: 230,
       },
       livestreamSpike5Min: { spikeOrders: 30, windowSpanMs: 240000, wallMs: 320, droppedOrders: 0, duplicateOrders: 0 },
       backlog100Drain: { backlogOrders: 100, drainWallMs: 2400, promotedToWaitingOrBeyond: 100, dispatchedCount: 100, remainingQueued: 0, deadLetterCount: 0 },
@@ -651,8 +690,20 @@ function createStubP2Deps(bundle, overrides = {}) {
       if (args[0] === "scripts/sim/run-plan-b-30day.ts") {
         const outIdx = args.indexOf("--out");
         const dbIdx = args.indexOf("--save-redacted-db");
-        fs.writeFileSync(args[outIdx + 1], JSON.stringify(bundle.planBJson), "utf8");
-        fs.writeFileSync(args[dbIdx + 1], JSON.stringify(bundle.makePlanBDb()), "utf8");
+        const runIdIdx = args.indexOf("--run-id");
+        const gitHeadIdx = args.indexOf("--git-head");
+        const pbJson = structuredClone(bundle.planBJson);
+        const pbDb = bundle.makePlanBDb();
+        if (runIdIdx >= 0 && args[runIdIdx + 1]) {
+          pbJson.runId = args[runIdIdx + 1];
+          pbDb.runId = args[runIdIdx + 1];
+        }
+        if (gitHeadIdx >= 0 && args[gitHeadIdx + 1]) {
+          pbJson.gitHead = args[gitHeadIdx + 1];
+          pbDb.gitHead = args[gitHeadIdx + 1];
+        }
+        fs.writeFileSync(args[outIdx + 1], JSON.stringify(pbJson), "utf8");
+        fs.writeFileSync(args[dbIdx + 1], JSON.stringify(pbDb), "utf8");
         return { status: 0, stdout: "ok\n", stderr: "" };
       }
       if (cmd === "npm" && args[1] === "check:formal-drift") {
@@ -1807,6 +1858,196 @@ test("BP16-16 (#380): validator rejects expired top/value leases, daily reconcil
     assert.equal(scrubbedText.includes("hooks.example.com"), false);
     assert.equal(scrubbedText.includes("apiKey"), false);
     assert.equal(scrubbedText.includes("secret"), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("BP16-17 (#384): validator rejects <100 daily orders, missing/failed fresh-wave reconcile, missing/bad provenance, broken order-package links, empty stock/refunds, anomalies>0, and duplicate ooo probe names", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp16-17-"));
+  try {
+    const b = buildSyntheticP2Bundle(tmpDir);
+    const validSum = b.writeFiles();
+    assert.doesNotThrow(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: validSum }));
+
+    const baseDb = b.makePlanBDb();
+    const sumDaily = b.planBJson.dailyThroughput.reduce((s, d) => s + d.newDouyinOrders, 0);
+    assert.equal(sumDaily, b.planBJson.scale.totalDouyinOrders);
+
+    const day13Under = structuredClone(b.planBJson);
+    day13Under.dailyThroughput[12].newDouyinOrders = 99;
+    day13Under.dailyThroughput[10].newDouyinOrders += 1;
+
+    const day30Zero = structuredClone(b.planBJson);
+    day30Zero.dailyThroughput[29].newDouyinOrders = 0;
+    day30Zero.dailyThroughput[10].newDouyinOrders += 100;
+
+    const missingDay20 = structuredClone(b.planBJson);
+    missingDay20.dailyThroughput.splice(19, 1);
+
+    const badFreshMode = structuredClone(b.planBJson);
+    delete badFreshMode.p2Thresholds.wave20SyncReconcile.billReconcileMode;
+
+    const missingFresh = structuredClone(b.planBJson);
+    delete missingFresh.p2Thresholds.wave20FreshOrderReconcile;
+
+    const failedFreshBills = structuredClone(b.planBJson);
+    failedFreshBills.p2Thresholds.wave20FreshOrderReconcile.billsUpdatedCount = 239;
+
+    const failedFreshNotFound = structuredClone(b.planBJson);
+    failedFreshNotFound.p2Thresholds.wave20FreshOrderReconcile.notFoundTrackingCount = 1;
+
+    const failedFreshCost = structuredClone(b.planBJson);
+    failedFreshCost.p2Thresholds.wave20FreshOrderReconcile.allShippingCost350Fen = false;
+
+    const failedFreshP95 = structuredClone(b.planBJson);
+    failedFreshP95.p2Thresholds.wave20FreshOrderReconcile.samplesMs = [100, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 5001];
+    failedFreshP95.p2Thresholds.wave20FreshOrderReconcile.p95Ms = 5001;
+
+    const missingFreshDbShip = structuredClone(baseDb);
+    missingFreshDbShip.collections.shipments = missingFreshDbShip.collections.shipments.filter(
+      (sh) => !(Array.isArray(sh.reconciledBillKeys) && sh.reconciledBillKeys[0]?.startsWith("BILL_FRESH_W")),
+    );
+
+    const badFreshDbShipCost = structuredClone(baseDb);
+    badFreshDbShipCost.collections.shipments[1].shippingCostFen = 300;
+
+    const badReportRunId = { ...b.planBJson, runId: "wrong-run-id" };
+    const missingReportGitHead = structuredClone(b.planBJson);
+    delete missingReportGitHead.gitHead;
+
+    const badDbRunId = { ...baseDb, runId: "wrong-run-id" };
+    const badDbGitHead = { ...baseDb, gitHead: "deadbeef" };
+
+    const reverseBrokenDb = structuredClone(baseDb);
+    reverseBrokenDb.collections.orderPackages[5].orderIds = ["ord_pb_4"];
+
+    const forwardBrokenDb = structuredClone(baseDb);
+    forwardBrokenDb.collections.orderPackages[5].orderIds.push("ord_pb_ghost");
+
+    const emptyStockDb = structuredClone(baseDb);
+    emptyStockDb.collections.weaverStock = [];
+
+    const emptyRefundsDb = structuredClone(baseDb);
+    emptyRefundsDb.collections.refunds = [];
+
+    const anomaliesPositive = structuredClone(b.planBJson);
+    anomaliesPositive.integrity.anomaliesCount = 1;
+
+    const dupOooProbes = structuredClone(b.planBJson);
+    dupOooProbes.p2Thresholds.outOfOrderReplay.probes[7].name = dupOooProbes.p2Thresholds.outOfOrderReplay.probes[0].name;
+
+    const bp17Cases = [
+      ["day 13 newDouyinOrders=99 (<100)", { "03-plan-b-30day.json": JSON.stringify(day13Under) }, /day 13|newDouyinOrders/i],
+      ["day 30 newDouyinOrders=0 (<100)", { "03-plan-b-30day.json": JSON.stringify(day30Zero) }, /day 30|newDouyinOrders/i],
+      ["missing day 20 in dailyThroughput", { "03-plan-b-30day.json": JSON.stringify(missingDay20) }, /dailyThroughput/i],
+      ["missing billReconcileMode on wave20SyncReconcile", { "03-plan-b-30day.json": JSON.stringify(badFreshMode) }, /billReconcileMode/i],
+      ["missing wave20FreshOrderReconcile", { "03-plan-b-30day.json": JSON.stringify(missingFresh) }, /wave20FreshOrderReconcile/i],
+      ["wave20FreshOrderReconcile billsUpdatedCount=239", { "03-plan-b-30day.json": JSON.stringify(failedFreshBills) }, /billsUpdatedCount/i],
+      ["wave20FreshOrderReconcile notFoundTrackingCount=1", { "03-plan-b-30day.json": JSON.stringify(failedFreshNotFound) }, /notFoundTrackingCount/i],
+      ["wave20FreshOrderReconcile allShippingCost350Fen=false", { "03-plan-b-30day.json": JSON.stringify(failedFreshCost) }, /allShippingCost350Fen/i],
+      ["wave20FreshOrderReconcile P95 > 5000ms", { "03-plan-b-30day.json": JSON.stringify(failedFreshP95) }, /5000ms/i],
+      ["persisted DB missing BILL_FRESH_W shipments", { "plan-b-30day-persisted-db.json": JSON.stringify(missingFreshDbShip) }, /BILL_FRESH_W|fresh/i],
+      ["persisted DB BILL_FRESH_W shippingCostFen=300", { "plan-b-30day-persisted-db.json": JSON.stringify(badFreshDbShipCost) }, /350|shippingCostFen/i],
+      ["03-plan-b-30day.json wrong runId", { "03-plan-b-30day.json": JSON.stringify(badReportRunId) }, /runId/i],
+      ["03-plan-b-30day.json missing gitHead", { "03-plan-b-30day.json": JSON.stringify(missingReportGitHead) }, /gitHead/i],
+      ["plan-b-30day-persisted-db.json wrong runId", { "plan-b-30day-persisted-db.json": JSON.stringify(badDbRunId) }, /runId/i],
+      ["plan-b-30day-persisted-db.json wrong gitHead", { "plan-b-30day-persisted-db.json": JSON.stringify(badDbGitHead) }, /gitHead/i],
+      ["orders -> orderPackages reverse broken link", { "plan-b-30day-persisted-db.json": JSON.stringify(reverseBrokenDb) }, /orderPackage|unreferenced|droppedOrderCount/i],
+      ["orderPackages -> orders forward broken link", { "plan-b-30day-persisted-db.json": JSON.stringify(forwardBrokenDb) }, /droppedOrderCount|order/i],
+      ["empty weaverStock in plan-b DB", { "plan-b-30day-persisted-db.json": JSON.stringify(emptyStockDb) }, /weaverStock/i],
+      ["empty refunds in plan-b DB", { "plan-b-30day-persisted-db.json": JSON.stringify(emptyRefundsDb) }, /refunds/i],
+      ["anomaliesCount > 0", { "03-plan-b-30day.json": JSON.stringify(anomaliesPositive) }, /anomaliesCount/i],
+      ["duplicate name among 8 outOfOrderReplay probes", { "03-plan-b-30day.json": JSON.stringify(dupOooProbes) }, /duplicate|probe/i],
+    ];
+
+    for (const [label, overrides, pattern] of bp17Cases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-17 counterexample "${label}" was not rejected`);
+    }
+
+    const withUnpaidMp = structuredClone(baseDb);
+    withUnpaidMp.collections.orders.push({
+      _id: "ord_mp_unpaid_race",
+      channel: "mp_wechat",
+      totalPaidFen: 4850,
+      status: "unpaid",
+    });
+    const okUnpaidSum = b.writeFiles({ "plan-b-30day-persisted-db.json": JSON.stringify(withUnpaidMp) });
+    assert.doesNotThrow(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: okUnpaidSum }));
+
+    const badStepContractDb = b.writeFiles({ "plan-b-30day-persisted-db.json": JSON.stringify(badDbRunId) });
+    await assert.rejects(
+      () => verifyRunArtifacts({ scenarioId: "P2-stability-soak", runDir: tmpDir }),
+      /plan-b-30day-persisted-db\.json runId mismatch/,
+    );
+    assert.ok(badStepContractDb);
+
+    const { assertBundleCrossSnapshotProvenanceAndOwnership } = await import("../../acceptance/stepContracts.ts");
+    for (const missingArt of ["03-plan-b-30day.json", "plan-b-30day-persisted-db.json"]) {
+      const sMissing = b.writeFiles({});
+      fs.unlinkSync(path.join(tmpDir, missingArt));
+      assert.throws(
+        () => assertBundleCrossSnapshotProvenanceAndOwnership({ scenarioId: "P2-stability-soak", runDir: tmpDir, summary: sMissing }),
+        new RegExp(`missing required provenance artifact ${missingArt.replace(".", "\\.")}`),
+        `assertBundleCrossSnapshotProvenanceAndOwnership must reject missing ${missingArt}`,
+      );
+    }
+    b.writeFiles({});
+
+    // /interrogate regression cases
+    const fakeBillKeyDb = structuredClone(baseDb);
+    fakeBillKeyDb.collections.shipments[1].reconciledBillKeys = ["BILL_FRESH_W_FAKE"];
+    const cancelledFreshPkgDb = structuredClone(baseDb);
+    cancelledFreshPkgDb.collections.orderPackages[1511].status = "cancelled_full";
+    const missingRefundStorm = structuredClone(b.planBJson);
+    delete missingRefundStorm.refundStorm;
+    const oooSixProbes = structuredClone(b.planBJson);
+    oooSixProbes.p2Thresholds.outOfOrderReplay = {
+      probesCount: 6,
+      wrongStateCount: 0,
+      probes: Array.from({ length: 6 }, (_, i) => ({ name: `p_${i}`, ok: true, detail: "ok" })),
+    };
+    const oooWsDup = structuredClone(b.planBJson);
+    oooWsDup.p2Thresholds.outOfOrderReplay.probes[7].name = ` ${oooWsDup.p2Thresholds.outOfOrderReplay.probes[0].name} `;
+    const inflatedSeed = structuredClone(b.planBJson);
+    inflatedSeed.scale.seedDouyinOrders = 5370;
+    inflatedSeed.scale.simDouyinOrders = 3000;
+    inflatedSeed.dailyThroughput = Array.from({ length: 30 }, (_, i) => ({ day: i + 1, newDouyinOrders: 100 }));
+    const boolDayCoercion = structuredClone(b.planBJson);
+    boolDayCoercion.dailyThroughput[0].day = true;
+    const junkStockDb = structuredClone(baseDb);
+    junkStockDb.collections.weaverStock = [null];
+    const mismatchedRefundDb = structuredClone(b.planBJson);
+    mismatchedRefundDb.refundStorm.refundRatePct = 19.5;
+    const reversedDays = structuredClone(b.planBJson);
+    reversedDays.dailyThroughput = [...b.planBJson.dailyThroughput].reverse();
+    const interrogateCases = [
+      ["malformed BILL_FRESH_W_FAKE", { "plan-b-30day-persisted-db.json": JSON.stringify(fakeBillKeyDb) }, /malformed BILL_FRESH_W/i],
+      ["fresh shipment on cancelled package", { "plan-b-30day-persisted-db.json": JSON.stringify(cancelledFreshPkgDb) }, /cancelled package/i],
+      ["missing refundStorm", { "03-plan-b-30day.json": JSON.stringify(missingRefundStorm) }, /missing refundStorm/i],
+      ["ooo probesCount=6 (<8)", { "03-plan-b-30day.json": JSON.stringify(oooSixProbes) }, /probesCount must be >= 8/i],
+      ["ooo whitespace duplicate probe name", { "03-plan-b-30day.json": JSON.stringify(oooWsDup) }, /duplicate probe name/i],
+      ["seedDouyinOrders inflation", { "03-plan-b-30day.json": JSON.stringify(inflatedSeed) }, /seedDouyinOrders/i],
+      ["day:true boolean coercion", { "03-plan-b-30day.json": JSON.stringify(boolDayCoercion) }, /safe integer/i],
+      ["weaverStock:[null] junk", { "plan-b-30day-persisted-db.json": JSON.stringify(junkStockDb) }, /weaverStock/i],
+      ["report vs DB refund rate mismatch", { "03-plan-b-30day.json": JSON.stringify(mismatchedRefundDb) }, /refund rate/i],
+      ["reversed dailyThroughput order", { "03-plan-b-30day.json": JSON.stringify(reversedDays) }, /ordered days 1\.\.30/i],
+    ];
+    for (const [label, overrides, pattern] of interrogateCases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `interrogate case "${label}" was not rejected`);
+    }
+
+    const { saveSanitizedPlanBDb } = await import("../../sim/_lib/planBP2Benchmarks.ts");
+    const provSrc = path.join(tmpDir, "raw-prov.json");
+    const provOut = path.join(tmpDir, "out-prov.json");
+    fs.writeFileSync(provSrc, JSON.stringify({ runId: "stale-id", gitHead: "0000000000000000", collections: { orders: [{ externalOrderId: "74927996201966010016" }] } }));
+    saveSanitizedPlanBDb(provSrc, provOut, { runId: "real-id", gitHead: "abcdef1234567890" });
+    const provRes = JSON.parse(fs.readFileSync(provOut, "utf8"));
+    assert.equal(provRes.runId, "real-id");
+    assert.equal(provRes.gitHead, "abcdef1234567890");
+    assert.match(provRes.collections.orders[0].externalOrderId, /^DY_P2_/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

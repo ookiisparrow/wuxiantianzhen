@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { percentile, verifyPersistedDoubleEntryLedger, type PersistedDbSnapshot } from "../sim/_lib/cloudSim.ts";
+import { assertPlanB30DayReportAndDb } from "../sim/_lib/planBP2Benchmarks.ts";
 import { assertSoak72hReportAndDb } from "../sim/_lib/unattendedSoakChecks.ts";
 import { assertFinalReconcileResponse } from "./financeValidators.ts";
 import { P2_REQUIRED_CHECKS } from "./receiptScenarioRules.ts";
@@ -276,12 +277,17 @@ export function computePersistedLedgerAndDomainAudit(
   assertNoNegativeYarnFloorOverride(configDocs, label, "config");
 
   const ledgerCheck = verifyPersistedDoubleEntryLedger(dbFilePath);
-  const orderIdSet = new Set(orders.map((o) => String(o._id ?? "")));
+  let droppedOrderCount = 0;
+  const orderIdSet = new Set<string>();
+  for (const o of orders) {
+    const oid = String(o._id ?? "");
+    if (!oid || orderIdSet.has(oid)) droppedOrderCount += 1;
+    orderIdSet.add(oid);
+  }
   const pkgIdSet = new Set(orderPackages.map((p) => String(p._id ?? "")));
   const extIdxMap = new Map(externalOrderIndex.map((x) => [String(x._id ?? ""), x]));
 
   const douyinOrders = orders.filter((o) => o.channel === "douyin_online" && typeof o.externalOrderId === "string" && o.externalOrderId.length > 0);
-  let droppedOrderCount = 0;
   if (opts?.expectedDouyinOrders !== undefined && douyinOrders.length !== opts.expectedDouyinOrders) {
     droppedOrderCount += Math.abs(opts.expectedDouyinOrders - douyinOrders.length);
   }
@@ -795,7 +801,7 @@ export function validateP2StabilitySoakArtifacts(params: {
     formalLog: path.join(runDir, "06-formal-tlc.log"),
   };
   for (const fp of Object.values(reqFiles)) {
-    assert(fs.existsSync(fp), `Missing required P2 artifact: ${path.basename(fp)}`);
+    assert(fs.existsSync(fp) && fs.lstatSync(fp).isFile(), `Missing required regular P2 artifact: ${path.basename(fp)}`);
   }
 
   const fuzz = readJsonObject(reqFiles.fuzzJson);
@@ -814,53 +820,13 @@ export function validateP2StabilitySoakArtifacts(params: {
   });
 
   const planB = readJsonObject(reqFiles.planBJson);
-  assert.equal(planB.ok, true, "03-plan-b-30day.json ok must be true");
-  const scale = isRecord(planB.scale) ? planB.scale : {};
-  const totalDouyinOrders = Number(scale.totalDouyinOrders);
-  assert(Number(scale.weaversSeeded) >= 30, "03-plan-b-30day.json weaversSeeded must be >= 30");
-  assert(Number(scale.phase1Orders) >= 1000, "03-plan-b-30day.json phase1Orders must be >= 1000");
-  assert(Number.isSafeInteger(totalDouyinOrders) && totalDouyinOrders >= 8000, "03-plan-b-30day.json totalDouyinOrders must be >= 8000");
-  const p2T = isRecord(planB.p2Thresholds) ? planB.p2Thresholds : null;
-  assert(p2T, "03-plan-b-30day.json missing p2Thresholds");
-  const wave = isRecord(p2T.wave20SyncReconcile) ? p2T.wave20SyncReconcile : null;
-  assert(wave, "03-plan-b-30day.json missing wave20SyncReconcile");
-  assert.equal(Number(wave.rowsPerWave), 20, "wave20SyncReconcile.rowsPerWave must be 20");
-  const wavesRun = Number(wave.wavesRun);
-  assert(Number.isSafeInteger(wavesRun) && wavesRun >= 10, `wave20SyncReconcile.wavesRun must be >= 10, got ${String(wave.wavesRun)}`);
-  const rawSamples = Array.isArray(wave.samplesMs) ? wave.samplesMs.map(Number) : [];
-  assert(rawSamples.length >= 10 && rawSamples.every((n) => Number.isFinite(n) && n > 0), "wave20SyncReconcile.samplesMs must contain >= 10 positive numbers");
-  assert.equal(rawSamples.length, wavesRun, `wave20SyncReconcile.samplesMs length (${rawSamples.length}) != wavesRun (${wavesRun})`);
-  assert.equal(wavesRun * 20, Number(wave.ordersCommitted), `wave20SyncReconcile ordersCommitted (${String(wave.ordersCommitted)}) != wavesRun*20 (${wavesRun * 20})`);
-  const recomputedP95 = percentile([...rawSamples].sort((a, b) => a - b), 95);
-  assert(recomputedP95 > 0 && recomputedP95 <= 5000, `wave20SyncReconcile P95 ${recomputedP95}ms exceeds 5000ms threshold`);
-  assert(Math.abs(recomputedP95 - Number(wave.p95Ms)) <= 0.1, `wave20SyncReconcile reported p95Ms (${String(wave.p95Ms)}) != recomputed (${recomputedP95})`);
-
-  const spike = isRecord(p2T.livestreamSpike5Min) ? p2T.livestreamSpike5Min : null;
-  assert(spike, "03-plan-b-30day.json missing livestreamSpike5Min");
-  assert(Number(spike.spikeOrders) >= 30, "livestreamSpike5Min.spikeOrders must be >= 30");
-  assert(Number(spike.windowSpanMs) > 0 && Number(spike.windowSpanMs) <= 300_000, "livestreamSpike5Min.windowSpanMs must be <= 300000ms");
-  assert.equal(Number(spike.droppedOrders), 0, "livestreamSpike5Min.droppedOrders must be 0");
-  assert.equal(Number(spike.duplicateOrders), 0, "livestreamSpike5Min.duplicateOrders must be 0");
-
-  const drain = isRecord(p2T.backlog100Drain) ? p2T.backlog100Drain : null;
-  assert(drain, "03-plan-b-30day.json missing backlog100Drain");
-  assert.equal(Number(drain.backlogOrders), 100, "backlog100Drain.backlogOrders must be 100");
-  assert(Number(drain.drainWallMs) > 0 && Number(drain.drainWallMs) <= 60_000, `backlog100Drain.drainWallMs ${String(drain.drainWallMs)}ms exceeds 60000ms threshold`);
-  assert.equal(Number(drain.promotedToWaitingOrBeyond), 100, "backlog100Drain.promotedToWaitingOrBeyond must be 100");
-  assert.equal(Number(drain.remainingQueued), 0, "backlog100Drain.remainingQueued must be 0");
-  assert.equal(Number(drain.deadLetterCount), 0, "backlog100Drain.deadLetterCount must be 0");
-
-  const ooo = isRecord(p2T.outOfOrderReplay) ? p2T.outOfOrderReplay : null;
-  assert(ooo, "03-plan-b-30day.json missing outOfOrderReplay");
-  const probesCount = Number(ooo.probesCount);
-  assert(Number.isSafeInteger(probesCount) && probesCount >= 6, "outOfOrderReplay.probesCount must be >= 6");
-  assert.equal(Number(ooo.wrongStateCount), 0, `outOfOrderReplay.wrongStateCount must be 0, got ${String(ooo.wrongStateCount)}`);
-  const oooProbes = Array.isArray(ooo.probes) ? ooo.probes : [];
-  assert.equal(oooProbes.length, probesCount, `outOfOrderReplay.probes length (${oooProbes.length}) != probesCount (${probesCount})`);
-  assert(
-    oooProbes.every((p) => isRecord(p) && typeof p.name === "string" && p.name.length > 0 && p.ok === true),
-    "outOfOrderReplay.probes must all have non-empty name and ok===true",
-  );
+  const { totalDouyinOrders } = assertPlanB30DayReportAndDb({
+    planB,
+    planBDbPath: reqFiles.planBDb,
+    expectedRunId: typeof summary.runId === "string" ? summary.runId : "",
+    expectedGitHead: typeof summary.gitHead === "string" ? summary.gitHead : "",
+    calcPercentile: percentile,
+  });
 
   const wal = readJsonObject(reqFiles.walJson);
   assert.equal(wal.sigkillSignal, "SIGKILL", "04-wal-crash-recovery.json sigkillSignal must be SIGKILL");
