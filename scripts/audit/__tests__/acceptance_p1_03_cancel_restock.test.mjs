@@ -44,7 +44,7 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
           _id: "accrue_yarn:pkg_c",
           eventType: "yarn_accrue_ship",
           bizId: "pkg_c",
-          createdAt: baseMs + 1000,
+          createdAt: pickedUpMs,
           lines: [
             { accountCode: "EXP_MATERIAL_COST", debitFen: 400, creditFen: 0 },
             { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 400, subAccountId: "usr_c" },
@@ -148,9 +148,14 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
             { _id: "pkg_p", orderIds: ["ord_p"], externalOrderIds: [extPre], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "cancelled_made", aftersaleState: "resolved", assignedWeaverId: "usr_p" },
             { _id: "pkg_i", orderIds: ["ord_i"], externalOrderIds: [extPost], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "cancelled_made", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF103RET20260001", assignedWeaverId: "usr_i" },
           ],
+          reviewers: [
+            { _id: "revacc_rev_01", username: "rev_01", status: "active" },
+          ],
           photoReviews: specs.map((s) => ({
             _id: s.rev,
             targetId: s.pkg,
+            scene: "shipment_qc",
+            duplicateFlag: false,
             weaverId: s.w,
             status: "approved",
             verdict: s.key === "control" ? "exquisite" : "pass",
@@ -240,7 +245,7 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
           assignedWeaverId: s.w,
           status: "ready_to_ship",
         })),
-        shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "pickup_scheduled", shippingCostFen: 350 })),
+        shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "pickup_scheduled", shippingCostFen: 350 })),
         refunds: [],
         weaverStock: [],
         ledgerEntries: specs.map((s) => ({
@@ -268,9 +273,9 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
           { _id: "pkg_p", orderIds: ["ord_p"], externalOrderIds: [extPre], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_p", status: "cancelled_made", aftersaleState: "resolved" },
         ],
         shipments: [
-          { _id: "ship_pkg_i", packageId: "pkg_i", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
-          { _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
-          { _id: "ship_pkg_p", packageId: "pkg_p", status: "cancelled", shippingCostFen: 0 },
+          { _id: "ship_pkg_i", packageId: "pkg_i", trackingNo: "YD203", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_c", packageId: "pkg_c", trackingNo: "YD201", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_p", packageId: "pkg_p", trackingNo: "YD202", status: "cancelled", shippingCostFen: 0 },
         ],
         tickets: [{ _id: `tkt_dy_postship_ref_${extPost}`, relatedId: "pkg_i", status: "open" }],
         refunds: [],
@@ -302,9 +307,9 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
           { _id: "pkg_i", orderIds: ["ord_i"], externalOrderIds: [extPost], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], assignedWeaverId: "usr_i", status: "cancelled_made", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF103RET20260001" },
         ],
         shipments: [
-          { _id: "ship_pkg_c", packageId: "pkg_c", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
-          { _id: "ship_pkg_p", packageId: "pkg_p", status: "cancelled", shippingCostFen: 0 },
-          { _id: "ship_pkg_i", packageId: "pkg_i", status: "cancelled", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_c", packageId: "pkg_c", trackingNo: "YD201", status: "in_transit", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
+          { _id: "ship_pkg_p", packageId: "pkg_p", trackingNo: "YD202", status: "cancelled", shippingCostFen: 0 },
+          { _id: "ship_pkg_i", packageId: "pkg_i", trackingNo: "YD203", status: "cancelled", pickedUpAt: pickedUpMs, shippingCostFen: 350 },
         ],
         refunds: [
           { _id: "ref_pkg_i", orderId: "ord_i", packageId: "pkg_i", channel: "douyin_online", amountFen: 5800, trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded", createdAt: aftersaleReqMs + 30_000 },
@@ -475,6 +480,16 @@ test("P1-03-cancel-restock dedicated validator accepts valid 3-order bundle and 
       ["control reviewDecisions.verdict mutated to reject while photoReview stays approved (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").verdict = "reject"; } }, /reviewDecision\.verdict|verdict/],
       ["preCancel reviewDecisions.verdict mutated to invalid value (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_p").verdict = "unknown"; } }, /reviewDecision\.verdict|verdict/],
       ["control reviewDecisions.reviewerId mutated to self weaver usr_c (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").reviewerId = "usr_c"; } }, /reviewerId/],
+      ["self-review via reviewers.boundUserId=usr_c (#390 interrogate)", { db: (db) => { db.collections.reviewers[0].boundUserId = "usr_c"; } }, /boundUserId/],
+      ["self-review via photoReview.claimedBy=usr_i (#390 interrogate)", { db: (db) => { db.collections.photoReviews[2].claimedBy = "usr_i"; } }, /claimedBy/],
+      ["step08 intermediate archived_skip / reject photoReview tampering (#390 interrogate)", { s08: (s) => { s.collections.photoReviews = specs.map((sp) => ({ _id: sp.rev, targetId: sp.pkg, scene: "shipment_qc", duplicateFlag: false, weaverId: sp.w, status: sp.key === "control" ? "archived_skip" : "approved", verdict: "pass", finalDecisionBy: "revacc_rev_01" })); } }, /step08 control: expected approved/],
+      ["cross-snapshot D+7 backdating via final ship pickedUpAt mismatch (#390 interrogate)", { db: (db) => { db.collections.shipments[0].pickedUpAt = baseMs + 1000; } }, /ship\.pickedUpAt diverged/],
+      ["step10 non-canonical pre-D+7 craft accrual line & wallet balance (#390 interrogate)", { s10: (s) => { s.collections.ledgerEntries.push({ _id: "accrue_early:pkg_c", eventType: "custom", bizId: "ord_c", lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] }); } }, /step10: expected 0 craft accrual/],
+      ["restocked preCancel clawed back via clawedBackByPkg (#390 interrogate)", { db: (db) => { db.collections.weaverStock[0].clawedBackByPkg = { pkg_p: 1 }; } }, /unexpectedly clawed back/],
+      ["step08 non-branch seed weaver stock growth without sourcePkgId (#390 interrogate)", { s08: (s) => { s.collections.weaverStock.push({ _id: "stock_usr_w_live_01_TZ-SASA-01", weaverId: "usr_w_live_01", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, items: [{ sourceType: "cancelled_order", createdAt: baseMs + 4000 }] }); } }, /non-branch stock usr_w_live_01::TZ-SASA-01 grew/],
+      ["duplicate in_transit shipment decoy on restocked pkg_p (#390 interrogate)", { db: (db) => { db.collections.shipments.push({ _id: "ship_pkg_p_decoy", packageId: "pkg_p", trackingNo: "YD202", status: "in_transit" }); } }, /duplicate shipment docs/],
+      ["rogue 1-fen in_transit_intercept refund doc in step10 (#390 interrogate)", { s10: (s) => { s.collections.refunds.push({ _id: "ref_rogue", orderId: "ord_rogue", packageId: "pkg_rogue", channel: "douyin_online", amountFen: 1, trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", status: "succeeded", createdAt: aftersaleReqMs + 31_000 }); } }, /expected 1 total in_transit_intercept refund/],
+      ["step10 refund createdAt omitted while final backdated (#390 interrogate)", { s10: (s) => { delete s.collections.refunds[0].createdAt; } }, /refund\.createdAt must be a positive safe-integer/],
     ];
 
     for (const [label, mut, pattern] of mutations) {

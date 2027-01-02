@@ -54,9 +54,14 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
           { _id: `douyin_online:${extRet}`, orderId: "ord_r", packageId: "pkg_r", indexPurpose: "fulfillment" },
           { _id: `douyin_online:${extResale}`, orderId: "ord_r", packageId: "pkg_r", indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: "ref_ord_r_1" },
         ],
+        reviewers: [
+          { _id: "revacc_rev_01", username: "rev_01", status: "active" },
+        ],
         photoReviews: specs.map((s) => ({
           _id: s.rev,
           targetId: s.pkg,
+          scene: "shipment_qc",
+          duplicateFlag: false,
           weaverId: s.w,
           status: "approved",
           verdict: s.key === "control" ? "exquisite" : "pass",
@@ -236,7 +241,10 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       collections: {
         config: [{ _id: "analyticsSnapshot", value: { excessStock: { weaverExcessQty: 0, returnStationQty: 1, totalQty: 1 } } }],
         orders: [{ _id: "ord_r", skuCode: "TZ-SASA-01", qty: 1, status: "refunded", totalPaidFen: 5800 }],
-        orderPackages: [{ _id: "pkg_r", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "returned", assignedWeaverId: "usr_r", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001" }],
+        orderPackages: [
+          { _id: "pkg_r", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "小萨萨", qty: 1 }], status: "returned", assignedWeaverId: "usr_r", aftersaleState: "resolved", aftersaleReturnTrackingNo: "SF104RET20260001" },
+          { _id: "pkg_c", status: "settled_ready", assignedWeaverId: "usr_c", signedAt: signMs, settleEligibleAt: signMs + 7 * 86_400_000 },
+        ],
         refunds: [{
           _id: "ref_ord_r_1", orderId: "ord_r", packageId: "pkg_r", channel: "douyin_online", trigger: "buyer_return_7d",
           weaverCraftPolicy: "keep_paid", status: "succeeded", amountFen: 5800, returnStationStatus: "received_at_station",
@@ -245,6 +253,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
         weaverStock: [],
         weaverAccounts: [{ _id: "wa_r", userId: "usr_r", payableBalanceFen: 1400, yarnPoolBalanceFen: 400, prepaidYarnBalanceFen: 0 }],
         ledgerEntries: [
+          { _id: "accrue:pkg_c", eventType: "pkg_accrue", bizId: "pkg_c", createdAt: d7Ms, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] },
           { _id: "accrue_yarn:pkg_r", eventType: "yarn_accrue_ship", bizId: "pkg_r", lines: [{ accountCode: "EXP_MATERIAL_COST", debitFen: 400, creditFen: 0 }, { accountCode: "LIAB_YARN_POOL", debitFen: 0, creditFen: 400, subAccountId: "usr_r" }] },
           { _id: "ship_fee:pkg_r", eventType: "ship_fee", bizId: "pkg_r", lines: [{ accountCode: "EXP_SHIPPING_PLATFORM", debitFen: 350, creditFen: 0 }, { accountCode: "ASSET_DOUYIN_AR", debitFen: 0, creditFen: 350 }] },
           { _id: "ret_adv:pkg_r", eventType: "return_advance", bizId: "pkg_r", payeeId: "usr_r", createdAt: stationMs, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 1400, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 1400, subAccountId: "usr_r" }] },
@@ -430,6 +439,18 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ["returnResaleBranch reviewDecisions.verdict mutated to reject while photoReview stays approved (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_r").verdict = "reject"; } }, /reviewDecision\.verdict|verdict/],
       ["control reviewDecisions.verdict mutated to invalid string (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_c").verdict = "bogus"; } }, /reviewDecision\.verdict|verdict/],
       ["returnResaleBranch reviewDecisions.reviewerId mutated to self weaver usr_r (#390)", { db: (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_r").reviewerId = "usr_r"; } }, /reviewerId/],
+      ["self-review via reviewers.boundUserId=usr_c (#390 interrogate)", { db: (db) => { db.collections.reviewers[0].boundUserId = "usr_c"; } }, /boundUserId/],
+      ["self-review via photoReview.claimedBy=usr_r (#390 interrogate)", { db: (db) => { db.collections.photoReviews[1].claimedBy = "usr_r"; } }, /claimedBy/],
+      ["step08 control accrue:pkg_c tampered to pre-D+7 (#390 interrogate)", { s08: (s) => { s.collections.ledgerEntries.find((e) => e._id === "accrue:pkg_c").createdAt = signMs - 1000; } }, /step08: control accrue entry diverged/],
+      ["step06 pre-sign craft accrual via alt _id & EXP_CRAFT_COST line (#390 interrogate)", { s06: (s) => { s.collections.ledgerEntries = [{ _id: "early:pkg_c", eventType: "other", bizId: "pkg_c", createdAt: pickedUpMs + 1000, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] }]; } }, /step06: expected 0 craft accrual/],
+      ["step07 decoy pre-D+7 accrue:pkg_c:early alongside real accrue:pkg_c (#390 interrogate)", { s07: (s) => { s.collections.ledgerEntries.push({ _id: "accrue:pkg_c:early", eventType: "pkg_accrue", bizId: "pkg_c", createdAt: signMs - 1000, lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: "usr_c" }] }); } }, /step07: control must have exactly 1 craft accrual/],
+      ["decoy second settlementPolicy config doc (#390 interrogate)", { db: (db) => { db.collections.config.push({ _id: "settlementPolicy", value: { douyinReturnAdvanceBp: 5000 } }, { _id: "settlementPolicy", value: { douyinReturnAdvanceBp: 9000 } }); } }, /expected <= 1 settlementPolicy/],
+      ["decoy refund doc on control order in final (#390 interrogate)", { db: (db) => { db.collections.refunds.push({ _id: "ref_ctrl_fake", orderId: "ord_c", packageId: "pkg_c", status: "succeeded", amountFen: 5800 }); } }, /control branch must have 0 refund/],
+      ["decoy duplicate settlementBatch sharing batchId (#390 interrogate)", { db: (db) => { db.collections.settlementBatches.push({ _id: batchId, status: "voided", totalAmountFen: 1, items: [] }); } }, /Expected exactly 1 settlement batch/],
+      ["ret_adv & refund.createdAt backdated before step07 D+7 freeze (#390 interrogate)", { s08: (s) => { s.collections.refunds[0].createdAt = aftersaleReqMs; s.collections.ledgerEntries.find((e) => e._id === "ret_adv:pkg_r").createdAt = aftersaleReqMs; }, db: (db) => { db.collections.refunds[0].createdAt = aftersaleReqMs; db.collections.ledgerEntries.find((e) => e._id === "ret_adv:pkg_r").createdAt = aftersaleReqMs; } }, /must be >= step07 D\+7/],
+      ["step08 refund prematurely carries resoldAt (#390 interrogate)", { s08: (s) => { s.collections.refunds[0].resoldAt = resaleMs; } }, /refund\.resoldAt must be undefined before resale/],
+      ["string batch.paidAt & payout.createdAt bypassing numeric timestamp check (#390 interrogate)", { db: (db) => { db.collections.settlementBatches[0].paidAt = String(batchPaidAt); db.collections.settlementBatches[0].items[1].paidAt = String(batchPaidAt); db.collections.settlementBatches[0].items[2].paidAt = String(batchPaidAt); db.collections.ledgerEntries.find((e) => e._id === `payout:${batchId}:usr_c`).createdAt = String(batchPaidAt); db.collections.ledgerEntries.find((e) => e._id === `payout:${batchId}:usr_r`).createdAt = String(batchPaidAt); } }, /positive safe-integer epoch timestamp/],
+      ["control final order skuCode tampered to TZ-PAPA-01 (#390 interrogate)", { db: (db) => { db.collections.orders[0].skuCode = "TZ-PAPA-01"; } }, /control final: order\.skuCode mismatch/],
     ];
 
     for (const [label, mut, pattern] of mutations) {
