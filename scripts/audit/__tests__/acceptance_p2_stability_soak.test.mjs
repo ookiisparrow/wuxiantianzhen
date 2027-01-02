@@ -419,6 +419,11 @@ function buildSyntheticP2Bundle(runDir) {
     postRestartQueueStatus: "queued",
     postRestartRequiresReconcileBeforeRetry: true,
     postReconcileQueueStatus: "succeeded",
+    queueSnapshots: {
+      preCrash: { id: "tsk_wal_01", kind: "dispatch", status: "running" },
+      postRestart: { id: "tsk_wal_01", kind: "dispatch", status: "queued", requiresReconcileBeforeRetry: true, reconcileBeforeDispatch: true },
+      postReconcile: { id: "tsk_wal_01", kind: "dispatch", status: "succeeded", requiresReconcileBeforeRetry: false },
+    },
     walStatusAtCrash: "pending_waybill_upload",
     pendingWalBeforeRecovery: 1,
     patrolCyclesToConverge: 1,
@@ -2154,6 +2159,45 @@ test("BP16-18 (#382): validator enforces persistent queue timeline, distinct bra
     for (const [label, mutator] of branchCollisionCases) {
       const { summary } = mkBranchOverride(mutator);
       assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary }), /distinct|unique|duplicate/i, `BP16-18 branch collision "${label}" was not rejected`);
+    }
+
+    const interrogateBp18Cases = [
+      ["preCrashQueueStatus=queued impossible on loadFromDisk", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, preCrashQueueStatus: "queued" }) }, /preCrashQueueStatus/i],
+      ["queueSnapshots missing", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, queueSnapshots: undefined }) }, /queueSnapshots/i],
+      ["twinSubmittedPostsFinal mismatch", { "04-wal-crash-recovery.json": JSON.stringify({ ...b.walJson, twinSubmittedPostsFinal: 99 }) }, /twinSubmittedPostsFinal/i],
+      ["payout swapped subAccountId", { "db-snapshot-final.json": cloneLedger((c) => {
+        const p1 = c.ledgerEntries.find((e) => e._id === "payout:batch_20270116:usr_1");
+        const p2 = c.ledgerEntries.find((e) => e._id === "payout:batch_20270116:usr_2");
+        p1.lines[0].subAccountId = "usr_2";
+        p2.lines[0].subAccountId = "usr_1";
+      }) }, /subAccountId/i],
+      ["padded settlementBatchId hides extra payout", { "db-snapshot-final.json": cloneLedger((c) => {
+        c.weaverAccounts.push({ _id: "acc_4", userId: "usr_4", yarnPoolBalanceFen: 0, payableBalanceFen: 0, depositFen: 0 });
+        c.ledgerEntries.push(
+          { _id: "accrue:pkg_4", eventType: "craft_accrue", bizId: "pkg_4", createdAt: Date.UTC(2027, 0, 2, 0, 0, 1), lines: [{ accountCode: "EXP_CRAFT_COST", debitFen: 100, creditFen: 0 }, { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 100, subAccountId: "usr_4" }] },
+          { _id: "payout:pad:usr_4", eventType: "payout", bizId: "batch_20270116", settlementBatchId: " batch_20270116 ", payeeId: "usr_4", createdAt: Date.UTC(2027, 0, 2, 0, 0, 2), lines: [{ accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 100, creditFen: 0, subAccountId: "usr_4" }, { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 100 }] },
+        );
+      }) }, /non-canonical/i],
+      ["duplicate settlementBatch id", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches.push({ ...c.settlementBatches[0], status: "exported" }); }) }, /exactly 1 settlementBatch/i],
+      ["extra unpaid settlementBatch touching pkg_1", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches.push({ ...c.settlementBatches[0], _id: "batch_shadow", status: "exported" }); }) }, /extra settlementBatch/i],
+      ["paidBatch items non-object junk", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].items.push(null); }) }, /array of objects/i],
+      ["paidBatch ghost packageId", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].items[0].packageIds.push("pkg_ghost_999"); }) }, /packageIds entry pkg_ghost_999/i],
+      ["paidBatch float paidAt", { "db-snapshot-final.json": cloneLedger((c) => { c.settlementBatches[0].paidAt = 1.5; }) }, /paidAt/i],
+      ["cancelledTrackingNos non-array string", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, cancelledTrackingNos: "YD001" }) }, /cancelledTrackingNos must be an array/i],
+      ["cancelledTrackingNos whitespace padded", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, cancelledTrackingNos: [" YD001 "] }) }, /cancelled/i],
+      ["kuaidi100Bookings uppercase CANCELLED", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, kuaidi100Bookings: [{ trackingNo: " YD002 ", status: "CANCELLED" }] }) }, /kuaidi100Bookings/i],
+      ["kuaidi100Bookings cancelledAt by packageId", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, kuaidi100Bookings: [{ packageId: "pkg_3", cancelledAt: 12345 }] }) }, /kuaidi100Bookings/i],
+      ["submittedOnlinePosts cancelled flag", { "twin-chaos-state-final.json": JSON.stringify({ ...b.twinChaos, submittedOnlinePosts: b.twinChaos.submittedOnlinePosts.map((p, i) => (i === 0 ? { ...p, status: "cancelled" } : p)) }) }, /active booking/i],
+      ["voidedTrackingNos non-array string", { "db-snapshot-final.json": cloneLedger((c) => { c.shipments[0].voidedTrackingNos = "YD001"; }) }, /voidedTrackingNos must be an array/i],
+      ["voidedTrackingNos whitespace padded", { "db-snapshot-final.json": cloneLedger((c) => { c.shipments[0].voidedTrackingNos = [" YD001 "]; }) }, /voided/i],
+      ["branch orderId swapped vs DB", { "db-snapshot-final.json": cloneLedger((c) => {
+        c.orderPackages[0].orderIds = ["ord_2"];
+        c.orderPackages[1].orderIds = ["ord_1"];
+      }) }, /orderId\/externalOrderId mismatch/i],
+    ];
+    for (const [label, overrides, pattern] of interrogateBp18Cases) {
+      const s = b.writeFiles(overrides);
+      assert.throws(() => validateP2StabilitySoakArtifacts({ runDir: tmpDir, summary: s }), pattern, `BP16-18 interrogate "${label}" was not rejected`);
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

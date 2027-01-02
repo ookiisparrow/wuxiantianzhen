@@ -465,7 +465,7 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
     const taskAtCrash = (queueAtCrash.tasks ?? []).find((t) => t.id === walTaskId);
     assert(taskAtCrash && taskAtCrash.kind === "dispatch", `Missing persisted dispatch task ${walTaskId} at crash`);
     const preCrashQueueStatus = String(taskAtCrash.status ?? "");
-    assert(preCrashQueueStatus === "queued" || preCrashQueueStatus === "running", `Unexpected preCrashQueueStatus: ${preCrashQueueStatus}`);
+    assert.equal(preCrashQueueStatus, "running", `Expected preCrashQueueStatus=running at SIGKILL, got ${preCrashQueueStatus}`);
 
     const postCrashTwin = await chaosState();
     assert.equal(postCrashTwin.submittedOnlinePosts.length, 1, "Expected exactly 1 twin online post at crash");
@@ -536,16 +536,25 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
       br.trackingNo = card.trackingNo;
     }
 
+    type LogisticsImportResp = { pickupScheduledUpdated?: number; shippedUpdated?: number; signedUpdated?: number; notFoundIds?: string[]; casConflictIds?: string[] };
+    const assertIdempotentReplay = (res: LogisticsImportResp, label: string) => {
+      assert.equal(res.notFoundIds?.length ?? 0, 0, `${label}: unexpected notFoundIds ${JSON.stringify(res.notFoundIds)}`);
+      assert.equal(res.casConflictIds?.length ?? 0, 0, `${label}: unexpected casConflictIds ${JSON.stringify(res.casConflictIds)}`);
+      assert.equal(res.pickupScheduledUpdated ?? 0, 0, `${label}: duplicate replay mutated pickupScheduledUpdated`);
+      assert.equal(res.shippedUpdated ?? 0, 0, `${label}: duplicate replay mutated shippedUpdated`);
+      assert.equal(res.signedUpdated ?? 0, 0, `${label}: duplicate replay mutated signedUpdated`);
+    };
     const pickupMs = virtualAfter1CycleMs + 60_000;
     const signMs = pickupMs + 3_600_000;
     let duplicateCallbackReplays = 0;
     for (const br of [walBr, dupBr, concBr]) {
-      await cloudInvoke("admin.importDouyinLogistics", {
+      await cloudInvoke<LogisticsImportResp>("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs }],
       });
-      await cloudInvoke("admin.importDouyinLogistics", {
+      const dupPickup = await cloudInvoke<LogisticsImportResp>("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs }],
       });
+      assertIdempotentReplay(dupPickup, `dupPickup:${br.externalOrderId}`);
       duplicateCallbackReplays += 1;
       await cloudInvoke("admin.reconcileDouyinShippingBills", {
         bills: [{ trackingNo: br.trackingNo, totalCostFen: 350, billKey: `BILL_BASE_${br.trackingNo}` }],
@@ -553,12 +562,13 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
     }
     await advanceClock(4_000_000);
     for (const br of [walBr, dupBr, concBr]) {
-      await cloudInvoke("admin.importDouyinLogistics", {
+      await cloudInvoke<LogisticsImportResp>("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs, signedAtMs: signMs }],
       });
-      await cloudInvoke("admin.importDouyinLogistics", {
+      const stalePickup = await cloudInvoke<LogisticsImportResp>("admin.importDouyinLogistics", {
         rows: [{ externalOrderId: br.externalOrderId, trackingNo: br.trackingNo, carrierCode: "yunda", pickedUpAtMs: pickupMs }],
       });
+      assertIdempotentReplay(stalePickup, `stalePickup:${br.externalOrderId}`);
       duplicateCallbackReplays += 1;
     }
     assert(duplicateCallbackReplays >= 6, `Expected >= 6 duplicateCallbackReplays, got ${duplicateCallbackReplays}`);
@@ -599,6 +609,11 @@ export async function runP2WalCrashAndConcurrencyStage(params: {
       postRestartQueueStatus: postRestartTask.status,
       postRestartRequiresReconcileBeforeRetry: postRestartTask.requiresReconcileBeforeRetry === true,
       postReconcileQueueStatus: postReconcileTask.status,
+      queueSnapshots: {
+        preCrash: { id: taskAtCrash.id, kind: taskAtCrash.kind, status: preCrashQueueStatus },
+        postRestart: { id: postRestartTask.id, kind: postRestartTask.kind, status: postRestartTask.status, requiresReconcileBeforeRetry: postRestartTask.requiresReconcileBeforeRetry === true, reconcileBeforeDispatch: postRestartTask.payload.reconcileBeforeDispatch === true },
+        postReconcile: { id: postReconcileTask.id, kind: postReconcileTask.kind, status: postReconcileTask.status, requiresReconcileBeforeRetry: postReconcileTask.requiresReconcileBeforeRetry === true },
+      },
       walStatusAtCrash,
       pendingWalBeforeRecovery: pendingWalAtCrash.length,
       patrolCyclesToConverge: 1,
