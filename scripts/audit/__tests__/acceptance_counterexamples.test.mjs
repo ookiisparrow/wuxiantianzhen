@@ -615,7 +615,7 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
     const extTo = "6926123287248621583";
     const batchId = "batch_20270114";
     const baseMs = 1798720000000;
-    const signMs = baseMs + 3_600_000;
+    const signMs = baseMs + 7_600_000;
     const reconcileMs = signMs + 360_000;
     const batchCreatedAt = baseMs + 14 * 86_400_000;
     const reconciledAt = batchCreatedAt + 60_000;
@@ -685,6 +685,11 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
         ]),
       ];
 
+      const offerAcceptedAt = {
+        pkg_c: baseMs + 10_000,
+        pkg_r: baseMs + 30_000,
+        pkg_t: baseMs + 3_720_000,
+      };
       return {
         collections: {
           orders: specs.map((s) => ({ _id: s.ord, externalOrderId: s.ext, totalPaidFen: 5800, status: "fulfilled" })),
@@ -696,6 +701,7 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
               status: "settled",
               assignedWeaverId: s.w,
               attemptCount: i === 0 ? 1 : 2,
+              acceptedAt: offerAcceptedAt[s.pkg],
               reviewMode: "required",
               signedAt: signMs,
               settleEligibleAt: signMs + 7 * 86_400_000,
@@ -709,9 +715,27 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
             { _id: "pkg_t_1", packageId: "pkg_t", attemptNo: 1, weaverId: "usr_t_orig", status: "timeout", offeredAt: baseMs, expireAt: baseMs + 3_600_000, respondedAt: baseMs + 3_660_000 },
             { _id: "pkg_t_2", packageId: "pkg_t", attemptNo: 2, weaverId: "usr_tb", status: "accepted", offeredAt: baseMs + 3_700_000, expireAt: baseMs + 7_300_000, respondedAt: baseMs + 3_720_000 },
           ],
-          photoReviews: specs.map((s) => ({ _id: s.rev, targetId: s.pkg, status: "approved" })),
+          photoReviews: specs.map((s) => ({
+            _id: s.rev,
+            scene: "shipment_qc",
+            targetId: s.pkg,
+            weaverId: s.w,
+            status: "approved",
+            duplicateFlag: false,
+            verdict: "exquisite",
+            finalDecisionBy: "rev_01",
+            createdAt: offerAcceptedAt[s.pkg] + 60_000,
+            decidedAt: offerAcceptedAt[s.pkg] + 120_000,
+          })),
+          reviewDecisions: specs.map((s) => ({
+            _id: `rdec_${s.rev}_rev_01`,
+            reviewId: s.rev,
+            reviewerId: "rev_01",
+            verdict: "exquisite",
+            createdAt: offerAcceptedAt[s.pkg] + 120_000,
+          })),
           bagStickers: specs.map((s) => ({ _id: `bs_${s.bag}`, code: s.bag, weaverId: s.w, status: "bound", boundPackageId: s.pkg })),
-          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "signed", labelVerifiedAt: baseMs + 900, shippingCostFen: 350 })),
+          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, trackingNo: s.trk, status: "signed", labelVerifiedAt: baseMs + 4_000_000, shippingCostFen: 350 })),
           users: [
             { _id: "usr_w_live_01", weaverNo: "WV-JZH-001", realName: "林织巧", bankCardLast4: "8821", creditScore: 120, completedOrderCount: 0 },
             { _id: "usr_r_orig", weaverNo: "ZJ26502", realName: "织乙", creditScore: 100, completedOrderCount: 0, consecutiveTimeouts: 0 },
@@ -752,16 +776,29 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
       };
     };
 
-    const writeFixture = (dbMut) => {
+    const makeStep10Db = (finalDb) => {
+      const step10 = structuredClone(finalDb);
+      step10.collections.orderPackages = step10.collections.orderPackages.map((p) => {
+        if (specs.some((s) => s.pkg === p._id)) {
+          const next = { ...p, status: "shipped" };
+          delete next.signedAt;
+          delete next.settleEligibleAt;
+          delete next.settledBatchId;
+          return next;
+        }
+        return p;
+      });
+      step10.collections.shipments = step10.collections.shipments.map((sh) => ({ ...sh, status: "in_transit" }));
+      return step10;
+    };
+
+    const writeFixture = (dbMut, step10Mut) => {
       const db = makeBaseDb();
       if (dbMut) dbMut(db);
+      const step10Db = makeStep10Db(db);
+      if (step10Mut) step10Mut(step10Db);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-final.json"), JSON.stringify(db), "utf8");
-      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify({
-        collections: {
-          orderPackages: specs.map((s) => ({ _id: s.pkg, status: "shipped" })),
-          shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "in_transit" })),
-        },
-      }), "utf8");
+      fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify(step10Db), "utf8");
       const csvLines = [
         "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
         `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
@@ -844,7 +881,351 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
     writeFixture((db) => {
       delete db.collections.shipments[0].labelVerifiedAt;
     });
-    assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }), /labelVerifiedAt must be positive timestamp/);
+    assert.throws(() => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }), /labelVerifiedAt must be a positive safe-integer epoch timestamp/);
+
+    writeFixture((db) => {
+      const offT1 = db.collections.dispatchOffers.find((o) => o._id === "pkg_t_1");
+      const offT2 = db.collections.dispatchOffers.find((o) => o._id === "pkg_t_2");
+      const pkgT = db.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (offT1 && offT2 && pkgT) {
+        offT2.offeredAt = offT1.offeredAt + 60_000;
+        offT2.expireAt = offT2.offeredAt + 3_600_000;
+        offT2.respondedAt = offT2.offeredAt + 1_000;
+        pkgT.acceptedAt = offT2.respondedAt;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: offer2\.offeredAt must be >= offer1\.respondedAt/,
+    );
+
+    writeFixture((db) => {
+      const offR1 = db.collections.dispatchOffers.find((o) => o._id === "pkg_r_1");
+      const offR2 = db.collections.dispatchOffers.find((o) => o._id === "pkg_r_2");
+      if (offR1 && offR2) {
+        offR2.offeredAt = offR1.respondedAt - 1_000;
+        offR2.expireAt = offR2.offeredAt + 3_600_000;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /rejectBranch: offer2\.offeredAt must be >= offer1\.respondedAt/,
+    );
+
+    writeFixture((db) => {
+      const offR1 = db.collections.dispatchOffers.find((o) => o._id === "pkg_r_1");
+      if (offR1) {
+        offR1.respondedAt = offR1.expireAt + 1_000;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /rejectBranch: offer1\.respondedAt/,
+    );
+
+    writeFixture((db) => {
+      const offT2 = db.collections.dispatchOffers.find((o) => o._id === "pkg_t_2");
+      const pkgT = db.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (offT2 && pkgT) {
+        offT2.respondedAt = offT2.expireAt + 1_000;
+        pkgT.acceptedAt = offT2.respondedAt;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: offer2\.respondedAt/,
+    );
+
+    writeFixture((db) => {
+      const offR2 = db.collections.dispatchOffers.find((o) => o._id === "pkg_r_2");
+      const pkgR = db.collections.orderPackages.find((p) => p._id === "pkg_r");
+      if (offR2 && pkgR) {
+        offR2.respondedAt = offR2.expireAt + 1_000;
+        pkgR.acceptedAt = offR2.respondedAt;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /rejectBranch: offer2\.respondedAt/,
+    );
+
+    for (const [label, offId, pkgId] of [
+      ["timeoutBranch", "pkg_t_2", "pkg_t"],
+      ["rejectBranch", "pkg_r_2", "pkg_r"],
+    ]) {
+      writeFixture((db) => {
+        const off = db.collections.dispatchOffers.find((o) => o._id === offId);
+        const pkg = db.collections.orderPackages.find((p) => p._id === pkgId);
+        if (off && pkg) {
+          off.respondedAt = off.offeredAt - 1_000;
+          pkg.acceptedAt = off.respondedAt;
+        }
+      });
+      assert.throws(
+        () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+        new RegExp(`${label}: offer2\\.respondedAt`),
+      );
+    }
+
+    writeFixture((db) => {
+      const offC1 = db.collections.dispatchOffers.find((o) => o._id === "pkg_c_1");
+      const pkgC = db.collections.orderPackages.find((p) => p._id === "pkg_c");
+      if (offC1 && pkgC) {
+        offC1.respondedAt = offC1.expireAt + 1_000;
+        pkgC.acceptedAt = offC1.respondedAt;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /control: offer1\.respondedAt/,
+    );
+
+    for (const [label, pkgId] of [
+      ["timeoutBranch", "pkg_t"],
+      ["rejectBranch", "pkg_r"],
+      ["control", "pkg_c"],
+    ]) {
+      writeFixture((db) => {
+        const pkg = db.collections.orderPackages.find((p) => p._id === pkgId);
+        if (pkg) pkg.acceptedAt = Number(pkg.acceptedAt) + 500;
+      });
+      assert.throws(
+        () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+        new RegExp(`${label}: package\\.acceptedAt`),
+      );
+
+      writeFixture((db) => {
+        const pkg = db.collections.orderPackages.find((p) => p._id === pkgId);
+        if (pkg) delete pkg.acceptedAt;
+      });
+      assert.throws(
+        () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+        new RegExp(`${label}: package\\.acceptedAt`),
+      );
+    }
+
+    for (const [label, revId, wrongWeaverId] of [
+      ["timeoutBranch", "rev_t", "usr_t_orig"],
+      ["rejectBranch", "rev_r", "usr_r_orig"],
+      ["control", "rev_c", "usr_r_orig"],
+    ]) {
+      writeFixture((db) => {
+        const rev = db.collections.photoReviews.find((r) => r._id === revId);
+        if (rev) rev.weaverId = wrongWeaverId;
+      });
+      assert.throws(
+        () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+        new RegExp(`${label}: photoReview\\.weaverId`),
+      );
+
+      writeFixture((db) => {
+        const rev = db.collections.photoReviews.find((r) => r._id === revId);
+        if (rev) delete rev.weaverId;
+      });
+      assert.throws(
+        () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+        new RegExp(`${label}: photoReview\\.weaverId`),
+      );
+    }
+
+    writeFixture(undefined, (step10) => {
+      const pkgT = step10.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (pkgT) delete pkgT.acceptedAt;
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /step10:timeoutBranch: package\.acceptedAt/,
+    );
+
+    writeFixture(undefined, (step10) => {
+      const offT2 = step10.collections.dispatchOffers.find((o) => o._id === "pkg_t_2");
+      const pkgT = step10.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (offT2 && pkgT) {
+        offT2.offeredAt = baseMs + 60_000;
+        offT2.expireAt = offT2.offeredAt + 3_600_000;
+        offT2.respondedAt = offT2.offeredAt + 1_000;
+        pkgT.acceptedAt = offT2.respondedAt;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /step10:timeoutBranch: offer2\.offeredAt must be >= offer1\.respondedAt/,
+    );
+
+    writeFixture(undefined, (step10) => {
+      const revT = step10.collections.photoReviews.find((r) => r._id === "rev_t");
+      if (revT) revT.weaverId = "usr_t_orig";
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /step10:timeoutBranch: photoReview\.weaverId/,
+    );
+
+    writeFixture(undefined, (step10) => {
+      const pkgT = step10.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (pkgT) pkgT.assignedWeaverId = "usr_t_orig";
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /step10:timeoutBranch: package\.assignedWeaverId/,
+    );
+
+    writeFixture((db) => {
+      const holdLog = db.collections.auditLog.find((e) => e.action === "holdPackage");
+      if (holdLog) holdLog.createdAt = baseMs - 10_000;
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: auditLog causal order invalid/,
+    );
+
+    writeFixture((db) => {
+      const reassignLog = db.collections.auditLog.find((e) => e.action === "reassignManualHold");
+      if (reassignLog) reassignLog.createdAt = "not-a-timestamp";
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /reassignManualHold\[0\]\.createdAt must be a positive safe-integer epoch timestamp/,
+    );
+
+    writeFixture((db) => {
+      const revT = db.collections.photoReviews.find((r) => r._id === "rev_t");
+      if (revT) revT.createdAt = baseMs + 10_000;
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: photoReview\.createdAt/,
+    );
+
+    writeFixture((db) => {
+      const revT = db.collections.photoReviews.find((r) => r._id === "rev_t");
+      if (revT) revT.decidedAt = Number(revT.createdAt) - 1_000;
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: photoReview\.decidedAt/,
+    );
+
+    writeFixture((db) => {
+      const shipT = db.collections.shipments.find((s) => s.packageId === "pkg_t");
+      if (shipT) shipT.labelVerifiedAt = baseMs + 1_000;
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: shipment\.labelVerifiedAt/,
+    );
+
+    writeFixture((db) => {
+      const offR2 = db.collections.dispatchOffers.find((o) => o._id === "pkg_r_2");
+      const pkgR = db.collections.orderPackages.find((p) => p._id === "pkg_r");
+      if (offR2 && pkgR) {
+        offR2.expireAt = offR2.offeredAt + 86_400_000;
+        offR2.respondedAt = offR2.offeredAt + 7_200_000;
+        pkgR.acceptedAt = offR2.respondedAt;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /rejectBranch: offer2 window must be 60m/,
+    );
+
+    writeFixture((db) => {
+      const offC1 = db.collections.dispatchOffers.find((o) => o._id === "pkg_c_1");
+      const pkgC = db.collections.orderPackages.find((p) => p._id === "pkg_c");
+      if (offC1 && pkgC) {
+        offC1.offeredAt = 1.1;
+        offC1.expireAt = 1.1 + 3_600_000;
+        offC1.respondedAt = 1.5;
+        pkgC.acceptedAt = 1.5;
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /control: offer1\.offeredAt must be a positive safe-integer epoch timestamp/,
+    );
+
+    writeFixture((db) => {
+      const realPkgT = db.collections.orderPackages.find((p) => p._id === "pkg_t");
+      if (realPkgT) {
+        const decoy = { _id: "pkg_t", assignedWeaverId: "usr_tb", reviewMode: "required", attemptCount: 2, acceptedAt: realPkgT.acceptedAt };
+        realPkgT.attemptCount = 1;
+        delete realPkgT.acceptedAt;
+        db.collections.orderPackages.unshift(decoy);
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: expected 1 orderPackage for pkg_t, got 2/,
+    );
+
+    writeFixture((db) => {
+      const revT = db.collections.photoReviews.find((r) => r._id === "rev_t");
+      if (revT) revT.scene = "funnel_portfolio";
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: photoReview\.scene must be shipment_qc/,
+    );
+
+    writeFixture((db) => {
+      const revR = db.collections.photoReviews.find((r) => r._id === "rev_r");
+      const decR = db.collections.reviewDecisions.find((d) => d.reviewId === "rev_r");
+      if (revR && decR) {
+        revR.finalDecisionBy = "usr_ra";
+        decR.reviewerId = "usr_ra";
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /rejectBranch: photoReview\.finalDecisionBy/,
+    );
+
+    writeFixture((db) => {
+      const revT = db.collections.photoReviews.find((r) => r._id === "rev_t");
+      const decT = db.collections.reviewDecisions.find((d) => d.reviewId === "rev_t");
+      if (revT && decT) {
+        revT.finalDecisionBy = "usr_t_orig";
+        decT.reviewerId = "usr_t_orig";
+      }
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /timeoutBranch: photoReview\.finalDecisionBy/,
+    );
+
+    writeFixture((db) => {
+      db.collections.reviewDecisions = db.collections.reviewDecisions.filter((d) => d.reviewId !== "rev_c");
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /control: expected 1 reviewDecision for rev_c, got 0/,
+    );
+
+    writeFixture((db) => {
+      db.collections.dispatchOffers.push({
+        _id: "pkg_seed_1",
+        packageId: "pkg_seed",
+        attemptNo: 1,
+        weaverId: "usr_t_orig",
+        status: "accepted",
+        offeredAt: baseMs,
+        expireAt: baseMs + 3_600_000,
+        respondedAt: baseMs + 10_000,
+      });
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /original weaver usr_t_orig must have exactly 1 dispatchOffer, got 2/,
+    );
+
+    writeFixture((db) => {
+      const origUser = db.collections.users.find((u) => u._id === "usr_r_orig");
+      if (origUser) origUser.completedOrderCount = 1;
+    });
+    assert.throws(
+      () => validateP1ReassignArtifacts({ runDir: tmpRun, summary: baseSummary }),
+      /original weaver usr_r_orig completedOrderCount must be 0/,
+    );
 
     const extraCardLeak = scanTextForPiiLeaks(`{"card":"${ADDITIONAL_TEST_CARDS[0]}"}`, "extra.json", [extCtrl]);
     assert.ok(extraCardLeak.some((l) => l.kind === "known_card"));
