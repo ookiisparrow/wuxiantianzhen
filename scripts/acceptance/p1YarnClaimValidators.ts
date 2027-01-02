@@ -160,6 +160,7 @@ function assertLedgerLines(
   expectedLines: ReadonlyArray<readonly [string, number, number, string | undefined]>,
   label: string,
 ): Record<string, unknown> {
+  assert(Array.isArray(entries) && entries.every(isRecord), `${label}: ledger entries must be an array of objects`);
   const matches = entries.filter((e) => e._id === id);
   assert.equal(matches.length, 1, `${label}: expected 1 ledger entry ${id}, got ${matches.length}`);
   const entry = matches[0]!;

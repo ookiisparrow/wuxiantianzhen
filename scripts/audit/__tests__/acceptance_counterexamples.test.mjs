@@ -1413,6 +1413,18 @@ test("bank payout CSV validators enforce exact single UTF-8 BOM before parseCsvT
   assert.throws(() => assertExactSingleUtf8Bom("\uFEFF", "bank-bom-only"), /empty/);
   assert.throws(() => assertExactSingleUtf8Bom(Buffer.from([0xef, 0xbb, 0xbf]), "bank-bom-only-buf"), /empty/);
   assert.throws(() => assertExactSingleUtf8Bom(Buffer.from([0xef, 0xbb, 0xbf, 0x80, 0x80]), "bank-bad-utf8"), /not valid UTF-8/);
+  assert.throws(() => assertExactSingleUtf8Bom(`\uFEFF \uFEFF${noBomText}`, "bank-bom-after-space"), /extra UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(`\uFEFF\r\n\uFEFF${noBomText}`, "bank-bom-after-crlf"), /extra UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(`\uFEFF${noBomText.replace("\r\n", "\r\n\uFEFF")}`, "bank-data-row-bom"), /extra UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(`\uFEFFa,b\r\n1,\uD800`, "bank-lone-surrogate"), /lone UTF-16 surrogate/);
+  const detachedBacking = new ArrayBuffer(16);
+  const detachedView = new Uint8Array(detachedBacking);
+  detachedView.set([0xef, 0xbb, 0xbf, 0x61, 0x2c, 0x62]);
+  detachedBacking.transfer();
+  assert.throws(
+    () => assertExactSingleUtf8Bom(detachedView, "bank-detached-u8"),
+    (err) => err instanceof assert.AssertionError && /detached/.test(err.message),
+  );
 
   assert.doesNotThrow(() => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs()));
   assert.throws(
@@ -1434,6 +1446,20 @@ test("bank payout CSV validators enforce exact single UTF-8 BOM before parseCsvT
   assert.throws(
     () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ excelSafeCsvContent: doubleBomExcelSafe })),
     /double UTF-8 BOM/,
+  );
+  const tabLeakedStd = `\uFEFF${excelSafeBody}`;
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ rawCsvBuf: Buffer.from(tabLeakedStd, "utf8"), redownloadCsvContent: tabLeakedStd })),
+    /without tab prefix/,
+  );
+  const dirtyExcelSafeNonCard = validExcelSafe.replace("\r\n", "\r\n\t");
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ excelSafeCsvContent: dirtyExcelSafeNonCard })),
+    /differs from standard CSV/,
+  );
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ excelSafeCsvContent: `\uFEFF${noBomText.split("\r\n")[0]}\r\n"unclosed,${fixture.seedCardNo}` })),
+    (err) => err instanceof assert.AssertionError && /未闭合/.test(err.message),
   );
 
   const validReceipts = [
@@ -1475,6 +1501,17 @@ test("bank payout CSV validators enforce exact single UTF-8 BOM before parseCsvT
         expectedBatchId: fixture.batchId,
       }),
     /double UTF-8 BOM/,
+  );
+  assert.throws(
+    () =>
+      financeValidators.reconcileBankReturnReceipt({
+        rawCsvBuf: Buffer.from(tabLeakedStd, "utf8"),
+        batchDoc: fixture.batchExported,
+        receipts: validReceipts,
+        expectedCardsByWeaverId: fixture.expectedCardsByWeaverId,
+        expectedBatchId: fixture.batchId,
+      }),
+    /BANK_RECEIPT_CSV_CARD_NOT_UNMASKED/,
   );
 
   const redactedNoBom = fixture.redactedCsvText.replace(/^\uFEFF/, "");
@@ -1546,6 +1583,18 @@ test("bank payout CSV validators enforce exact single UTF-8 BOM before parseCsvT
       }),
     /double UTF-8 BOM/,
   );
+  const redactedBadHeader = `\uFEFFbad,header,cols,here\r\n${fixture.redactedCsvText.slice(1).split("\r\n").slice(1).join("\r\n")}`;
+  assert.throws(
+    () =>
+      financeValidators.assertRedactedBankReturnReceiptMatchesBatch({
+        bankReceiptDoc: validBankReceiptDoc,
+        redactedCsvText: redactedBadHeader,
+        batchDoc: fixture.batchFinal,
+        snap: fixture.snapFinal,
+        expectedBatchId: fixture.batchId,
+      }),
+    /Unexpected redacted CSV header/,
+  );
 
   const assertLedgerPair = financeValidators.assertLedgerPair;
   assert.equal(typeof assertLedgerPair, "function", "financeValidators must export assertLedgerPair");
@@ -1578,6 +1627,29 @@ test("bank payout CSV validators enforce exact single UTF-8 BOM before parseCsvT
   assert.throws(
     () => assertLedgerPair(entries, "missing_entry", "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, undefined, undefined, "unit"),
     /expected 1 ledger entry/,
+  );
+  const unlinkedEntry = [{
+    _id: "accrue:pkg_unlinked",
+    lines: [
+      { accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 },
+      { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800 },
+    ],
+  }];
+  assert.throws(
+    () => assertLedgerPair(unlinkedEntry, "accrue:pkg_unlinked", "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, "usr_w1"),
+    /invalid or missing subSide/,
+  );
+  assert.throws(
+    () => assertLedgerPair(unlinkedEntry, "accrue:pkg_unlinked", "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, "usr_w1", "CR"),
+    /invalid or missing subSide/,
+  );
+  assert.throws(
+    () => assertLedgerPair([null, ...entries], `accrue:${fixture.pkgId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, fixture.targetWeaverId, "cr"),
+    (err) => err instanceof assert.AssertionError && /array of objects/.test(err.message),
+  );
+  assert.throws(
+    () => assertLedgerPair(["junk", ...entries], `accrue:${fixture.pkgId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, fixture.targetWeaverId, "cr"),
+    (err) => err instanceof assert.AssertionError && /array of objects/.test(err.message),
   );
 
   assert.deepEqual(parseCsvText("a,b\r\n1,2")[0], ["a", "b"]);
