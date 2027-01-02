@@ -885,3 +885,101 @@ test("BP10-02: decodeJwtSubject decodes UTF-8 subjects via TextDecoder and rejec
     "",
   );
 });
+
+test("BP16-04 (#379): mp-weaver submit reject screen unifies two-photo retake copy and deduplicates tag-only reject reasons", async () => {
+  const submitTs = fs.readFileSync(path.join(ROOT, "packages/mp-weaver/pages/submit/index.ts"), "utf8");
+  const submitWxml = fs.readFileSync(path.join(ROOT, "packages/mp-weaver/pages/submit/index.wxml"), "utf8");
+  for (const [rel, src] of [["packages/mp-weaver/pages/submit/index.ts", submitTs], ["packages/mp-weaver/pages/submit/index.wxml", submitWxml]] as const) {
+    assert.equal(src.includes("其他照片不用重拍"), false, `${rel} must not contain contradictory copy "其他照片不用重拍"`);
+    assert.equal(src.includes("重拍侧面这一张"), false, `${rel} must not contain contradictory copy "重拍侧面这一张"`);
+  }
+  const rejectedBlockMatch = submitWxml.match(/wx:elif="\{\{photoState === 'rejected'\}\}">([\s\S]*?)<\/block>/);
+  assert.ok(rejectedBlockMatch, "submit/index.wxml must render photoState === 'rejected' block");
+  assert.equal(rejectedBlockMatch[1]!.includes("frontOnScaleCard"), false, "rejected retake block must not vary by cached frontOnScaleCard");
+  assert.match(rejectedBlockMatch[1]!, /bindtap="onRetakeSide">重新拍摄正侧照片<\/button>/);
+
+  const EXPECTED_NEUTRAL_HINT = "请按上方提示调整后，重新拍正面和侧面两张新照片";
+  assert.equal(submitTs.includes(EXPECTED_NEUTRAL_HINT), true, "submit/index.ts must provide unified two-photo retake guidance");
+
+  const makeRejectRuntime = (rejectPartTags: string[] | undefined, rejectReason: string | undefined) => createMockMpRuntime({
+    callFunction: async ({ action }) => action === "weaver.dashboard"
+      ? {
+          ok: true,
+          data: {
+            user: { _id: "usr_w_379", weaverNo: "ZJ26379", funnelStage: "approved", acceptingOrders: true, shippingMode: "auto_pickup" },
+            packages: [{
+              _id: "pkg_379_1",
+              channel: "douyin_online",
+              status: "making",
+              queueSeq: 1,
+              reviewMode: "required",
+              itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "天真宝宝·sasa", qty: 1, craftFeeFen: 2800 }],
+              ...(rejectPartTags ? { latestRejectPartTags: rejectPartTags } : {}),
+              ...(rejectReason !== undefined ? { latestRejectReason: rejectReason } : {}),
+            }],
+          },
+        }
+      : { ok: true, data: {} },
+  });
+
+  const rtCached = makeRejectRuntime(["五官歪斜", "瘪塌露棉"], "五官歪斜、瘪塌露棉");
+  const subCached = await rtCached.loadW("submit", {
+    packageId: "pkg_379_1",
+    step: "photo_wait",
+    photoState: "waiting",
+    frontOnScaleCard: "cloud://old-front.jpg",
+    sidePlumpness: "cloud://old-side.jpg",
+    frontImageHash: "hash_old_f",
+    sideImageHash: "hash_old_s",
+  });
+  await subCached.hydrateContext({ useCache: false });
+  assert.deepEqual(
+    [subCached.data.photoState, subCached.data.rejectHeadline, subCached.data.rejectPartTagsText, subCached.data.rejectReasonText],
+    ["rejected", "照片需要调整重拍", "五官歪斜、瘪塌露棉", EXPECTED_NEUTRAL_HINT],
+  );
+  assert.equal(subCached.data.rejectReasonText.includes("五官歪斜"), false);
+  assert.equal(subCached.data.rejectReasonText.includes("瘪塌露棉"), false);
+  subCached.onRetakeSide();
+  assert.deepEqual(
+    [subCached.data.step, subCached.data.frontOnScaleCard, subCached.data.sidePlumpness, subCached.data.frontImageHash, subCached.data.sideImageHash],
+    ["front", "", "", "", ""],
+  );
+  subCached.onNextFromFront();
+  assert.match(subCached.data.inlineError, /正面/);
+  await subCached._submitPackage("work");
+  assert.match(subCached.data.inlineError, /正面与侧面/);
+  subCached.onUnload();
+
+  for (const tagOnlyReason of ["需调整部位：五官歪斜，瘪塌露棉。", "瘪塌露棉 / 五官歪斜", ""]) {
+    const rtPrefixed = makeRejectRuntime(["五官歪斜", "瘪塌露棉"], tagOnlyReason);
+    const subPrefixed = await rtPrefixed.loadW("submit", { packageId: "pkg_379_1", step: "photo_wait", photoState: "waiting" });
+    await subPrefixed.hydrateContext({ useCache: false });
+    assert.deepEqual(
+      [subPrefixed.data.photoState, subPrefixed.data.rejectPartTagsText, subPrefixed.data.rejectReasonText],
+      ["rejected", "五官歪斜、瘪塌露棉", EXPECTED_NEUTRAL_HINT],
+    );
+    subPrefixed.onRetakeSide();
+    assert.deepEqual([subPrefixed.data.step, subPrefixed.data.frontOnScaleCard, subPrefixed.data.sidePlumpness], ["front", "", ""]);
+    subPrefixed.onUnload();
+  }
+
+  for (const customNote of ["左耳比右耳高一圈，请重新缝齐", "需调整部位：五官歪斜；左耳比右耳高一圈"]) {
+    const rtCustom = makeRejectRuntime(["五官歪斜"], customNote);
+    const subCustom = await rtCustom.loadW("submit", { packageId: "pkg_379_1", step: "photo_wait", photoState: "waiting" });
+    await subCustom.hydrateContext({ useCache: false });
+    assert.deepEqual(
+      [subCustom.data.photoState, subCustom.data.rejectHeadline, subCustom.data.rejectPartTagsText, subCustom.data.rejectReasonText],
+      ["rejected", "照片需要调整重拍", "五官歪斜", customNote],
+    );
+    subCustom.onUnload();
+  }
+
+  const rtFreeOnly = makeRejectRuntime([], "光线偏暗看不清针脚，请到窗边重拍");
+  const subFreeOnly = await rtFreeOnly.loadW("submit", { packageId: "pkg_379_1", step: "photo_wait", photoState: "waiting" });
+  await subFreeOnly.hydrateContext({ useCache: false });
+  assert.deepEqual(
+    [subFreeOnly.data.photoState, subFreeOnly.data.rejectPartTagsText, subFreeOnly.data.rejectReasonText],
+    ["rejected", "", "光线偏暗看不清针脚，请到窗边重拍"],
+  );
+  subFreeOnly.onUnload();
+});

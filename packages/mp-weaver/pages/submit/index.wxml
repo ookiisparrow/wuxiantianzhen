@@ -30,7 +30,7 @@
     </view>
     <block wx:if="{{step === 'front'}}">
       <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}"><text class="t-sm flex-1-w">{{aftersaleNoticeText}}</text></view>
-      <view class="strip-bar strip-warn mb-16" wx:elif="{{hasRejectHint}}"><text class="t-sm flex-1-w">{{rejectHeadline}} · {{rejectReasonText}}</text></view>
+      <view class="strip-bar strip-warn mb-16" wx:elif="{{hasRejectHint}}"><text class="t-sm flex-1-w">{{rejectPartTagsText ? ('需要调整：' + rejectPartTagsText) : rejectHeadline}} · {{rejectReasonText}}</text></view>
       <text class="v10-h1">{{usePaperFallback ? '正面放白纸尺子拍' : '正面放纸卡片拍一张'}}</text>
       <text class="v10-lead mb-16">{{usePaperFallback ? '白纸写编号 ' + weaverShortCode + '，旁边放把尺子一起拍' : '平放在纸卡片上，正上方拍清'}}</text>
       <template is="guidePair" data="{{prefix: 'front'}}" />
@@ -64,7 +64,7 @@
       <view class="row-between"><text class="v10-h1">{{rejectHeadline}}</text><text class="badge-pill bad">{{rejectPartTagsText ? ('部位：' + rejectPartTagsText) : '请调整重拍'}}</text></view>
       <text class="v10-lead mb-16">{{rejectReasonText}}</text>
       <template is="guidePair" data="{{prefix: 'side'}}" />
-      <button class="v10-cta danger-cta mt-auto" bindtap="onRetakeSide">{{frontOnScaleCard ? '重拍侧面这一张' : '重新拍摄正侧照片'}}</button>
+      <button class="v10-cta danger-cta mt-auto" bindtap="onRetakeSide">重新拍摄正侧照片</button>
     </block>
     <block wx:else>
       <view class="center-col gap-20 flex-1 center-block">
