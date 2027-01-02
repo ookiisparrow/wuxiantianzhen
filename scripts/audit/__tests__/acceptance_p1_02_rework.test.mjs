@@ -100,14 +100,20 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
               settledBatchId: batchId,
             })),
           ],
+          reviewers: [
+            { _id: "revacc_rev_01", username: "rev_01", displayName: "盲审员01", status: "active" },
+          ],
           photoReviews: [
             {
               _id: "rev_ctrl_1",
+              scene: "shipment_qc",
               targetId: "pkg_c",
+              weaverId: "usr_c",
               status: "approved",
               duplicateFlag: false,
               verdict: "exquisite",
               finalDecisionBy: "revacc_rev_01",
+              photoSlots: { frontOnScaleCard: "cloud://c/f1.png", sidePlumpness: "cloud://c/s1.png" },
               photoFileIds: ["cloud://c/f1.png", "cloud://c/s1.png"],
               imageHashes: ["h_ctrl_f", "h_ctrl_s"],
               createdAt: baseMs + 100,
@@ -115,13 +121,16 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
             },
             {
               _id: "rev_rew_1",
+              scene: "shipment_qc",
               targetId: "pkg_r",
+              weaverId: "usr_r",
               status: "rejected",
               duplicateFlag: false,
               verdict: "reject",
               rejectPartTags: ["五官歪斜", "瘪塌露棉"],
               rejectReason: "五官歪斜、瘪塌露棉",
               finalDecisionBy: "revacc_rev_01",
+              photoSlots: { frontOnScaleCard: "cloud://r/f1.png", sidePlumpness: "cloud://r/s1.png" },
               photoFileIds: ["cloud://r/f1.png", "cloud://r/s1.png"],
               imageHashes: ["h_rew1_f", "h_rew1_s"],
               createdAt: baseMs + 110,
@@ -129,11 +138,14 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
             },
             {
               _id: "rev_rew_2",
+              scene: "shipment_qc",
               targetId: "pkg_r",
+              weaverId: "usr_r",
               status: "approved",
               duplicateFlag: false,
               verdict: "pass",
               finalDecisionBy: "revacc_rev_01",
+              photoSlots: { frontOnScaleCard: "cloud://r/f2.png", sidePlumpness: "cloud://r/s2.png" },
               photoFileIds: ["cloud://r/f2.png", "cloud://r/s2.png"],
               imageHashes: ["h_rew2_f", "h_rew2_s"],
               createdAt: baseMs + 310,
@@ -141,12 +153,15 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
             },
             {
               _id: "rev_dup_1",
+              scene: "shipment_qc",
               targetId: "pkg_d",
+              weaverId: "usr_d",
               status: "rejected",
               duplicateFlag: true,
               rejectPartTags: ["重拍照片"],
               rejectReason: "照片模糊或角度不全，请补拍清晰正面+侧面成品照",
               finalDecisionBy: "usr_admin_p102",
+              photoSlots: { frontOnScaleCard: "cloud://d/f1.png", sidePlumpness: "cloud://d/s1.png" },
               photoFileIds: ["cloud://d/f1.png", "cloud://d/s1.png"],
               imageHashes: ["h_ctrl_f", "h_dup1_s"],
               createdAt: baseMs + 120,
@@ -154,11 +169,14 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
             },
             {
               _id: "rev_dup_2",
+              scene: "shipment_qc",
               targetId: "pkg_d",
+              weaverId: "usr_d",
               status: "approved",
               duplicateFlag: false,
               verdict: "exquisite",
               finalDecisionBy: "revacc_rev_01",
+              photoSlots: { frontOnScaleCard: "cloud://d/f2.png", sidePlumpness: "cloud://d/s2.png" },
               photoFileIds: ["cloud://d/f2.png", "cloud://d/s2.png"],
               imageHashes: ["h_dup2_f", "h_dup2_s"],
               createdAt: baseMs + 320,
@@ -197,11 +215,49 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
           }],
           ledgerEntries,
           auditLog: [
-            { _id: "aud_1", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 3 单", createdAt: reconcileMs },
+            { _id: "aud_arb_dup_1", actorUserId: "usr_admin_p102", action: "arbitratePhotoReview", targetId: "rev_dup_1", summary: "10秒仲裁审照单 rev_dup_1 -> rejected", createdAt: baseMs + 220 },
+            { _id: "aud_1", actorUserId: "usr_admin_p102", action: "importDouyinLogistics", summary: "实揽发货 0 单，签收 3 单", createdAt: reconcileMs },
           ],
         },
       };
     };
+
+    const makeBaseStep09 = (finalDb) => {
+      const step09 = structuredClone(finalDb);
+      step09.collections.settlementBatches = [];
+      step09.collections.ledgerEntries = step09.collections.ledgerEntries.filter((e) => e.eventType !== "payout");
+      step09.collections.orderPackages = step09.collections.orderPackages.map((p) => {
+        if (specs.some((s) => s.pkg === p._id)) {
+          const next = { ...p, status: "settled_ready" };
+          delete next.settledBatchId;
+          return next;
+        }
+        return p;
+      });
+      step09.collections.weaverAccounts = step09.collections.weaverAccounts.map((a) =>
+        specs.some((s) => s.w === a.userId) ? { ...a, payableBalanceFen: 2800 } : a,
+      );
+      return step09;
+    };
+
+    const makeBaseTwinChaos = () => ({
+      submittedOnlinePosts: specs.map((s, idx) => ({
+        ts: baseMs + 800 + idx * 10,
+        carrierCode: "yunda",
+        addressUserName: s.name,
+        orderIds: [s.ext],
+        trackingNos: [s.trk],
+      })),
+      cancelledTrackingNos: [],
+      auditLog: specs.map((s, idx) => ({
+        ts: baseMs + 800 + idx * 10,
+        method: "POST",
+        pathname: "/api/order/create_online_send_track_nos_and_deliver_goods",
+        query: "",
+        status: 200,
+        note: `booked=${s.trk}`,
+      })),
+    });
 
     const makeBaseSummary = () => ({
       ok: true,
@@ -223,25 +279,36 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
       consoleProbesVerified: ["[P102_PROBE_1]", "[P102_PROBE_2]"],
     });
 
-    const writeFixture = (dbMut, step06Mut) => {
+    const writeFixture = (dbMut, step06Mut, extra = {}) => {
       const db = makeBaseDb();
       if (dbMut) dbMut(db);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-final.json"), JSON.stringify(db), "utf8");
       const step06 = {
         collections: {
-          photoReviews: db.collections.photoReviews,
-          tickets: db.collections.tickets,
+          photoReviews: structuredClone(db.collections.photoReviews),
+          tickets: structuredClone(db.collections.tickets),
           orderPackages: specs.map((s) => ({ _id: s.pkg, status: "ready_to_ship" })),
         },
       };
       if (step06Mut) step06Mut(step06);
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step06-post-ship-todos.json"), JSON.stringify(step06), "utf8");
+      const step09Path = path.join(tmpRun, "db-snapshot-step09-d7-accrued.json");
+      if (extra.omitStep09) {
+        fs.rmSync(step09Path, { force: true });
+      } else {
+        const step09 = makeBaseStep09(db);
+        if (extra.step09Mut) extra.step09Mut(step09);
+        fs.writeFileSync(step09Path, JSON.stringify(step09), "utf8");
+      }
       fs.writeFileSync(path.join(tmpRun, "db-snapshot-step10-unsign-control.json"), JSON.stringify({
         collections: {
           orderPackages: specs.map((s) => ({ _id: s.pkg, status: "shipped" })),
           shipments: specs.map((s) => ({ _id: `ship_${s.pkg}`, packageId: s.pkg, status: "in_transit" })),
         },
       }), "utf8");
+      const twinChaos = makeBaseTwinChaos();
+      if (extra.twinMut) extra.twinMut(twinChaos);
+      fs.writeFileSync(path.join(tmpRun, "twin-chaos-state-final.json"), JSON.stringify(twinChaos), "utf8");
       const csvLines = [
         "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
         `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
@@ -281,27 +348,44 @@ test("P1-02-rework dedicated validator accepts valid 3-order bundle and rejects 
     assert.equal(okRes.financialSummary.craftFeeFen, 8400);
     assert.equal(okRes.financialSummary.settledPaidFen, 8400);
     assert.equal(okRes.financialSummary.ledgerTotalDebitFen, okRes.financialSummary.ledgerTotalCreditFen);
+    assert.ok(okRes.checksPassed.includes("p1_02_step09_d7_accrual_verified"), "Expected dedicated Step 9 proof check in checksPassed");
+    assert.ok(okRes.checksPassed.includes("p1_02_twin_unique_online_bookings"), "Expected Twin unique online booking proof check in checksPassed");
 
     const mutations = [
-      ["rework rev1 missing rejectPartTags", (db) => { db.collections.photoReviews[1].rejectPartTags = []; }, undefined, undefined, /rejectPartTags/],
-      ["rework rev2 reused rev1 imageHash", (db) => { db.collections.photoReviews[2].imageHashes = ["h_rew1_f", "h_rew2_s"]; }, undefined, undefined, /disjoint/],
-      ["duplicate rev1 duplicateFlag false", (db) => { db.collections.photoReviews[3].duplicateFlag = false; }, undefined, undefined, /duplicateFlag === true/],
-      ["duplicate rev1 has blind reviewDecision", (db) => { db.collections.reviewDecisions.push({ _id: "dec_bad", reviewId: "rev_dup_1", reviewerId: "revacc_rev_01", verdict: "reject" }); }, undefined, undefined, /0 blind reviewDecisions/],
-      ["duplicate rev1 decider is blind reviewer", (db) => { db.collections.photoReviews[3].finalDecisionBy = "revacc_rev_01"; }, undefined, undefined, /admin operator/],
-      ["duplicate alert ticket still open", (db) => { db.collections.tickets[0].status = "open"; }, undefined, undefined, /must be resolved/],
-      ["step06 snapshot has stale open QC ticket", undefined, (s6) => { s6.collections.tickets = [{ _id: "tkt_qc_sla_extra", status: "open" }]; }, undefined, /0 open\/in_progress QC tickets/],
-      ["duplicate rev1 hashes never collided", (db) => { db.collections.photoReviews[3].imageHashes = ["h_unique_a", "h_unique_b"]; }, undefined, undefined, /collide/],
-      ["emptyRejectArbitrationCode not VALIDATION_ERROR", undefined, undefined, (s) => { s.duplicateChecks.emptyRejectArbitrationCode = "OK"; }, /VALIDATION_ERROR/],
-      ["modalAudit only 1 call instead of 2", undefined, undefined, (s) => { s.modalAudit = { isMocked: false, callCount: 1, confirmCount: 1, cancelCount: 0, titles: ["退出审核"] }; }, /Expected 2 real wx\.showModal/],
-      ["adminOverviewOpenQcTicketsCount non-zero", undefined, undefined, (s) => { s.todoClearanceChecks.adminOverviewOpenQcTicketsCount = 1; }, /adminOverviewOpenQcTicketsCount must be 0/],
-      ["dup rev2 decision verdict mutated to reject (#360)", (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_dup_2").verdict = "reject"; }, undefined, undefined, /verdict must be pass or exquisite/],
-      ["rework rev2 finalDecisionBy mutated to admin (#360)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_rew_2").finalDecisionBy = "usr_admin_local"; }, undefined, undefined, /rev2 expected blind reviewer revacc_rev_01/],
-      ["dup rev2 reuses rework rev2 imageHashes (#360)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_2").imageHashes = ["h_rew2_f", "h_rew2_s"]; }, undefined, undefined, /disjoint/],
-      ["returned seed package marked settled (#360)", (db) => { db.collections.orderPackages[0].status = "settled"; db.collections.orderPackages[0].settledBatchId = batchId; }, undefined, undefined, /must stay settled_ready/],
+      ["rework rev1 missing rejectPartTags", (db) => { db.collections.photoReviews[1].rejectPartTags = []; }, undefined, undefined, undefined, /rejectPartTags/],
+      ["rework rev2 reused rev1 imageHash", (db) => { db.collections.photoReviews[2].imageHashes = ["h_rew1_f", "h_rew2_s"]; }, undefined, undefined, undefined, /disjoint/],
+      ["duplicate rev1 duplicateFlag false", (db) => { db.collections.photoReviews[3].duplicateFlag = false; }, undefined, undefined, undefined, /duplicateFlag === true/],
+      ["duplicate rev1 has blind reviewDecision", (db) => { db.collections.reviewDecisions.push({ _id: "dec_bad", reviewId: "rev_dup_1", reviewerId: "revacc_rev_01", verdict: "reject" }); }, undefined, undefined, undefined, /0 blind reviewDecisions/],
+      ["duplicate rev1 decider is blind reviewer", (db) => { db.collections.photoReviews[3].finalDecisionBy = "revacc_rev_01"; }, undefined, undefined, undefined, /admin operator/],
+      ["duplicate alert ticket still open", (db) => { db.collections.tickets[0].status = "open"; }, undefined, undefined, undefined, /must be resolved/],
+      ["step06 snapshot has stale open QC ticket", undefined, (s6) => { s6.collections.tickets = [{ _id: "tkt_qc_sla_extra", status: "open" }]; }, undefined, undefined, /0 open\/in_progress QC tickets/],
+      ["duplicate rev1 hashes never collided", (db) => { db.collections.photoReviews[3].imageHashes = ["h_unique_a", "h_unique_b"]; }, undefined, undefined, undefined, /cross-package/i],
+      ["emptyRejectArbitrationCode not VALIDATION_ERROR", undefined, undefined, (s) => { s.duplicateChecks.emptyRejectArbitrationCode = "OK"; }, undefined, /VALIDATION_ERROR/],
+      ["modalAudit only 1 call instead of 2", undefined, undefined, (s) => { s.modalAudit = { isMocked: false, callCount: 1, confirmCount: 1, cancelCount: 0, titles: ["退出审核"] }; }, undefined, /Expected 2 real wx\.showModal/],
+      ["adminOverviewOpenQcTicketsCount non-zero", undefined, undefined, (s) => { s.todoClearanceChecks.adminOverviewOpenQcTicketsCount = 1; }, undefined, /adminOverviewOpenQcTicketsCount must be 0/],
+      ["dup rev2 decision verdict mutated to reject (#360)", (db) => { db.collections.reviewDecisions.find((d) => d.reviewId === "rev_dup_2").verdict = "reject"; }, undefined, undefined, undefined, /verdict must be pass or exquisite/],
+      ["rework rev2 finalDecisionBy mutated to admin (#360)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_rew_2").finalDecisionBy = "usr_admin_local"; }, undefined, undefined, undefined, /rev2 expected blind reviewer revacc_rev_01/],
+      ["dup rev2 reuses rework rev2 imageHashes (#360)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_2").imageHashes = ["h_rew2_f", "h_rew2_s"]; }, undefined, undefined, undefined, /disjoint/],
+      ["returned seed package marked settled (#360)", (db) => { db.collections.orderPackages[0].status = "settled"; db.collections.orderPackages[0].settledBatchId = batchId; }, undefined, undefined, undefined, /must stay settled_ready/],
+      ["dup rev1 intra-submission self-duplicate masquerading as cross-order duplicate (#389)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_1").imageHashes = ["h_dup1_s", "h_dup1_s"]; }, undefined, undefined, undefined, /distinct|cross-package/i],
+      ["dup rev1 missing arbitratePhotoReview audit log (#389)", (db) => { db.collections.auditLog = db.collections.auditLog.filter((a) => a.action !== "arbitratePhotoReview"); }, undefined, undefined, undefined, /arbitratePhotoReview/],
+      ["dup rev1 finalDecisionBy set to system_pkg_cancelled (#389)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_1").finalDecisionBy = "system_pkg_cancelled"; }, undefined, undefined, undefined, /admin operator|system_/i],
+      ["dup rev1 finalDecisionBy set to branch fulfillWeaverId (#389)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_1").finalDecisionBy = "usr_d"; }, undefined, undefined, undefined, /admin operator|weaver|actorUserId/i],
+      ["dup rev1 finalDecisionBy mismatches arbitratePhotoReview actorUserId (#389)", (db) => { db.collections.auditLog.find((a) => a.action === "arbitratePhotoReview").actorUserId = "usr_admin_other"; }, undefined, undefined, undefined, /actorUserId|arbitratePhotoReview/],
+      ["rework rev2 photoSlots reverted to rev1 old photos while photoFileIds/imageHashes are fresh (#389)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_rew_2").photoSlots = { frontOnScaleCard: "cloud://r/f1.png", sidePlumpness: "cloud://r/s1.png" }; }, undefined, undefined, undefined, /photoSlots/],
+      ["dup rev2 photoSlots reverted to rev1 old photos while photoFileIds/imageHashes are fresh (#389)", (db) => { db.collections.photoReviews.find((r) => r._id === "rev_dup_2").photoSlots = { frontOnScaleCard: "cloud://d/f1.png", sidePlumpness: "cloud://d/s1.png" }; }, undefined, undefined, undefined, /photoSlots/],
+      ["rework rev1 & rev2 weaverId pointed to control weaver (#389)", (db) => { for (const id of ["rev_rew_1", "rev_rew_2"]) db.collections.photoReviews.find((r) => r._id === id).weaverId = "usr_c"; }, undefined, undefined, undefined, /weaverId/],
+      ["dup rev1 & rev2 weaverId pointed to control weaver (#389)", (db) => { for (const id of ["rev_dup_1", "rev_dup_2"]) db.collections.photoReviews.find((r) => r._id === id).weaverId = "usr_c"; }, undefined, undefined, undefined, /weaverId/],
+      ["step09 only tkt_qc_dup_ reopened while step06 and final stay resolved (#389)", undefined, undefined, undefined, { step09Mut: (s9) => { s9.collections.tickets[0].status = "open"; } }, /tkt_qc_dup_|open\/in_progress QC tickets|resolved/],
+      ["missing db-snapshot-step09-d7-accrued.json must fail without soft skip (#389)", undefined, undefined, undefined, { omitStep09: true }, /db-snapshot-step09-d7-accrued\.json/],
+      ["twin submittedOnlinePosts adds uncancelled duplicate booking for control order (#389)", undefined, undefined, undefined, { twinMut: (tw) => { tw.submittedOnlinePosts.push({ ts: baseMs + 950, carrierCode: "yunda", addressUserName: "织甲", orderIds: [extCtrl], trackingNos: ["YD999"] }); } }, /submittedOnlinePosts/],
+      ["step09 rework accrue_craft balanced at 1 fen instead of 2800 while account & final stay 2800 (#389)", undefined, undefined, undefined, { step09Mut: (s9) => { const e = s9.collections.ledgerEntries.find((x) => x._id === "accrue:pkg_r"); e.lines[0].debitFen = 1; e.lines[1].creditFen = 1; } }, /ledger lines mismatch on accrue:pkg_r|2800/],
+      ["control accrue_craft createdAt earlier than signMs / D+7 in step09 and final (#389)", (db) => { db.collections.ledgerEntries.find((x) => x._id === "accrue:pkg_c").createdAt = signMs - 1000; }, undefined, undefined, undefined, /settleEligibleAt|D\+7|createdAt/],
+      ["step09 only control accrue_craft createdAt earlier than D+7 (#389)", undefined, undefined, undefined, { step09Mut: (s9) => { s9.collections.ledgerEntries.find((x) => x._id === "accrue:pkg_c").createdAt = signMs - 1000; } }, /settleEligibleAt|D\+7|createdAt/],
     ];
 
-    for (const [label, dbMut, s6Mut, sumMut, pattern] of mutations) {
-      writeFixture(dbMut, s6Mut);
+    for (const [label, dbMut, s6Mut, sumMut, extra, pattern] of mutations) {
+      writeFixture(dbMut, s6Mut, extra);
       const sum = makeBaseSummary();
       if (sumMut) sumMut(sum);
       assert.throws(() => validateP1ReworkArtifacts({ runDir: tmpRun, summary: sum }), pattern, `Expected mutation "${label}" to fail`);
