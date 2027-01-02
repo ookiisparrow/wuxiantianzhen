@@ -2543,6 +2543,126 @@ test("P0 12-step verifyRunArtifacts rejects all 7 domain blind spots (#387)", as
       });
       await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /returnedPayeeRetainedFen|returnedRetainedFen/);
     });
+
+    await t.test("adversarial: blind QC decoy reviewer, empty reviewers, and bound claimedBy are rejected", async () => {
+      writeMutatedBundle(({ snapStep9, snapStep10, snapFinal }) => {
+        for (const s of [snapStep9, snapStep10, snapFinal]) {
+          s.collections.reviewers = [
+            { _id: "revacc_decoy", username: reviewerId, status: "disabled" },
+            { _id: reviewerId, username: "rev_01", status: "active", boundUserId: weaverId },
+          ];
+        }
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /self-review.*boundUserId/);
+
+      writeMutatedBundle(({ snapStep9, snapStep10, snapFinal }) => {
+        for (const s of [snapStep9, snapStep10, snapFinal]) s.collections.reviewers = [];
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /active reviewer account/);
+
+      writeMutatedBundle(({ snapStep9, snapStep10, snapFinal }) => {
+        for (const s of [snapStep9, snapStep10, snapFinal]) {
+          s.collections.reviewers.push({ _id: "revacc_self_claimer", username: "self_claimer", status: "active", boundUserId: weaverId });
+          s.collections.photoReviews[0].claimedBy = "revacc_self_claimer";
+        }
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /claimedBy reviewer/);
+    });
+
+    await t.test("adversarial: Step 9/10 pkg_accrue smuggling, premature state, and string balance coercion are rejected", async () => {
+      writeMutatedBundle(({ snapStep9 }) => {
+        snapStep9.collections.ledgerEntries.push({
+          _id: `pkg_accrue_early:${pkgId}`,
+          eventType: "pkg_accrue",
+          bizId: pkgId,
+          createdAt: pickedUpAt + 2000,
+          lines: [
+            { accountCode: "EXP_CRAFT_COST", debitFen: 2800, creditFen: 0 },
+            { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 0, creditFen: 2800, subAccountId: weaverId },
+          ],
+        });
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /step09: expected 0 craft accrual/);
+
+      writeMutatedBundle(({ snapStep9 }) => {
+        snapStep9.collections.orders[0].status = "fulfilled";
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /step09: expected order\.status=paid/);
+
+      writeMutatedBundle(({ snapStep9 }) => {
+        snapStep9.collections.weaverAccounts[0].yarnPoolBalanceFen = "400";
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /step09: weaverAccount\.yarnPoolBalanceFen/);
+
+      writeMutatedBundle(({ snapStep10 }) => {
+        snapStep10.collections.weaverAccounts[0].payableBalanceFen = 2800;
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /step10: weaverAccount\.payableBalanceFen/);
+    });
+
+    await t.test("adversarial: batch exported before D+7 accrual, extra paid payee, or second batch is rejected", async () => {
+      writeMutatedBundle((state) => {
+        const earlyBatchId = "batch_20270102";
+        const earlyCreatedAt = Date.UTC(2027, 0, 2, 2, 0, 0);
+        state.snapFinal.collections.settlementBatches[0]._id = earlyBatchId;
+        state.snapFinal.collections.settlementBatches[0].createdAt = earlyCreatedAt;
+        state.snapFinal.collections.orderPackages[0].settledBatchId = earlyBatchId;
+        const pay = state.snapFinal.collections.ledgerEntries.find((e) => e.eventType === "payout");
+        if (pay) {
+          pay._id = `payout:${earlyBatchId}:${weaverId}`;
+          pay.bizId = earlyBatchId;
+          pay.settlementBatchId = earlyBatchId;
+        }
+        state.bankReceipt.batchId = earlyBatchId;
+        state.bankReceipt.batchCreatedAtUtcMs = earlyCreatedAt;
+        state.bankReceipt.reconciledAtUtcMs = earlyCreatedAt + 60_000;
+        state.bankCsv = state.bankCsv.replaceAll(batchId, earlyBatchId);
+        state.summary.chain.settlementBatchId = earlyBatchId;
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /settlementBatch\.createdAt/);
+
+      writeMutatedBundle(({ snapFinal }) => {
+        snapFinal.collections.settlementBatches.push({
+          _id: `${batchId}_rogue`,
+          status: "paid",
+          payeeCount: 1,
+          totalAmountFen: 1234,
+          createdAt: batchCreatedAt,
+          paidAt: batchPaidAt,
+          items: [{ weaverId: "usr_rogue", weaverNo: "ZJ999", realName: "越权", amountFen: 1234, packageIds: ["pkg_rogue"], status: "failed" }],
+        });
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /expected exactly 1 settlementBatch/);
+
+      writeMutatedBundle((state) => {
+        state.snapFinal.collections.settlementBatches[0].items[0].status = "paid";
+        state.snapFinal.collections.settlementBatches[0].items[0].paidAt = batchPaidAt;
+        state.snapFinal.collections.weaverAccounts[1].payableBalanceFen = 0;
+        state.snapFinal.collections.ledgerEntries.push({
+          _id: `payout:${batchId}:${seedWeaverId}`,
+          eventType: "payout",
+          bizId: batchId,
+          settlementBatchId: batchId,
+          payeeId: seedWeaverId,
+          createdAt: batchPaidAt,
+          lines: [
+            { accountCode: "LIAB_WEAVER_PAYABLE", debitFen: 6000, creditFen: 0, subAccountId: seedWeaverId },
+            { accountCode: "ASSET_BANK_CASH", debitFen: 0, creditFen: 6000 },
+          ],
+        });
+        state.bankReceipt.receipts[0] = {
+          weaverId: seedWeaverId,
+          payeeName: "林织巧",
+          cardNoOrMask: "621483******8821",
+          amountFen: 6000,
+          status: "SUCCESS",
+          bankTxnNo: "CMB202701140002",
+        };
+        delete state.summary.chain.returnedPayeeWeaverId;
+        delete state.summary.chain.returnedPayeeRetainedFen;
+      });
+      await assert.rejects(() => verifyRunArtifacts({ scenarioId: "P0-single-order", runDir: tmpRun }), /expected exactly 1 paid settlement batch item/);
+    });
   } finally {
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }

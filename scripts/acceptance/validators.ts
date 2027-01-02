@@ -7,6 +7,7 @@ import { isRecord, type ModalSpySnapshot } from "./types.ts";
 const P0_FIXED_SKU_CODE = "TZ-SASA-01";
 const P0_FIXED_ORDER_QTY = 1;
 const P0_FIXED_ORDER_PAID_FEN = 5800;
+const P0_FIXED_CRAFT_FEE_FEN = 2800;
 const P0_OFFER_WINDOW_MS = 3_600_000;
 const P0_CRAFT_D7_MS = 7 * 86_400_000;
 const P0_FIXED_RETURNED_RETAINED_FEN = 6000;
@@ -546,16 +547,37 @@ function validateP0SnapshotCoreInvariants(params: {
   assert(finalDecisionBy.length > 0, `${label}: photoReview.finalDecisionBy must be non-empty`);
   assert.notEqual(finalDecisionBy, "system_skip_archive", `${label}: photoReview.finalDecisionBy cannot be system_skip_archive`);
   assert.notEqual(finalDecisionBy, targetWeaverId, `${label}: self-review forbidden (photoReview.finalDecisionBy === ${targetWeaverId})`);
-  if (rev.claimedBy !== undefined && rev.claimedBy !== null) {
-    assert.notEqual(String(rev.claimedBy), targetWeaverId, `${label}: self-review forbidden (photoReview.claimedBy === ${targetWeaverId})`);
-  }
-  const reviewerDoc = (snap.collections.reviewers ?? []).find((r) => r._id === finalDecisionBy || r.username === finalDecisionBy);
-  if (reviewerDoc && reviewerDoc.boundUserId !== undefined && reviewerDoc.boundUserId !== null) {
+  const allReviewers = (snap.collections.reviewers ?? []).filter(isRecord);
+  const exactReviewers = allReviewers.filter((r) => r._id === finalDecisionBy);
+  assert.equal(
+    exactReviewers.length,
+    1,
+    `${label}: expected 1 active reviewer account for finalDecisionBy=${finalDecisionBy}, got ${exactReviewers.length}`,
+  );
+  assert.equal(
+    exactReviewers[0]!.status,
+    "active",
+    `${label}: reviewer account ${finalDecisionBy} must be active, got ${String(exactReviewers[0]!.status)}`,
+  );
+  for (const r of allReviewers.filter((doc) => doc._id === finalDecisionBy || doc.username === finalDecisionBy)) {
+    const bound = typeof r.boundUserId === "string" ? r.boundUserId.trim() : "";
     assert.notEqual(
-      String(reviewerDoc.boundUserId),
+      bound,
       targetWeaverId,
       `${label}: self-review forbidden (reviewer ${finalDecisionBy} boundUserId === ${targetWeaverId})`,
     );
+  }
+  if (rev.claimedBy !== undefined && rev.claimedBy !== null) {
+    const claimedBy = String(rev.claimedBy).trim();
+    assert.notEqual(claimedBy, targetWeaverId, `${label}: self-review forbidden (photoReview.claimedBy === ${targetWeaverId})`);
+    for (const r of allReviewers.filter((doc) => doc._id === claimedBy || doc.username === claimedBy)) {
+      const bound = typeof r.boundUserId === "string" ? r.boundUserId.trim() : "";
+      assert.notEqual(
+        bound,
+        targetWeaverId,
+        `${label}: self-review forbidden (claimedBy reviewer ${claimedBy} boundUserId === ${targetWeaverId})`,
+      );
+    }
   }
   const imageHashes = Array.isArray(rev.imageHashes) ? rev.imageHashes.map((h) => String(h ?? "").trim()).filter(Boolean) : [];
   assert(new Set(imageHashes).size >= 2, `${label}: photoReview must contain >= 2 distinct imageHashes`);
@@ -632,6 +654,102 @@ function validateP0SnapshotCoreInvariants(params: {
   };
 }
 
+function isPackageCraftAccrualEntry(entry: Record<string, unknown>, pkgId: string): boolean {
+  if (entry._id === `accrue:${pkgId}`) return true;
+  if ((entry.eventType === "pkg_accrue" || entry.eventType === "craft_accrue") && entry.bizId === pkgId) return true;
+  if (entry.bizId !== pkgId || !Array.isArray(entry.lines)) return false;
+  return entry.lines.some(
+    (l) =>
+      isRecord(l) &&
+      (l.accountCode === "EXP_CRAFT_COST" || (l.accountCode === "LIAB_WEAVER_PAYABLE" && Number(l.creditFen ?? 0) > 0)),
+  );
+}
+
+function assertExactSafeInt(value: unknown, expected: number, label: string): void {
+  assert(
+    typeof value === "number" && Number.isSafeInteger(value) && value === expected,
+    `${label}: expected integer ${expected}, got ${JSON.stringify(value)}`,
+  );
+}
+
+function assertExactBalancedTwoLineEntry(
+  entry: Record<string, unknown>,
+  expectedLines: readonly [
+    readonly [string, number, number, string | undefined],
+    readonly [string, number, number, string | undefined],
+  ],
+  label: string,
+): void {
+  const rawLines = Array.isArray(entry.lines) ? entry.lines : [];
+  assert(rawLines.length === 2 && rawLines.every(isRecord), `${label}: expected 2 object ledger lines on ${String(entry._id)}`);
+  assert.deepEqual(
+    rawLines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
+    expectedLines.map((row) => [row[0], row[1], row[2], row[3]]),
+    `${label}: ledger lines mismatch on ${String(entry._id)}`,
+  );
+}
+
+function assertP0PreSignSnapshotState(params: {
+  snap: PersistedDbSnapshot;
+  label: string;
+  orderDoc: Record<string, unknown>;
+  pkgDoc: Record<string, unknown>;
+  shipDoc: Record<string, unknown>;
+  pkgId: string;
+  targetWeaverId: string;
+  pickedUpAt: number;
+}): void {
+  const { snap, label, orderDoc, pkgDoc, shipDoc, pkgId, targetWeaverId, pickedUpAt } = params;
+  assert.equal(orderDoc.status, "paid", `${label}: expected order.status=paid before sign-back, got ${String(orderDoc.status)}`);
+  assert.equal(pkgDoc.status, "shipped", `${label}: expected package.status=shipped, got ${String(pkgDoc.status)}`);
+  assert.equal(pkgDoc.signedAt, undefined, `${label}: expected package.signedAt=undefined, got ${String(pkgDoc.signedAt)}`);
+  assert.equal(pkgDoc.settleEligibleAt, undefined, `${label}: expected package.settleEligibleAt=undefined, got ${String(pkgDoc.settleEligibleAt)}`);
+  assert.equal(pkgDoc.settledBatchId, undefined, `${label}: expected package.settledBatchId=undefined, got ${String(pkgDoc.settledBatchId)}`);
+  assert.equal(shipDoc.status, "in_transit", `${label}: expected shipment.status=in_transit, got ${String(shipDoc.status)}`);
+  assertExactSafeInt(shipDoc.shippingCostFen, 350, `${label}: shipment.shippingCostFen`);
+  assert.equal((snap.collections.settlementBatches ?? []).length, 0, `${label}: expected 0 settlementBatches before Step 12`);
+
+  const entries = (snap.collections.ledgerEntries ?? []).filter(isRecord);
+  const yarnAccruals = entries.filter((e) => e._id === `accrue_yarn:${pkgId}` || (e.eventType === "yarn_accrue_ship" && e.bizId === pkgId));
+  assert.equal(yarnAccruals.length, 1, `${label}: expected 1 yarn accrual entry for ${pkgId}, got ${yarnAccruals.length}`);
+  assert.equal(yarnAccruals[0]!._id, `accrue_yarn:${pkgId}`, `${label}: unexpected yarn accrual _id ${String(yarnAccruals[0]!._id)}`);
+  assertExactBalancedTwoLineEntry(
+    yarnAccruals[0]!,
+    [
+      ["EXP_MATERIAL_COST", 400, 0, undefined],
+      ["LIAB_YARN_POOL", 0, 400, targetWeaverId],
+    ],
+    label,
+  );
+  const yarnCreatedAt = requirePositiveEpochMs(yarnAccruals[0]!.createdAt, `${label}: accrue_yarn:${pkgId}.createdAt`);
+  assert(
+    yarnCreatedAt >= pickedUpAt,
+    `${label}: accrue_yarn:${pkgId}.createdAt (${yarnCreatedAt}) must be >= shipment.pickedUpAt (${pickedUpAt})`,
+  );
+
+  const shipFees = entries.filter((e) => e._id === `ship_fee:${pkgId}` || String(e._id).startsWith(`ship_fee:${pkgId}:`));
+  assert.equal(shipFees.length, 1, `${label}: expected 1 ship_fee entry for ${pkgId}, got ${shipFees.length}`);
+  assert.equal(shipFees[0]!._id, `ship_fee:${pkgId}`, `${label}: unexpected ship_fee _id ${String(shipFees[0]!._id)}`);
+  assertExactBalancedTwoLineEntry(
+    shipFees[0]!,
+    [
+      ["EXP_SHIPPING_PLATFORM", 350, 0, undefined],
+      ["ASSET_DOUYIN_AR", 0, 350, undefined],
+    ],
+    label,
+  );
+
+  const craftAccruals = entries.filter((e) => isPackageCraftAccrualEntry(e, pkgId));
+  assert.equal(craftAccruals.length, 0, `${label}: expected 0 craft accrual entries before D+7, got ${craftAccruals.length}`);
+  const payoutEntries = entries.filter((e) => e.eventType === "payout" || String(e._id ?? "").startsWith("payout:"));
+  assert.equal(payoutEntries.length, 0, `${label}: expected 0 payout entries before Step 12, got ${payoutEntries.length}`);
+
+  const accMatches = (snap.collections.weaverAccounts ?? []).filter((a) => a.userId === targetWeaverId);
+  assert.equal(accMatches.length, 1, `${label}: expected 1 weaverAccount for ${targetWeaverId}, got ${accMatches.length}`);
+  assertExactSafeInt(accMatches[0]!.yarnPoolBalanceFen, 400, `${label}: weaverAccount.yarnPoolBalanceFen`);
+  assertExactSafeInt(accMatches[0]!.payableBalanceFen, 0, `${label}: weaverAccount.payableBalanceFen`);
+}
+
 export function assertP0TwelveStepHardInvariants(params: {
   snapStep9: PersistedDbSnapshot;
   snapStep10Ctrl: PersistedDbSnapshot;
@@ -643,12 +761,13 @@ export function assertP0TwelveStepHardInvariants(params: {
   batchId: string;
   chain: Record<string, unknown>;
   externalSignMs: number;
+  bankReceiptSummary?: { paidFen: number; returnedFen: number };
 }): {
   orderPaidFen: number;
   returnedWeaverId: string | undefined;
   expectedReturnedPayableFen: number;
 } {
-  const { snapStep9, snapStep10Ctrl, snapFinal, externalOrderId, orderId, pkgId, targetWeaverId, batchId, chain, externalSignMs } = params;
+  const { snapStep9, snapStep10Ctrl, snapFinal, externalOrderId, orderId, pkgId, targetWeaverId, batchId, chain, externalSignMs, bankReceiptSummary } = params;
   const expectedReviewId = requireOptionalTrimmedString(chain.reviewId, "summary.chain.reviewId");
   const expectedBagCode = requireOptionalTrimmedString(chain.bagCode, "summary.chain.bagCode");
   const expectedTrackingNo = requireOptionalTrimmedString(chain.trackingNo, "summary.chain.trackingNo");
@@ -690,28 +809,26 @@ export function assertP0TwelveStepHardInvariants(params: {
   assert.deepEqual(step10.proof, step9.proof, "step10 core fulfillment proof diverges from step09 snapshot");
   assert.deepEqual(finalSnap.proof, step9.proof, "final core fulfillment proof diverges from step09 snapshot");
 
-  assert.equal(step9.pkgDoc.status, "shipped", `step09: expected package.status=shipped, got ${String(step9.pkgDoc.status)}`);
-  assert.equal(step9.pkgDoc.signedAt, undefined, `step09: expected package.signedAt=undefined, got ${String(step9.pkgDoc.signedAt)}`);
-  assert.equal(step9.pkgDoc.settledBatchId, undefined, `step09: expected package.settledBatchId=undefined, got ${String(step9.pkgDoc.settledBatchId)}`);
-  assert.equal(step9.shipDoc.status, "in_transit", `step09: expected shipment.status=in_transit, got ${String(step9.shipDoc.status)}`);
-  assert.equal(step9.shipDoc.shippingCostFen, 350, `step09: expected shipment.shippingCostFen=350, got ${String(step9.shipDoc.shippingCostFen)}`);
-  const step9YarnAccruals = (snapStep9.collections.ledgerEntries ?? []).filter(
-    (e) => e._id === `accrue_yarn:${pkgId}` || (e.eventType === "yarn_accrue_ship" && e.bizId === pkgId),
-  );
-  assert.equal(step9YarnAccruals.length, 1, `step09: expected 1 yarn accrual entry for ${pkgId}, got ${step9YarnAccruals.length}`);
-  const step9CraftAccruals = (snapStep9.collections.ledgerEntries ?? []).filter(
-    (e) => e._id === `accrue:${pkgId}` || (e.eventType === "craft_accrue" && e.bizId === pkgId),
-  );
-  assert.equal(step9CraftAccruals.length, 0, `step09: expected 0 craft accrual entries before D+7, got ${step9CraftAccruals.length}`);
-  const step9Acc = (snapStep9.collections.weaverAccounts ?? []).find((a) => a.userId === targetWeaverId);
-  assert(step9Acc, `step09: missing weaverAccount for ${targetWeaverId}`);
-  assert.equal(Number(step9Acc.yarnPoolBalanceFen), 400, `step09: expected yarnPoolBalanceFen=400, got ${String(step9Acc.yarnPoolBalanceFen)}`);
-  assert.equal(Number(step9Acc.payableBalanceFen), 0, `step09: expected payableBalanceFen=0, got ${String(step9Acc.payableBalanceFen)}`);
-
-  const step10CraftAccruals = (snapStep10Ctrl.collections.ledgerEntries ?? []).filter(
-    (e) => e._id === `accrue:${pkgId}` || (e.eventType === "craft_accrue" && e.bizId === pkgId),
-  );
-  assert.equal(step10CraftAccruals.length, 0, `step10: expected 0 craft accrual entries before sign-back, got ${step10CraftAccruals.length}`);
+  assertP0PreSignSnapshotState({
+    snap: snapStep9,
+    label: "step09",
+    orderDoc: step9.orderDoc,
+    pkgDoc: step9.pkgDoc,
+    shipDoc: step9.shipDoc,
+    pkgId,
+    targetWeaverId,
+    pickedUpAt: step9.proof.pickedUpAt,
+  });
+  assertP0PreSignSnapshotState({
+    snap: snapStep10Ctrl,
+    label: "step10",
+    orderDoc: step10.orderDoc,
+    pkgDoc: step10.pkgDoc,
+    shipDoc: step10.shipDoc,
+    pkgId,
+    targetWeaverId,
+    pickedUpAt: step10.proof.pickedUpAt,
+  });
 
   const validExternalSignMs = requirePositiveEpochMs(externalSignMs, "clockChecks.externalSignMs");
   assert(
@@ -723,22 +840,43 @@ export function assertP0TwelveStepHardInvariants(params: {
   const settleEligibleAt = requirePositiveEpochMs(finalSnap.pkgDoc.settleEligibleAt, "final: package.settleEligibleAt");
   assert.equal(signedAt, validExternalSignMs, "final: package.signedAt must equal externalSignMs");
   assert.equal(settleEligibleAt, signedAt + P0_CRAFT_D7_MS, "final: package.settleEligibleAt must equal signedAt + 7d");
-  const finalCraftAccruals = (snapFinal.collections.ledgerEntries ?? []).filter(
-    (e) => e._id === `accrue:${pkgId}` || (e.eventType === "craft_accrue" && e.bizId === pkgId),
-  );
+  const finalLedgerEntries = (snapFinal.collections.ledgerEntries ?? []).filter(isRecord);
+  const finalCraftAccruals = finalLedgerEntries.filter((e) => isPackageCraftAccrualEntry(e, pkgId));
   assert.equal(finalCraftAccruals.length, 1, `final: expected 1 craft accrual entry accrue:${pkgId}, got ${finalCraftAccruals.length}`);
-  assert.equal(finalCraftAccruals[0]?._id, `accrue:${pkgId}`, `final: unexpected craft accrual entry _id ${String(finalCraftAccruals[0]?._id)}`);
-  const accrueCreatedAt = requirePositiveEpochMs(finalCraftAccruals[0]?.createdAt, `final: accrue:${pkgId}.createdAt`);
+  assert.equal(finalCraftAccruals[0]!._id, `accrue:${pkgId}`, `final: unexpected craft accrual entry _id ${String(finalCraftAccruals[0]!._id)}`);
+  const accrueCreatedAt = requirePositiveEpochMs(finalCraftAccruals[0]!.createdAt, `final: accrue:${pkgId}.createdAt`);
   assert(
     accrueCreatedAt >= settleEligibleAt,
     `final: D+7 violation — accrue:${pkgId}.createdAt (${accrueCreatedAt}) < settleEligibleAt (${settleEligibleAt})`,
   );
 
-  const matchingBatches = (snapFinal.collections.settlementBatches ?? []).filter((b) => b._id === batchId);
-  assert.equal(matchingBatches.length, 1, `final: expected 1 settlementBatch ${batchId}, got ${matchingBatches.length}`);
-  const batchItems = Array.isArray(matchingBatches[0]?.items) ? matchingBatches[0].items.filter(isRecord) : [];
-  const failedItems = batchItems.filter((it) => it.status === "failed");
+  const allBatches = (snapFinal.collections.settlementBatches ?? []).filter(isRecord);
+  assert.equal(allBatches.length, 1, `final: expected exactly 1 settlementBatch in P0 snapshot, got ${allBatches.length}`);
+  const batchDoc = allBatches[0]!;
+  assert.equal(batchDoc._id, batchId, `final: unexpected settlementBatch _id ${String(batchDoc._id)} (expected ${batchId})`);
+  const batchCreatedAt = requirePositiveEpochMs(batchDoc.createdAt, `final: settlementBatch.${batchId}.createdAt`);
+  assert(
+    batchCreatedAt >= accrueCreatedAt,
+    `final: D+7 chronology violation — settlementBatch.createdAt (${batchCreatedAt}) < accrue:${pkgId}.createdAt (${accrueCreatedAt})`,
+  );
 
+  const batchItems = Array.isArray(batchDoc.items) ? batchDoc.items.filter(isRecord) : [];
+  assert(batchItems.length >= 1, `final: settlementBatch.${batchId}.items cannot be empty`);
+  for (const it of batchItems) {
+    assert(
+      it.status === "paid" || it.status === "failed",
+      `final: unexpected settlementBatch item status ${String(it.status)} for ${String(it.weaverId)}`,
+    );
+  }
+  const paidItems = batchItems.filter((it) => it.status === "paid");
+  assert.equal(paidItems.length, 1, `P0 expected exactly 1 paid settlement batch item (${targetWeaverId}), got ${paidItems.length}`);
+  assert.equal(paidItems[0]!.weaverId, targetWeaverId, `P0 paid settlement batch item must belong to ${targetWeaverId}`);
+  assertExactSafeInt(paidItems[0]!.amountFen, P0_FIXED_CRAFT_FEE_FEN, "P0 paid settlement batch item amountFen");
+  if (bankReceiptSummary) {
+    assertExactSafeInt(bankReceiptSummary.paidFen, P0_FIXED_CRAFT_FEE_FEN, "P0 bankReceiptSummary.paidFen");
+  }
+
+  const failedItems = batchItems.filter((it) => it.status === "failed");
   if (failedItems.length > 0) {
     assert(
       typeof chain.returnedPayeeWeaverId === "string" &&
@@ -749,19 +887,25 @@ export function assertP0TwelveStepHardInvariants(params: {
     const returnedWeaverId = chain.returnedPayeeWeaverId;
     assert.equal(failedItems.length, 1, `P0 expected 1 failed settlement batch item, got ${failedItems.length}`);
     assert.equal(
-      failedItems[0]?.weaverId,
+      failedItems[0]!.weaverId,
       returnedWeaverId,
-      `P0 summary.chain.returnedPayeeWeaverId (${returnedWeaverId}) must match failed batch item weaverId (${String(failedItems[0]?.weaverId)})`,
+      `P0 summary.chain.returnedPayeeWeaverId (${returnedWeaverId}) must match failed batch item weaverId (${String(failedItems[0]!.weaverId)})`,
+    );
+    assertExactSafeInt(failedItems[0]!.amountFen, P0_FIXED_RETURNED_RETAINED_FEN, "P0 failed batch item amountFen");
+    assertExactSafeInt(chain.returnedPayeeRetainedFen, P0_FIXED_RETURNED_RETAINED_FEN, "P0 summary.chain.returnedPayeeRetainedFen");
+    if (bankReceiptSummary) {
+      assertExactSafeInt(bankReceiptSummary.returnedFen, P0_FIXED_RETURNED_RETAINED_FEN, "P0 bankReceiptSummary.returnedFen");
+    }
+    const retPayoutsAnyBatch = finalLedgerEntries.filter(
+      (e) =>
+        (e.eventType === "payout" || String(e._id ?? "").startsWith("payout:")) &&
+        (e.payeeId === returnedWeaverId ||
+          (Array.isArray(e.lines) && e.lines.some((l) => isRecord(l) && l.subAccountId === returnedWeaverId))),
     );
     assert.equal(
-      failedItems[0]?.amountFen,
-      P0_FIXED_RETURNED_RETAINED_FEN,
-      `P0 failed batch item amountFen must be ${P0_FIXED_RETURNED_RETAINED_FEN}, got ${String(failedItems[0]?.amountFen)}`,
-    );
-    assert.equal(
-      chain.returnedPayeeRetainedFen,
-      P0_FIXED_RETURNED_RETAINED_FEN,
-      `P0 summary.chain.returnedPayeeRetainedFen must be ${P0_FIXED_RETURNED_RETAINED_FEN}, got ${String(chain.returnedPayeeRetainedFen)}`,
+      retPayoutsAnyBatch.length,
+      0,
+      `P0 returned weaver ${returnedWeaverId} must have 0 payout ledger entries across all batches, got ${retPayoutsAnyBatch.length}`,
     );
     return {
       orderPaidFen: P0_FIXED_ORDER_PAID_FEN,
@@ -779,6 +923,9 @@ export function assertP0TwelveStepHardInvariants(params: {
     chain.returnedPayeeRetainedFen === undefined || chain.returnedPayeeRetainedFen === 0,
     `P0 summary.chain.returnedPayeeRetainedFen must be 0 or omitted when settlement batch has 0 failed items`,
   );
+  if (bankReceiptSummary) {
+    assertExactSafeInt(bankReceiptSummary.returnedFen, 0, "P0 bankReceiptSummary.returnedFen");
+  }
   return {
     orderPaidFen: P0_FIXED_ORDER_PAID_FEN,
     returnedWeaverId: undefined,

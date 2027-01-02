@@ -425,7 +425,7 @@ export async function verifyRunArtifacts(params: {
     expectedBatchId: batchId,
   });
   const bankNegativeControlsRejected = fin.assertBankNegativeControlsAllRejected(bankControlsDoc);
-  fin.assertRedactedBankReturnReceiptMatchesBatch({
+  const bankReceiptSummary = fin.assertRedactedBankReturnReceiptMatchesBatch({
     bankReceiptDoc,
     redactedCsvText,
     batchDoc,
@@ -435,16 +435,8 @@ export async function verifyRunArtifacts(params: {
   checksPassed.push("bank_csv_controls_and_timestamps");
 
   const p0Hard = assertP0TwelveStepHardInvariants({
-    snapStep9,
-    snapStep10Ctrl,
-    snapFinal,
-    externalOrderId,
-    orderId,
-    pkgId,
-    targetWeaverId,
-    batchId,
-    chain,
-    externalSignMs: Number(clockChecks.externalSignMs),
+    snapStep9, snapStep10Ctrl, snapFinal, externalOrderId, orderId, pkgId, targetWeaverId, batchId, chain,
+    externalSignMs: Number(clockChecks.externalSignMs), bankReceiptSummary,
   });
   checksPassed.push("p0_twelve_step_hard_invariants");
 
@@ -459,11 +451,8 @@ export async function verifyRunArtifacts(params: {
       ? { returnedWeaverId: p0Hard.returnedWeaverId, expectedReturnedPayableFen: p0Hard.expectedReturnedPayableFen }
       : {}),
   });
-  assert.equal(
-    finalAudit.derivedAmounts.returnedRetainedFen,
-    p0Hard.expectedReturnedPayableFen,
-    `Derived returnedRetainedFen (${finalAudit.derivedAmounts.returnedRetainedFen}) != expected (${p0Hard.expectedReturnedPayableFen})`,
-  );
+  assert.equal(finalAudit.derivedAmounts.returnedRetainedFen, p0Hard.expectedReturnedPayableFen, "Derived returnedRetainedFen mismatch");
+  assert.equal(finalAudit.derivedAmounts.settledPaidFen, bankReceiptSummary.paidFen, "Derived settledPaidFen != bank receipt paidFen");
   checksPassed.push("double_entry_ledger_and_partial_return");
 
   const consoleProbesVerified = Array.isArray(summary.consoleProbesVerified)

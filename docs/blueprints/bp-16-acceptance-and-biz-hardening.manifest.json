@@ -267,9 +267,12 @@
       "id": "BP16-09",
       "title": "#387 P0 12 步七项硬校验补全与公共验收断言收口去重",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
+      "prNumber": 402,
+      "netProdLines": 515,
+      "cloudBundleBytes": 978027,
       "dependsOn": [
         "BP16-07",
         "BP16-08",
