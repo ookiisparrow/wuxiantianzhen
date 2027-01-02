@@ -43,8 +43,10 @@ import { assertValidImageMagicBytes } from "./stepContracts.ts";
 import {
   assertCleanVerifiedMpConsole,
   assertExternalSignBackPropagated,
+  assertNoNegativeYarnFloorOverride,
   assertRealModalSpy,
   assertRealPreviewSpyAndShots,
+  readJsonObject,
 } from "./validators.ts";
 
 export interface P1YarnClaimValidationResult {
@@ -106,12 +108,6 @@ const EXPECTED_F4_CONTROL_CODES: Readonly<Record<string, string | number>> = {
   qualityRefundYarnClawback71ToNeg1Rejected: "INSUFFICIENT_YARN_POOL",
   invalidPositiveFloorOptionRejected: "VALIDATION_ERROR",
 };
-
-function readJsonObject(filePath: string): Record<string, unknown> {
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-  assert(isRecord(parsed), `Expected JSON object at ${filePath}`);
-  return parsed;
-}
 
 function parseBranchRef(raw: unknown, label: string, expectedQty: number): BranchRef {
   assert(isRecord(raw), `Missing P1-05 branch summary "${label}"`);
@@ -195,23 +191,6 @@ function assertZeroUnlinkedLiabilityAndBalanced(entries: ReadonlyArray<Record<st
       cr += c;
     }
     assert(dr > 0 && dr === cr, `${label}: unbalanced ledger entry ${String(e._id)} (dr=${dr}, cr=${cr})`);
-  }
-}
-
-function assertNoNegativeYarnFloorOverride(node: unknown, label: string, loc: string): void {
-  if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i++) {
-      assertNoNegativeYarnFloorOverride(node[i], label, `${loc}[${i}]`);
-    }
-    return;
-  }
-  if (!isRecord(node)) return;
-  for (const [k, v] of Object.entries(node)) {
-    if (k === "allowNegativeYarnFloorFen" && v !== undefined) {
-      assert.equal(v, 0, `${label}: F-4 config override detected at ${loc}.${k}=${String(v)}`);
-    } else if (v !== null && typeof v === "object") {
-      assertNoNegativeYarnFloorOverride(v, label, `${loc}.${k}`);
-    }
   }
 }
 

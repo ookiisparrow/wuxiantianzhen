@@ -1,6 +1,61 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import type { PersistedDbSnapshot } from "../sim/_lib/cloudSim.ts";
 import { sha256Hex } from "./redaction.ts";
 import { isRecord, type ModalSpySnapshot } from "./types.ts";
+
+const P0_FIXED_SKU_CODE = "TZ-SASA-01";
+const P0_FIXED_ORDER_QTY = 1;
+const P0_FIXED_ORDER_PAID_FEN = 5800;
+const P0_OFFER_WINDOW_MS = 3_600_000;
+const P0_CRAFT_D7_MS = 7 * 86_400_000;
+const P0_FIXED_RETURNED_RETAINED_FEN = 6000;
+const APPROVED_REVIEW_VERDICTS = new Set(["pass", "exquisite"]);
+
+export function readJsonObject(filePath: string): Record<string, unknown> {
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+  assert(isRecord(parsed), `Expected JSON object at ${filePath}`);
+  return parsed;
+}
+
+export function assertNoNegativeYarnFloorOverride(
+  node: unknown,
+  label: string,
+  loc: string,
+  seen: WeakSet<object> = new WeakSet(),
+): void {
+  if (node === null || typeof node !== "object") return;
+  if (seen.has(node)) return;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      assertNoNegativeYarnFloorOverride(node[i], label, `${loc}[${i}]`, seen);
+    }
+    return;
+  }
+  if (!isRecord(node)) return;
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "allowNegativeYarnFloorFen" && v !== undefined) {
+      assert.equal(v, 0, `${label}: F-4 config override detected at ${loc}.${k}=${String(v)}`);
+    } else if (v !== null && typeof v === "object") {
+      assertNoNegativeYarnFloorOverride(v, label, `${loc}.${k}`, seen);
+    }
+  }
+}
+
+function requirePositiveEpochMs(value: unknown, label: string): number {
+  assert(
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+    `${label} must be a positive safe-integer epoch timestamp, got ${String(value)}`,
+  );
+  return value;
+}
+
+function requireOptionalTrimmedString(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  assert(typeof value === "string" && value.trim().length > 0 && value.trim() === value, `${label} must be a non-empty trimmed string`);
+  return value;
+}
 
 export function assertUnifiedOfferCountdown(remainMin: unknown): number {
   assert(
@@ -391,4 +446,342 @@ export function assertCleanVerifiedMpConsole(params: {
     .filter((line) => /(?:TypeError|ReferenceError|SyntaxError|Unhandled|\[error\])/i.test(line));
   assert.equal(errorLines.length, 0, `Uncaught mp-weaver console errors detected:\n${errorLines.join("\n")}`);
   return { combinedText };
+}
+
+interface P0CoreSnapshotProof {
+  offerId: string;
+  offeredAt: number;
+  expireAt: number;
+  respondedAt: number;
+  acceptedAt: number;
+  reviewId: string;
+  verdict: string;
+  finalDecisionBy: string;
+  reviewCreatedAt: number;
+  reviewDecidedAt: number;
+  stickerId: string;
+  bagCode: string;
+  boundAt: number;
+  shipmentId: string;
+  trackingNo: string;
+  labelVerifiedAt: number;
+  pickedUpAt: number;
+}
+
+function validateP0SnapshotCoreInvariants(params: {
+  snap: PersistedDbSnapshot;
+  label: string;
+  externalOrderId: string;
+  orderId: string;
+  pkgId: string;
+  targetWeaverId: string;
+  expectedReviewId?: string;
+  expectedBagCode?: string;
+  expectedTrackingNo?: string;
+}): {
+  proof: P0CoreSnapshotProof;
+  orderDoc: Record<string, unknown>;
+  pkgDoc: Record<string, unknown>;
+  shipDoc: Record<string, unknown>;
+} {
+  const { snap, label, externalOrderId, orderId, pkgId, targetWeaverId, expectedReviewId, expectedBagCode, expectedTrackingNo } = params;
+
+  const orders = (snap.collections.orders ?? []).filter((o) => o._id === orderId || o.externalOrderId === externalOrderId);
+  assert.equal(orders.length, 1, `${label}: expected 1 unique order for (${orderId}, ${externalOrderId}), got ${orders.length}`);
+  const orderDoc = orders[0]!;
+  assert.equal(orderDoc._id, orderId, `${label}: order._id mismatch`);
+  assert.equal(orderDoc.externalOrderId, externalOrderId, `${label}: order.externalOrderId mismatch`);
+  assert.equal(orderDoc.skuCode, P0_FIXED_SKU_CODE, `${label}: expected fixed P0 skuCode=${P0_FIXED_SKU_CODE}, got ${String(orderDoc.skuCode)}`);
+  assert.equal(orderDoc.qty, P0_FIXED_ORDER_QTY, `${label}: expected fixed P0 qty=${P0_FIXED_ORDER_QTY}, got ${String(orderDoc.qty)}`);
+  assert.equal(
+    orderDoc.totalPaidFen,
+    P0_FIXED_ORDER_PAID_FEN,
+    `${label}: expected fixed P0 order.totalPaidFen=${P0_FIXED_ORDER_PAID_FEN}, got ${String(orderDoc.totalPaidFen)}`,
+  );
+
+  const pkgs = (snap.collections.orderPackages ?? []).filter((p) => p._id === pkgId);
+  assert.equal(pkgs.length, 1, `${label}: expected 1 unique orderPackage for ${pkgId}, got ${pkgs.length}`);
+  const pkgDoc = pkgs[0]!;
+  assert.equal(pkgDoc.assignedWeaverId, targetWeaverId, `${label}: package.assignedWeaverId mismatch`);
+  assert.equal(pkgDoc.reviewMode, "required", `${label}: expected package.reviewMode=required, got ${String(pkgDoc.reviewMode)}`);
+  assert.equal(pkgDoc.attemptCount, 1, `${label}: expected package.attemptCount=1, got ${String(pkgDoc.attemptCount)}`);
+
+  const offers = (snap.collections.dispatchOffers ?? []).filter((o) => o.packageId === pkgId);
+  assert.equal(offers.length, 1, `${label}: expected 1 unique accepted dispatchOffer for ${pkgId}, got ${offers.length}`);
+  const offer = offers[0]!;
+  assert.equal(offer.attemptNo, 1, `${label}: dispatchOffer.attemptNo must be 1, got ${String(offer.attemptNo)}`);
+  assert.equal(offer.weaverId, targetWeaverId, `${label}: dispatchOffer.weaverId mismatch`);
+  assert.equal(offer.status, "accepted", `${label}: dispatchOffer.status must be accepted, got ${String(offer.status)}`);
+  const offeredAt = requirePositiveEpochMs(offer.offeredAt, `${label}: dispatchOffer.offeredAt`);
+  const expireAt = requirePositiveEpochMs(offer.expireAt, `${label}: dispatchOffer.expireAt`);
+  const respondedAt = requirePositiveEpochMs(offer.respondedAt, `${label}: dispatchOffer.respondedAt`);
+  assert.equal(expireAt - offeredAt, P0_OFFER_WINDOW_MS, `${label}: dispatchOffer window must be 60m (${P0_OFFER_WINDOW_MS}ms)`);
+  assert(
+    respondedAt >= offeredAt && respondedAt <= expireAt,
+    `${label}: dispatchOffer.respondedAt (${respondedAt}) must be within [${offeredAt}, ${expireAt}]`,
+  );
+  const acceptedAt = requirePositiveEpochMs(pkgDoc.acceptedAt, `${label}: package.acceptedAt`);
+  assert.equal(acceptedAt, respondedAt, `${label}: package.acceptedAt (${acceptedAt}) must equal dispatchOffer.respondedAt (${respondedAt})`);
+
+  const reviews = (snap.collections.photoReviews ?? []).filter((r) => r.targetId === pkgId);
+  assert.equal(reviews.length, 1, `${label}: expected 1 unique approved photoReview for ${pkgId}, got ${reviews.length}`);
+  const rev = reviews[0]!;
+  const reviewId = String(rev._id ?? "").trim();
+  assert(reviewId.length > 0, `${label}: photoReview missing _id`);
+  if (expectedReviewId) {
+    assert.equal(reviewId, expectedReviewId, `${label}: photoReview._id mismatch`);
+  }
+  assert.equal(
+    rev.status,
+    "approved",
+    `${label}: photoReview.status must be approved (archived_skip and non-approved states forbidden), got ${String(rev.status)}`,
+  );
+  assert.equal(rev.scene, "shipment_qc", `${label}: photoReview.scene must be shipment_qc, got ${String(rev.scene)}`);
+  assert.equal(rev.duplicateFlag, false, `${label}: photoReview.duplicateFlag must be false, got ${String(rev.duplicateFlag)}`);
+  assert.equal(rev.weaverId, targetWeaverId, `${label}: photoReview.weaverId mismatch`);
+  const verdict = String(rev.verdict ?? "");
+  assert(APPROVED_REVIEW_VERDICTS.has(verdict), `${label}: photoReview.verdict must be pass or exquisite, got ${verdict}`);
+
+  const finalDecisionBy = typeof rev.finalDecisionBy === "string" ? rev.finalDecisionBy.trim() : "";
+  assert(finalDecisionBy.length > 0, `${label}: photoReview.finalDecisionBy must be non-empty`);
+  assert.notEqual(finalDecisionBy, "system_skip_archive", `${label}: photoReview.finalDecisionBy cannot be system_skip_archive`);
+  assert.notEqual(finalDecisionBy, targetWeaverId, `${label}: self-review forbidden (photoReview.finalDecisionBy === ${targetWeaverId})`);
+  if (rev.claimedBy !== undefined && rev.claimedBy !== null) {
+    assert.notEqual(String(rev.claimedBy), targetWeaverId, `${label}: self-review forbidden (photoReview.claimedBy === ${targetWeaverId})`);
+  }
+  const reviewerDoc = (snap.collections.reviewers ?? []).find((r) => r._id === finalDecisionBy || r.username === finalDecisionBy);
+  if (reviewerDoc && reviewerDoc.boundUserId !== undefined && reviewerDoc.boundUserId !== null) {
+    assert.notEqual(
+      String(reviewerDoc.boundUserId),
+      targetWeaverId,
+      `${label}: self-review forbidden (reviewer ${finalDecisionBy} boundUserId === ${targetWeaverId})`,
+    );
+  }
+  const imageHashes = Array.isArray(rev.imageHashes) ? rev.imageHashes.map((h) => String(h ?? "").trim()).filter(Boolean) : [];
+  assert(new Set(imageHashes).size >= 2, `${label}: photoReview must contain >= 2 distinct imageHashes`);
+  const reviewCreatedAt = requirePositiveEpochMs(rev.createdAt, `${label}: photoReview.createdAt`);
+  const reviewDecidedAt = requirePositiveEpochMs(rev.decidedAt, `${label}: photoReview.decidedAt`);
+  assert(reviewCreatedAt >= acceptedAt, `${label}: photoReview.createdAt (${reviewCreatedAt}) must be >= package.acceptedAt (${acceptedAt})`);
+  assert(reviewDecidedAt >= reviewCreatedAt, `${label}: photoReview.decidedAt (${reviewDecidedAt}) must be >= photoReview.createdAt (${reviewCreatedAt})`);
+
+  const decisions = (snap.collections.reviewDecisions ?? []).filter((d) => d.reviewId === reviewId);
+  assert.equal(decisions.length, 1, `${label}: expected 1 unique reviewDecision for ${reviewId}, got ${decisions.length}`);
+  const dec = decisions[0]!;
+  assert.equal(dec.reviewerId, finalDecisionBy, `${label}: reviewDecision.reviewerId must match photoReview.finalDecisionBy`);
+  assert.notEqual(dec.reviewerId, targetWeaverId, `${label}: self-review forbidden (reviewDecision.reviewerId === ${targetWeaverId})`);
+  assert.equal(dec.verdict, verdict, `${label}: reviewDecision.verdict must match photoReview.verdict`);
+  const decisionCreatedAt = requirePositiveEpochMs(dec.createdAt, `${label}: reviewDecision.createdAt`);
+  assert(
+    decisionCreatedAt >= reviewCreatedAt && decisionCreatedAt <= reviewDecidedAt,
+    `${label}: reviewDecision.createdAt (${decisionCreatedAt}) must be within [${reviewCreatedAt}, ${reviewDecidedAt}]`,
+  );
+
+  const stickers = (snap.collections.bagStickers ?? []).filter((b) => b.boundPackageId === pkgId);
+  assert.equal(stickers.length, 1, `${label}: expected 1 unique bound bagSticker for ${pkgId}, got ${stickers.length}`);
+  const sticker = stickers[0]!;
+  assert.equal(sticker.status, "bound", `${label}: bagSticker.status must be bound, got ${String(sticker.status)}`);
+  assert.equal(sticker.weaverId, targetWeaverId, `${label}: bagSticker.weaverId mismatch`);
+  const bagCode = String(sticker.code ?? "").trim();
+  assert(bagCode.length > 0, `${label}: bagSticker.code must be non-empty`);
+  if (expectedBagCode) {
+    assert.equal(bagCode, expectedBagCode, `${label}: bagSticker.code mismatch`);
+  }
+  assert.equal(pkgDoc.bagQrCode, bagCode, `${label}: package.bagQrCode must match bound bagSticker.code`);
+  const boundAt = requirePositiveEpochMs(sticker.boundAt, `${label}: bagSticker.boundAt`);
+  assert(boundAt >= reviewDecidedAt, `${label}: bagSticker.boundAt (${boundAt}) must be >= photoReview.decidedAt (${reviewDecidedAt})`);
+
+  const ships = (snap.collections.shipments ?? []).filter((s) => s.packageId === pkgId);
+  assert.equal(ships.length, 1, `${label}: expected 1 unique shipment for ${pkgId}, got ${ships.length}`);
+  const shipDoc = ships[0]!;
+  const trackingNo = String(shipDoc.trackingNo ?? "").trim();
+  assert(trackingNo.length > 0, `${label}: shipment.trackingNo must be non-empty`);
+  if (expectedTrackingNo) {
+    assert.equal(trackingNo, expectedTrackingNo, `${label}: shipment.trackingNo mismatch`);
+  }
+  const labelVerifiedAt = requirePositiveEpochMs(shipDoc.labelVerifiedAt, `${label}: shipment.labelVerifiedAt`);
+  assert(labelVerifiedAt >= reviewDecidedAt, `${label}: shipment.labelVerifiedAt (${labelVerifiedAt}) must be >= photoReview.decidedAt (${reviewDecidedAt})`);
+  assert(labelVerifiedAt >= boundAt, `${label}: shipment.labelVerifiedAt (${labelVerifiedAt}) must be >= bagSticker.boundAt (${boundAt})`);
+  const pickedUpAt = requirePositiveEpochMs(shipDoc.pickedUpAt, `${label}: shipment.pickedUpAt`);
+  assert(pickedUpAt > labelVerifiedAt, `${label}: shipment.pickedUpAt (${pickedUpAt}) must be > shipment.labelVerifiedAt (${labelVerifiedAt})`);
+  const shippedAt = requirePositiveEpochMs(pkgDoc.shippedAt, `${label}: package.shippedAt`);
+  assert.equal(shippedAt, pickedUpAt, `${label}: package.shippedAt (${shippedAt}) must equal shipment.pickedUpAt (${pickedUpAt})`);
+
+  return {
+    proof: {
+      offerId: String(offer._id ?? ""),
+      offeredAt,
+      expireAt,
+      respondedAt,
+      acceptedAt,
+      reviewId,
+      verdict,
+      finalDecisionBy,
+      reviewCreatedAt,
+      reviewDecidedAt,
+      stickerId: String(sticker._id ?? ""),
+      bagCode,
+      boundAt,
+      shipmentId: String(shipDoc._id ?? ""),
+      trackingNo,
+      labelVerifiedAt,
+      pickedUpAt,
+    },
+    orderDoc,
+    pkgDoc,
+    shipDoc,
+  };
+}
+
+export function assertP0TwelveStepHardInvariants(params: {
+  snapStep9: PersistedDbSnapshot;
+  snapStep10Ctrl: PersistedDbSnapshot;
+  snapFinal: PersistedDbSnapshot;
+  externalOrderId: string;
+  orderId: string;
+  pkgId: string;
+  targetWeaverId: string;
+  batchId: string;
+  chain: Record<string, unknown>;
+  externalSignMs: number;
+}): {
+  orderPaidFen: number;
+  returnedWeaverId: string | undefined;
+  expectedReturnedPayableFen: number;
+} {
+  const { snapStep9, snapStep10Ctrl, snapFinal, externalOrderId, orderId, pkgId, targetWeaverId, batchId, chain, externalSignMs } = params;
+  const expectedReviewId = requireOptionalTrimmedString(chain.reviewId, "summary.chain.reviewId");
+  const expectedBagCode = requireOptionalTrimmedString(chain.bagCode, "summary.chain.bagCode");
+  const expectedTrackingNo = requireOptionalTrimmedString(chain.trackingNo, "summary.chain.trackingNo");
+
+  const step9 = validateP0SnapshotCoreInvariants({
+    snap: snapStep9,
+    label: "step09",
+    externalOrderId,
+    orderId,
+    pkgId,
+    targetWeaverId,
+    ...(expectedReviewId ? { expectedReviewId } : {}),
+    ...(expectedBagCode ? { expectedBagCode } : {}),
+    ...(expectedTrackingNo ? { expectedTrackingNo } : {}),
+  });
+  const step10 = validateP0SnapshotCoreInvariants({
+    snap: snapStep10Ctrl,
+    label: "step10",
+    externalOrderId,
+    orderId,
+    pkgId,
+    targetWeaverId,
+    ...(expectedReviewId ? { expectedReviewId } : {}),
+    ...(expectedBagCode ? { expectedBagCode } : {}),
+    ...(expectedTrackingNo ? { expectedTrackingNo } : {}),
+  });
+  const finalSnap = validateP0SnapshotCoreInvariants({
+    snap: snapFinal,
+    label: "final",
+    externalOrderId,
+    orderId,
+    pkgId,
+    targetWeaverId,
+    ...(expectedReviewId ? { expectedReviewId } : {}),
+    ...(expectedBagCode ? { expectedBagCode } : {}),
+    ...(expectedTrackingNo ? { expectedTrackingNo } : {}),
+  });
+
+  assert.deepEqual(step10.proof, step9.proof, "step10 core fulfillment proof diverges from step09 snapshot");
+  assert.deepEqual(finalSnap.proof, step9.proof, "final core fulfillment proof diverges from step09 snapshot");
+
+  assert.equal(step9.pkgDoc.status, "shipped", `step09: expected package.status=shipped, got ${String(step9.pkgDoc.status)}`);
+  assert.equal(step9.pkgDoc.signedAt, undefined, `step09: expected package.signedAt=undefined, got ${String(step9.pkgDoc.signedAt)}`);
+  assert.equal(step9.pkgDoc.settledBatchId, undefined, `step09: expected package.settledBatchId=undefined, got ${String(step9.pkgDoc.settledBatchId)}`);
+  assert.equal(step9.shipDoc.status, "in_transit", `step09: expected shipment.status=in_transit, got ${String(step9.shipDoc.status)}`);
+  assert.equal(step9.shipDoc.shippingCostFen, 350, `step09: expected shipment.shippingCostFen=350, got ${String(step9.shipDoc.shippingCostFen)}`);
+  const step9YarnAccruals = (snapStep9.collections.ledgerEntries ?? []).filter(
+    (e) => e._id === `accrue_yarn:${pkgId}` || (e.eventType === "yarn_accrue_ship" && e.bizId === pkgId),
+  );
+  assert.equal(step9YarnAccruals.length, 1, `step09: expected 1 yarn accrual entry for ${pkgId}, got ${step9YarnAccruals.length}`);
+  const step9CraftAccruals = (snapStep9.collections.ledgerEntries ?? []).filter(
+    (e) => e._id === `accrue:${pkgId}` || (e.eventType === "craft_accrue" && e.bizId === pkgId),
+  );
+  assert.equal(step9CraftAccruals.length, 0, `step09: expected 0 craft accrual entries before D+7, got ${step9CraftAccruals.length}`);
+  const step9Acc = (snapStep9.collections.weaverAccounts ?? []).find((a) => a.userId === targetWeaverId);
+  assert(step9Acc, `step09: missing weaverAccount for ${targetWeaverId}`);
+  assert.equal(Number(step9Acc.yarnPoolBalanceFen), 400, `step09: expected yarnPoolBalanceFen=400, got ${String(step9Acc.yarnPoolBalanceFen)}`);
+  assert.equal(Number(step9Acc.payableBalanceFen), 0, `step09: expected payableBalanceFen=0, got ${String(step9Acc.payableBalanceFen)}`);
+
+  const step10CraftAccruals = (snapStep10Ctrl.collections.ledgerEntries ?? []).filter(
+    (e) => e._id === `accrue:${pkgId}` || (e.eventType === "craft_accrue" && e.bizId === pkgId),
+  );
+  assert.equal(step10CraftAccruals.length, 0, `step10: expected 0 craft accrual entries before sign-back, got ${step10CraftAccruals.length}`);
+
+  const validExternalSignMs = requirePositiveEpochMs(externalSignMs, "clockChecks.externalSignMs");
+  assert(
+    validExternalSignMs > finalSnap.proof.pickedUpAt,
+    `final: externalSignMs (${validExternalSignMs}) must be strictly after shipment.pickedUpAt (${finalSnap.proof.pickedUpAt})`,
+  );
+
+  const signedAt = requirePositiveEpochMs(finalSnap.pkgDoc.signedAt, "final: package.signedAt");
+  const settleEligibleAt = requirePositiveEpochMs(finalSnap.pkgDoc.settleEligibleAt, "final: package.settleEligibleAt");
+  assert.equal(signedAt, validExternalSignMs, "final: package.signedAt must equal externalSignMs");
+  assert.equal(settleEligibleAt, signedAt + P0_CRAFT_D7_MS, "final: package.settleEligibleAt must equal signedAt + 7d");
+  const finalCraftAccruals = (snapFinal.collections.ledgerEntries ?? []).filter(
+    (e) => e._id === `accrue:${pkgId}` || (e.eventType === "craft_accrue" && e.bizId === pkgId),
+  );
+  assert.equal(finalCraftAccruals.length, 1, `final: expected 1 craft accrual entry accrue:${pkgId}, got ${finalCraftAccruals.length}`);
+  assert.equal(finalCraftAccruals[0]?._id, `accrue:${pkgId}`, `final: unexpected craft accrual entry _id ${String(finalCraftAccruals[0]?._id)}`);
+  const accrueCreatedAt = requirePositiveEpochMs(finalCraftAccruals[0]?.createdAt, `final: accrue:${pkgId}.createdAt`);
+  assert(
+    accrueCreatedAt >= settleEligibleAt,
+    `final: D+7 violation — accrue:${pkgId}.createdAt (${accrueCreatedAt}) < settleEligibleAt (${settleEligibleAt})`,
+  );
+
+  const matchingBatches = (snapFinal.collections.settlementBatches ?? []).filter((b) => b._id === batchId);
+  assert.equal(matchingBatches.length, 1, `final: expected 1 settlementBatch ${batchId}, got ${matchingBatches.length}`);
+  const batchItems = Array.isArray(matchingBatches[0]?.items) ? matchingBatches[0].items.filter(isRecord) : [];
+  const failedItems = batchItems.filter((it) => it.status === "failed");
+
+  if (failedItems.length > 0) {
+    assert(
+      typeof chain.returnedPayeeWeaverId === "string" &&
+        chain.returnedPayeeWeaverId.trim().length > 0 &&
+        chain.returnedPayeeWeaverId === chain.returnedPayeeWeaverId.trim(),
+      "P0 summary.chain.returnedPayeeWeaverId is required when settlement batch contains failed payout item(s)",
+    );
+    const returnedWeaverId = chain.returnedPayeeWeaverId;
+    assert.equal(failedItems.length, 1, `P0 expected 1 failed settlement batch item, got ${failedItems.length}`);
+    assert.equal(
+      failedItems[0]?.weaverId,
+      returnedWeaverId,
+      `P0 summary.chain.returnedPayeeWeaverId (${returnedWeaverId}) must match failed batch item weaverId (${String(failedItems[0]?.weaverId)})`,
+    );
+    assert.equal(
+      failedItems[0]?.amountFen,
+      P0_FIXED_RETURNED_RETAINED_FEN,
+      `P0 failed batch item amountFen must be ${P0_FIXED_RETURNED_RETAINED_FEN}, got ${String(failedItems[0]?.amountFen)}`,
+    );
+    assert.equal(
+      chain.returnedPayeeRetainedFen,
+      P0_FIXED_RETURNED_RETAINED_FEN,
+      `P0 summary.chain.returnedPayeeRetainedFen must be ${P0_FIXED_RETURNED_RETAINED_FEN}, got ${String(chain.returnedPayeeRetainedFen)}`,
+    );
+    return {
+      orderPaidFen: P0_FIXED_ORDER_PAID_FEN,
+      returnedWeaverId,
+      expectedReturnedPayableFen: P0_FIXED_RETURNED_RETAINED_FEN,
+    };
+  }
+
+  assert.equal(
+    chain.returnedPayeeWeaverId,
+    undefined,
+    `P0 summary.chain.returnedPayeeWeaverId must be omitted when settlement batch has 0 failed items`,
+  );
+  assert(
+    chain.returnedPayeeRetainedFen === undefined || chain.returnedPayeeRetainedFen === 0,
+    `P0 summary.chain.returnedPayeeRetainedFen must be 0 or omitted when settlement batch has 0 failed items`,
+  );
+  return {
+    orderPaidFen: P0_FIXED_ORDER_PAID_FEN,
+    returnedWeaverId: undefined,
+    expectedReturnedPayableFen: 0,
+  };
 }

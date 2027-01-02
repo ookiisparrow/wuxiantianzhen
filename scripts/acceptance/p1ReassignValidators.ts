@@ -15,6 +15,7 @@ import {
   assertExternalSignBackPropagated,
   assertRealModalSpy,
   assertRealPreviewSpyAndShots,
+  readJsonObject,
 } from "./validators.ts";
 
 export interface P1ReassignValidationResult {
@@ -63,12 +64,6 @@ interface BranchTimelineProof {
 
 const OFFER_WINDOW_MS = 3_600_000;
 const APPROVED_REVIEW_VERDICTS = new Set(["pass", "exquisite"]);
-
-function readJsonObject(filePath: string): Record<string, unknown> {
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-  assert(isRecord(parsed), `Expected JSON object at ${filePath}`);
-  return parsed;
-}
 
 function requireEpochMs(value: unknown, label: string): number {
   assert(
