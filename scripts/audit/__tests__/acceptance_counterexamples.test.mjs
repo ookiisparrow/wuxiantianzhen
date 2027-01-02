@@ -9,6 +9,8 @@ import {
   buildSyntheticAcceptanceFixture,
   runAllCounterexampleProbes,
 } from "../../acceptance/counterexamples.ts";
+import * as financeValidators from "../../acceptance/financeValidators.ts";
+import { parseCsvText } from "../../sim/_lib/cloudSim.ts";
 import { validateP1ReassignArtifacts } from "../../acceptance/p1ReassignValidators.ts";
 import {
   MILESTONE_RECEIPTS_REL_DIR,
@@ -765,7 +767,7 @@ test("P1-01-reassign dedicated validator accepts valid 3-order bundle and reject
         `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
         ...specs.map((s) => `${s.name},621483******${s.cardLast4},28.00,${s.no}-202701上·无限天真委托加工费·${batchId}·共1包`),
       ].join("\n");
-      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), `${csvLines}\n`, "utf8");
+      fs.writeFileSync(path.join(tmpRun, "bank-payout-redacted.csv"), `\uFEFF${csvLines}\n`, "utf8");
       fs.writeFileSync(path.join(tmpRun, "bank-receipt-controls.json"), JSON.stringify({
         negativeControls: {
           missingReceiptRow: "rejected: ok",
@@ -1360,4 +1362,224 @@ test("multi-branch primary order binding rejects secondary/mixed orderRef and P0
     fs.rmSync(p0Dir, { recursive: true, force: true });
     fs.rmSync(extSnapTargetDir, { recursive: true, force: true });
   }
+});
+
+test("bank payout CSV validators enforce exact single UTF-8 BOM before parseCsvText and export shared assertLedgerPair (#391)", () => {
+  const fixture = buildSyntheticAcceptanceFixture();
+  const singleBomText = fixture.rawCsvBuf.toString("utf8");
+  const noBomText = singleBomText.replace(/^\uFEFF/, "");
+  const doubleBomText = `\uFEFF${singleBomText}`;
+  const noBomBuf = Buffer.from(noBomText, "utf8");
+  const doubleBomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), fixture.rawCsvBuf]);
+
+  const excelSafeBody = noBomText
+    .replace(`,${fixture.seedCardNo},`, `,\t${fixture.seedCardNo},`)
+    .replace(`,${fixture.targetCardNo},`, `,\t${fixture.targetCardNo},`);
+  const validExcelSafe = `\uFEFF${excelSafeBody}`;
+  const noBomExcelSafe = excelSafeBody;
+  const doubleBomExcelSafe = `\uFEFF\uFEFF${excelSafeBody}`;
+
+  const validExportArgs = (overrides = {}) => ({
+    rawCsvBuf: fixture.rawCsvBuf,
+    redownloadCsvContent: singleBomText,
+    excelSafeCsvContent: validExcelSafe,
+    batchDoc: structuredClone(fixture.batchExported),
+    snap: fixture.snapFinal,
+    targetWeaver: {
+      userId: fixture.targetWeaverId,
+      weaverNo: fixture.targetWeaverNo,
+      realName: fixture.targetRealName,
+      fullCardNo: fixture.targetCardNo,
+    },
+    targetPkgId: fixture.pkgId,
+    expectedBatchId: fixture.batchId,
+    expectedPeriodLabel: fixture.expectedPeriodLabel,
+    expectedCardsByWeaverId: fixture.expectedCardsByWeaverId,
+    ...(fixture.bankCryptoSecret ? { bankCryptoSecret: fixture.bankCryptoSecret } : {}),
+    ...overrides,
+  });
+
+  const assertExactSingleUtf8Bom = financeValidators.assertExactSingleUtf8Bom;
+  assert.equal(typeof assertExactSingleUtf8Bom, "function", "financeValidators must export assertExactSingleUtf8Bom");
+  assert.equal(assertExactSingleUtf8Bom(singleBomText, "bank-str"), noBomText);
+  assert.equal(assertExactSingleUtf8Bom(fixture.rawCsvBuf, "bank-buf"), noBomText);
+  assert.equal(assertExactSingleUtf8Bom(new Uint8Array(fixture.rawCsvBuf), "bank-u8"), noBomText);
+  assert.throws(() => assertExactSingleUtf8Bom(noBomText, "bank-no-bom-str"), /missing leading UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(noBomBuf, "bank-no-bom-buf"), /missing leading UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(doubleBomText, "bank-double-bom-str"), /double UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(doubleBomBuf, "bank-double-bom-buf"), /double UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom(`\uFEFF\uFEFF\uFEFF${noBomText}`, "bank-triple-bom"), /double UTF-8 BOM/);
+  assert.throws(() => assertExactSingleUtf8Bom("", "bank-empty"), /empty/);
+  assert.throws(() => assertExactSingleUtf8Bom("\uFEFF", "bank-bom-only"), /empty/);
+  assert.throws(() => assertExactSingleUtf8Bom(Buffer.from([0xef, 0xbb, 0xbf]), "bank-bom-only-buf"), /empty/);
+  assert.throws(() => assertExactSingleUtf8Bom(Buffer.from([0xef, 0xbb, 0xbf, 0x80, 0x80]), "bank-bad-utf8"), /not valid UTF-8/);
+
+  assert.doesNotThrow(() => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs()));
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ rawCsvBuf: noBomBuf, redownloadCsvContent: noBomText })),
+    /missing leading UTF-8 BOM/,
+  );
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ rawCsvBuf: doubleBomBuf, redownloadCsvContent: doubleBomText })),
+    /double UTF-8 BOM/,
+  );
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ redownloadCsvContent: doubleBomText })),
+    /double UTF-8 BOM/,
+  );
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ excelSafeCsvContent: noBomExcelSafe })),
+    /missing leading UTF-8 BOM/,
+  );
+  assert.throws(
+    () => financeValidators.assertExportedBankCsvAndRedownload(validExportArgs({ excelSafeCsvContent: doubleBomExcelSafe })),
+    /double UTF-8 BOM/,
+  );
+
+  const validReceipts = [
+    {
+      weaverId: fixture.seedWeaverId,
+      payeeName: "林织巧",
+      cardNoOrMask: fixture.seedCardNo,
+      amountFen: 6000,
+      status: "RETURNED",
+      returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET",
+    },
+    {
+      weaverId: fixture.targetWeaverId,
+      payeeName: fixture.targetRealName,
+      cardNoOrMask: fixture.targetCardNo,
+      amountFen: 2800,
+      status: "SUCCESS",
+      bankTxnNo: "CMB202701150001",
+    },
+  ];
+  assert.throws(
+    () =>
+      financeValidators.reconcileBankReturnReceipt({
+        rawCsvBuf: noBomBuf,
+        batchDoc: fixture.batchExported,
+        receipts: validReceipts,
+        expectedCardsByWeaverId: fixture.expectedCardsByWeaverId,
+        expectedBatchId: fixture.batchId,
+      }),
+    /missing leading UTF-8 BOM/,
+  );
+  assert.throws(
+    () =>
+      financeValidators.reconcileBankReturnReceipt({
+        rawCsvBuf: doubleBomBuf,
+        batchDoc: fixture.batchExported,
+        receipts: validReceipts,
+        expectedCardsByWeaverId: fixture.expectedCardsByWeaverId,
+        expectedBatchId: fixture.batchId,
+      }),
+    /double UTF-8 BOM/,
+  );
+
+  const redactedNoBom = fixture.redactedCsvText.replace(/^\uFEFF/, "");
+  const redactedDoubleBom = `\uFEFF${fixture.redactedCsvText}`;
+  assert.throws(
+    () =>
+      financeValidators.assertRedactedBankCsvMatchesBatch({
+        redactedCsvText: redactedNoBom,
+        batchDoc: fixture.batchFinal,
+        snap: fixture.snapFinal,
+        expectedBatchId: fixture.batchId,
+      }),
+    /missing leading UTF-8 BOM/,
+  );
+  assert.throws(
+    () =>
+      financeValidators.assertRedactedBankCsvMatchesBatch({
+        redactedCsvText: redactedDoubleBom,
+        batchDoc: fixture.batchFinal,
+        snap: fixture.snapFinal,
+        expectedBatchId: fixture.batchId,
+      }),
+    /double UTF-8 BOM/,
+  );
+
+  const validBankReceiptDoc = {
+    batchId: fixture.batchId,
+    exportedTotalFen: Number(fixture.batchFinal.totalAmountFen),
+    batchCreatedAtUtcMs: Number(fixture.batchFinal.createdAt),
+    reconciledAtUtcMs: Number(fixture.batchFinal.createdAt) + 100,
+    receipts: [
+      {
+        weaverId: fixture.seedWeaverId,
+        payeeName: "林织巧",
+        cardNoOrMask: `${fixture.seedCardNo.slice(0, 6)}******${fixture.seedCardNo.slice(-4)}`,
+        amountFen: 6000,
+        status: "RETURNED",
+        returnReason: "SIM_ACCOUNT_FROZEN_RETURN_TICKET",
+      },
+      {
+        weaverId: fixture.targetWeaverId,
+        payeeName: fixture.targetRealName,
+        cardNoOrMask: `${fixture.targetCardNo.slice(0, 6)}******${fixture.targetCardNo.slice(-4)}`,
+        amountFen: 2800,
+        status: "SUCCESS",
+        bankTxnNo: "CMB202701150001",
+      },
+    ],
+  };
+  assert.throws(
+    () =>
+      financeValidators.assertRedactedBankReturnReceiptMatchesBatch({
+        bankReceiptDoc: validBankReceiptDoc,
+        redactedCsvText: redactedNoBom,
+        batchDoc: fixture.batchFinal,
+        snap: fixture.snapFinal,
+        expectedBatchId: fixture.batchId,
+      }),
+    /missing leading UTF-8 BOM/,
+  );
+  assert.throws(
+    () =>
+      financeValidators.assertRedactedBankReturnReceiptMatchesBatch({
+        bankReceiptDoc: validBankReceiptDoc,
+        redactedCsvText: redactedDoubleBom,
+        batchDoc: fixture.batchFinal,
+        snap: fixture.snapFinal,
+        expectedBatchId: fixture.batchId,
+      }),
+    /double UTF-8 BOM/,
+  );
+
+  const assertLedgerPair = financeValidators.assertLedgerPair;
+  assert.equal(typeof assertLedgerPair, "function", "financeValidators must export assertLedgerPair");
+  const entries = fixture.snapFinal.collections.ledgerEntries ?? [];
+  const craftEntry = assertLedgerPair(
+    entries,
+    `accrue:${fixture.pkgId}`,
+    "EXP_CRAFT_COST",
+    "LIAB_WEAVER_PAYABLE",
+    2800,
+    fixture.targetWeaverId,
+    "cr",
+    "unit",
+  );
+  assert.equal(craftEntry._id, `accrue:${fixture.pkgId}`);
+  assert.throws(
+    () =>
+      assertLedgerPair(
+        entries,
+        `accrue:${fixture.pkgId}`,
+        "EXP_CRAFT_COST",
+        "LIAB_WEAVER_PAYABLE",
+        2801,
+        fixture.targetWeaverId,
+        "cr",
+        "unit",
+      ),
+    /ledger lines mismatch/,
+  );
+  assert.throws(
+    () => assertLedgerPair(entries, "missing_entry", "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, undefined, undefined, "unit"),
+    /expected 1 ledger entry/,
+  );
+
+  assert.deepEqual(parseCsvText("a,b\r\n1,2")[0], ["a", "b"]);
+  assert.deepEqual(parseCsvText("\uFEFFa,b\r\n1,2")[0], ["a", "b"]);
 });

@@ -19,8 +19,10 @@ import { weaverAccountId } from "../../packages/cloud/src/kit/ids.ts";
 import { parseCsvText, verifyPersistedDoubleEntryLedger, type PersistedDbSnapshot } from "../sim/_lib/cloudSim.ts";
 import {
   assertBankNegativeControlsAllRejected,
+  assertExactSingleUtf8Bom,
   assertFinalReconcileResponse,
   assertFreightReconciliationDelta,
+  assertLedgerPair,
   assertRedactedBankCsvMatchesBatch,
   assertRedactedBankReturnReceiptMatchesBatch,
 } from "./financeValidators.ts";
@@ -161,9 +163,10 @@ function assertLedgerLines(
   const matches = entries.filter((e) => e._id === id);
   assert.equal(matches.length, 1, `${label}: expected 1 ledger entry ${id}, got ${matches.length}`);
   const entry = matches[0]!;
-  const lines = Array.isArray(entry.lines) ? entry.lines.filter(isRecord) : [];
+  const rawLines = Array.isArray(entry.lines) ? entry.lines : [];
+  assert(rawLines.every(isRecord), `${label}: ledger entry ${id} contains non-object line`);
   assert.deepEqual(
-    lines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
+    rawLines.map((l) => [l.accountCode, l.debitFen, l.creditFen, l.subAccountId]),
     expectedLines.map((row) => [row[0], row[1], row[2], row[3]]),
     `${label}: ledger lines mismatch on ${id}`,
   );
@@ -392,15 +395,15 @@ function assertBlindQcAndOffers(
 }
 
 function assertSupplierYarnCsvRedacted(params: {
-  csvText: string;
+  csvRaw: string | Uint8Array;
   exportBatchId: string;
   claimId: string;
   addrDoc: Record<string, unknown>;
   weaverNo: string;
 }): void {
-  const { csvText, exportBatchId, claimId, addrDoc, weaverNo } = params;
-  assert(!csvText.startsWith("\uFEFF\uFEFF"), "supplier-yarn-batch-redacted.csv: double UTF-8 BOM detected");
-  const rows = parseCsvText(csvText.replace(/^\uFEFF/, "")).filter((r) => r.some((c) => c.trim() !== ""));
+  const { csvRaw, exportBatchId, claimId, addrDoc, weaverNo } = params;
+  const csvBody = assertExactSingleUtf8Bom(csvRaw, "supplier-yarn-batch-redacted.csv");
+  const rows = parseCsvText(csvBody).filter((r) => r.some((c) => c.trim() !== ""));
   assert.equal(rows.length, 3, `supplier-yarn-batch-redacted.csv: expected header + 2 rows, got ${rows.length}`);
   assert.deepEqual(rows[0], [...EXPECTED_SUPPLIER_HEADER], `supplier-yarn-batch-redacted.csv: unexpected header ${JSON.stringify(rows[0])}`);
   const expectedMemo = `无限天真代发·${weaverNo}`;
@@ -727,7 +730,7 @@ export async function validateP1YarnClaimArtifacts(params: {
   const addrDocFinal = (snapFinal.collections.addresses ?? []).find((a) => a._id === claimRef.sendAddrId && a.ownerUserId === wClaimId);
   assert.deepEqual(addrDocFinal, addrDoc07, "final: sendAddrId missing or mutated after step07");
   assertSupplierYarnCsvRedacted({
-    csvText: fs.readFileSync(paths.supplierCsv, "utf8"),
+    csvRaw: fs.readFileSync(paths.supplierCsv),
     exportBatchId: claimRef.exportBatchId,
     claimId: claimRef.claimId,
     addrDoc: addrDoc07,
@@ -900,21 +903,21 @@ export async function validateP1YarnClaimArtifacts(params: {
 
   const wCtrlEntries = finalLedger.filter((e) => e.bizId === control.packageId || e.payeeId === wCtrlId || (Array.isArray(e.lines) && e.lines.some((l) => isRecord(l) && l.subAccountId === wCtrlId)));
   assert.equal(wCtrlEntries.length, 4, `Expected 4 ledger entries for wControl, got ${wCtrlEntries.length}`);
-  assertLedgerLines(wCtrlEntries, `accrue_yarn:${control.packageId}`, [["EXP_MATERIAL_COST", 400, 0, undefined], ["LIAB_YARN_POOL", 0, 400, wCtrlId]], "control");
-  assertLedgerLines(wCtrlEntries, `ship_fee:${control.packageId}`, [["EXP_SHIPPING_PLATFORM", 350, 0, undefined], ["ASSET_DOUYIN_AR", 0, 350, undefined]], "control");
-  assertLedgerLines(wCtrlEntries, `accrue:${control.packageId}`, [["EXP_CRAFT_COST", 2800, 0, undefined], ["LIAB_WEAVER_PAYABLE", 0, 2800, wCtrlId]], "control");
-  assertLedgerLines(wCtrlEntries, `payout:${batchId}:${wCtrlId}`, [["LIAB_WEAVER_PAYABLE", 2800, 0, wCtrlId], ["ASSET_BANK_CASH", 0, 2800, undefined]], "control");
+  assertLedgerPair(wCtrlEntries, `accrue_yarn:${control.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, wCtrlId, "cr", "control");
+  assertLedgerPair(wCtrlEntries, `ship_fee:${control.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "control");
+  assertLedgerPair(wCtrlEntries, `accrue:${control.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, wCtrlId, "cr", "control");
+  assertLedgerPair(wCtrlEntries, `payout:${batchId}:${wCtrlId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 2800, wCtrlId, "dr", "control");
 
   const wClaimEntries = finalLedger.filter((e) => e.bizId === claimA.packageId || e.bizId === claimB.packageId || e.bizId === claimRef.claimId || e.payeeId === wClaimId || (Array.isArray(e.lines) && e.lines.some((l) => isRecord(l) && l.subAccountId === wClaimId)));
   assert.equal(wClaimEntries.length, 8, `Expected 8 ledger entries for wClaim, got ${wClaimEntries.length}`);
-  assertLedgerLines(wClaimEntries, `accrue_yarn:${claimA.packageId}`, [["EXP_MATERIAL_COST", 1200, 0, undefined], ["LIAB_YARN_POOL", 0, 1200, wClaimId]], "claimA");
-  assertLedgerLines(wClaimEntries, `ship_fee:${claimA.packageId}`, [["EXP_SHIPPING_PLATFORM", 350, 0, undefined], ["ASSET_DOUYIN_AR", 0, 350, undefined]], "claimA");
-  assertLedgerLines(wClaimEntries, `accrue_yarn:${claimB.packageId}`, [["EXP_MATERIAL_COST", 400, 0, undefined], ["LIAB_YARN_POOL", 0, 400, wClaimId]], "claimB");
-  assertLedgerLines(wClaimEntries, `ship_fee:${claimB.packageId}`, [["EXP_SHIPPING_PLATFORM", 350, 0, undefined], ["ASSET_DOUYIN_AR", 0, 350, undefined]], "claimB");
+  assertLedgerPair(wClaimEntries, `accrue_yarn:${claimA.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 1200, wClaimId, "cr", "claimA");
+  assertLedgerPair(wClaimEntries, `ship_fee:${claimA.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "claimA");
+  assertLedgerPair(wClaimEntries, `accrue_yarn:${claimB.packageId}`, "EXP_MATERIAL_COST", "LIAB_YARN_POOL", 400, wClaimId, "cr", "claimB");
+  assertLedgerPair(wClaimEntries, `ship_fee:${claimB.packageId}`, "EXP_SHIPPING_PLATFORM", "ASSET_DOUYIN_AR", 350, undefined, undefined, "claimB");
   assertLedgerLines(wClaimEntries, yarnOutKey, [["LIAB_YARN_POOL", 1530, 0, wClaimId], ["LIAB_SUPPLIER_PAYABLE", 0, 1470, undefined], ["EXP_MATERIAL_COST", 0, 60, undefined]], "claim");
-  assertLedgerLines(wClaimEntries, `accrue:${claimA.packageId}`, [["EXP_CRAFT_COST", 8400, 0, undefined], ["LIAB_WEAVER_PAYABLE", 0, 8400, wClaimId]], "claimA");
-  assertLedgerLines(wClaimEntries, `accrue:${claimB.packageId}`, [["EXP_CRAFT_COST", 2800, 0, undefined], ["LIAB_WEAVER_PAYABLE", 0, 2800, wClaimId]], "claimB");
-  assertLedgerLines(wClaimEntries, `payout:${batchId}:${wClaimId}`, [["LIAB_WEAVER_PAYABLE", 11200, 0, wClaimId], ["ASSET_BANK_CASH", 0, 11200, undefined]], "claim");
+  assertLedgerPair(wClaimEntries, `accrue:${claimA.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 8400, wClaimId, "cr", "claimA");
+  assertLedgerPair(wClaimEntries, `accrue:${claimB.packageId}`, "EXP_CRAFT_COST", "LIAB_WEAVER_PAYABLE", 2800, wClaimId, "cr", "claimB");
+  assertLedgerPair(wClaimEntries, `payout:${batchId}:${wClaimId}`, "LIAB_WEAVER_PAYABLE", "ASSET_BANK_CASH", 11200, wClaimId, "dr", "claim");
 
   const finalCtrlAcc = (snapFinal.collections.weaverAccounts ?? []).find((a) => a.userId === wCtrlId);
   const finalClaimAcc = (snapFinal.collections.weaverAccounts ?? []).find((a) => a.userId === wClaimId);
@@ -962,10 +965,10 @@ export async function validateP1YarnClaimArtifacts(params: {
   assert(modalAudit.titles.every((t) => t === "退出审核"), `Expected reviewer exit modal title "退出审核", got ${JSON.stringify(modalAudit.titles)}`);
   checksPassed.push("unmocked_preview_and_modal");
 
-  const redactedCsvText = fs.readFileSync(paths.redactedCsv, "utf8");
-  assertRedactedBankCsvMatchesBatch({ redactedCsvText, batchDoc, snap: snapFinal, expectedBatchId: batchId });
+  const redactedCsvRaw = fs.readFileSync(paths.redactedCsv);
+  assertRedactedBankCsvMatchesBatch({ redactedCsvText: redactedCsvRaw, batchDoc, snap: snapFinal, expectedBatchId: batchId });
   const bankNegativeControlsRejected = assertBankNegativeControlsAllRejected(bankControlsDoc);
-  assertRedactedBankReturnReceiptMatchesBatch({ bankReceiptDoc, redactedCsvText, batchDoc, snap: snapFinal, expectedBatchId: batchId });
+  assertRedactedBankReturnReceiptMatchesBatch({ bankReceiptDoc, redactedCsvText: redactedCsvRaw, batchDoc, snap: snapFinal, expectedBatchId: batchId });
   checksPassed.push("bank_csv_controls_and_timestamps");
 
   assertFinalReconcileResponse(summary.dailyReconcile, 3);

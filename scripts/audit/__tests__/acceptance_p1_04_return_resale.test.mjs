@@ -260,7 +260,7 @@ test("P1-04-return-resale dedicated validator accepts valid 3-order bundle and r
       ],
     });
 
-    const makeBaseCsv = () => [
+    const makeBaseCsv = () => "\uFEFF" + [
       "收款户名,收款银行账号,金额(元),备注(附订单台账批次)",
       `林织巧,621483******8821,60.00,WV-JZH-001-202701上·无限天真委托加工费·${batchId}·共1包`,
       `织甲,621483******7761,28.00,ZJ26801-202701上·无限天真委托加工费·${batchId}·共1包`,
