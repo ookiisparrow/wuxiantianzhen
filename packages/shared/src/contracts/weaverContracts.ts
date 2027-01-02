@@ -108,10 +108,21 @@ export interface WeaverSafeShipmentView extends WeaverShipmentPreviewView {
   pickupWindow?: string; sealedPhotoFileId?: string; pickupScheduledAt?: number; pickedUpAt?: number; updatedAt: number;
 }
 
+export type WeaverStockQcReviewStatus = "pending" | "needs_admin" | "rejected";
+
+export interface WeaverCompletedStockQcView {
+  packageId: OrderPackageDoc["_id"];
+  title: string;
+  qty: number;
+  approvedAt: number;
+}
+
 export interface WeaverDashboardPackageView extends WeaverSafePackageBaseView {
   shipmentPreview?: WeaverShipmentPreviewView; offerExpireAt?: number;
   photoManualCheck?: boolean;
   latestRejectPartTags?: string[]; latestRejectReason?: string;
+  stockQcReviewStatus?: WeaverStockQcReviewStatus;
+  stockQcRejectPartTags?: string[]; stockQcRejectReason?: string;
 }
 
 export interface WeaverSampleWarehouseAddressView {
@@ -145,6 +156,7 @@ export interface WeaverDashboardResponse {
   incomeEntries: WeaverIncomeEntryView[]; starterKit: WeaverStarterKitView | null;
   yarnSummary: { redeemableSkeins: number; minShipSkeins: number; savedYarnDraft: Record<string, number> };
   baseYarns: WeaverSafeYarnView[]; packages: WeaverDashboardPackageView[]; yarnClaims: WeaverSafeYarnClaimView[];
+  recentCompletedStockQc: WeaverCompletedStockQcView[];
 }
 
 export type ReviewerSelfView = Pick<ReviewerAccountDoc, "_id" | "username" | "displayName" | "status" | "todayCount" | "todayDate" | "totalCount" | "exquisiteCount" | "passCount" | "rejectCount" | "createdAt" | "updatedAt">;

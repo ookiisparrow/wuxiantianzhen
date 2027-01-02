@@ -165,9 +165,14 @@ export async function getBlindReviewCardForReviewer(
   };
 }
 
+interface ReviewOutcome {
+  compactWeaverId?: string;
+  isKeptStock: boolean;
+}
+
 async function dispatchReviewOutcomeTx(
   tx: DbReadWrite, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number, blockCancelled: boolean,
-): Promise<string | undefined> {
+): Promise<ReviewOutcome> {
   if (rev.scene === "shipment_qc") {
     const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(String(rev.targetId)));
     if (isKeptStockQcPkg(pkg)) {
@@ -184,41 +189,65 @@ async function dispatchReviewOutcomeTx(
           (cur) => isKeptStockQcPkg(cur) && cur.pendingStockQcReviewId === pkg!.pendingStockQcReviewId,
         );
       }
-      return undefined;
+      return { isKeptStock: true };
     }
     if (isCancelledNonKeptStockPkg(pkg)) {
       if (blockCancelled) throw new AppError(ERROR_CODES.CAS_CONFLICT, "关联订单包已取消，该审照单不可继续提交审核");
-      return undefined;
+      return { isKeptStock: false };
     }
-    if (!pkg || pkg.status !== "photo_review") return undefined;
+    if (!pkg || pkg.status !== "photo_review") return { isKeptStock: false };
     const rejectPatch = { queueSeq: hasActiveAftersaleFreeze(pkg) ? undefined : 0, stallPromptedAt: undefined, lastProgressAt: now };
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now, "包裹状态并发变更，请重试审核提交");
     if (pkg.assignedWeaverId) {
       const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => applyQcOutcomeToWeaverUser(u, approved, now));
       if (!uUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "dispatchReviewOutcomeTx.weaverMissing", weaverId: pkg.assignedWeaverId }));
     }
-    return !approved && pkg.assignedWeaverId ? pkg.assignedWeaverId : undefined;
+    return { compactWeaverId: !approved && pkg.assignedWeaverId ? pkg.assignedWeaverId : undefined, isKeptStock: false };
   }
   if (rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial") await applyFunnelReviewOutcomeTx(tx, rev, { approved, rejectReason, now });
-  return undefined;
+  return { isKeptStock: false };
 }
 
 async function runReviewPostEffects(
-  db: DbAdapter, notifyPort: NotificationPort | undefined, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, compactWeaverId: string | undefined, now: number,
+  db: DbAdapter, notifyPort: NotificationPort | undefined, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, outcome: ReviewOutcome, now: number,
 ): Promise<void> {
-  if (compactWeaverId) await compactWeaverQueue(db, compactWeaverId, now);
+  if (outcome.compactWeaverId) await compactWeaverQueue(db, outcome.compactWeaverId, now);
   if (!notifyPort || rev.scene !== "shipment_qc" || !rev.weaverId) return;
   const templateId = String(process.env.WXTZ_WX_TMPL_QC_RESULT ?? "").trim();
   if (!templateId) return;
   try {
     const openid = (await db.get<UserDoc>(COLLECTIONS.USERS, rev.weaverId))?.weaverOpenid?.trim();
     if (!openid) return;
+    const encodedTargetId = encodeURIComponent(rev.targetId);
+    const msg = outcome.isKeptStock
+      ? approved
+        ? {
+            page: "pages/work/index",
+            thing1: "成品审核已通过，已入成品库",
+            thing2: "后续有同款新单将优先直接复用",
+          }
+        : {
+            page: `pages/submit/index?packageId=${encodedTargetId}&status=cancelled_made&step=photo_wait`,
+            thing1: "留存成品需调整重拍",
+            thing2: (rejectReason || "请按审核意见调整重拍").slice(0, 20),
+          }
+      : approved
+        ? {
+            page: `pages/submit/index?packageId=${encodedTargetId}`,
+            thing1: "成品审核已通过，请装袋封签",
+            thing2: "请尽快贴袋码封袋寄出",
+          }
+        : {
+            page: `pages/work/index?packageId=${encodedTargetId}`,
+            thing1: "成品需微调返工",
+            thing2: (rejectReason || "请按审核意见调整").slice(0, 20),
+          };
     await notifyPort.sendMiniProgramSubscribe({
       app: "mp-weaver", openid, templateId,
-      page: approved ? `pages/submit/index?packageId=${encodeURIComponent(rev.targetId)}` : `pages/work/index?packageId=${encodeURIComponent(rev.targetId)}`,
+      page: msg.page,
       data: {
-        thing1: { value: approved ? "成品审核已通过，请装袋封签" : "成品需微调返工" },
-        thing2: { value: (approved ? "请尽快贴袋码封袋寄出" : (rejectReason || "请按审核意见调整")).slice(0, 20) },
+        thing1: { value: msg.thing1 },
+        thing2: { value: msg.thing2 },
       },
     });
   } catch (err) {
@@ -240,7 +269,7 @@ export async function submitReviewerDecision(
   const decisionId = reviewDecisionId(rev._id, reviewer._id), approved = params.verdict !== "reject";
   const nextStatus: PhotoReviewDoc["status"] = approved ? "approved" : "rejected";
   const rejectReason = approved ? undefined : validTags.join("、"), todayYmd = formatCstYmd(now);
-  const compactWeaverId = await db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
     await transitionPhotoReviewTx(tx, rev, nextStatus, {
       voteCount: 1, verdict: params.verdict, rejectPartTags: approved ? undefined : validTags, rejectReason, finalDecisionBy: reviewer._id, decidedAt: now,
     }, now, "该审照单已被其他审核员处理");
@@ -257,7 +286,7 @@ export async function submitReviewerDecision(
     if (!revUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `审核员账号不存在：${reviewer._id}`);
     return dispatchReviewOutcomeTx(tx, rev, approved, rejectReason, now, true);
   });
-  await runReviewPostEffects(db, params.notifyPort, rev, approved, rejectReason, compactWeaverId, now);
+  await runReviewPostEffects(db, params.notifyPort, rev, approved, rejectReason, outcome, now);
   return { reviewStatus: nextStatus, verdict: params.verdict, decisionId };
 }
 
@@ -348,12 +377,12 @@ export async function adminArbitratePhotoReview(
   const cleanRejectTags = !params.approve && Array.isArray(params.rejectPartTags) ? [...new Set(params.rejectPartTags.map((t) => String(t ?? "").trim()).filter(Boolean))] : undefined;
   const cleanRejectReason = !params.approve ? params.rejectReason?.trim() || (cleanRejectTags?.length ? cleanRejectTags.join("、") : undefined) : undefined;
   if (!params.approve && !cleanRejectReason) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退回重拍须填写具体原因或勾选问题部位");
-  const compactWeaverId = await db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
     await transitionPhotoReviewTx(tx, rev, nextStatus, {
       finalDecisionBy: params.adminUserId, decidedAt: now, ...(cleanRejectTags?.length ? { rejectPartTags: cleanRejectTags } : {}), ...(cleanRejectReason ? { rejectReason: cleanRejectReason } : {}),
     }, now, "该审照单已被其他运营人员仲裁");
     return dispatchReviewOutcomeTx(tx, rev, params.approve, cleanRejectReason, now, params.approve);
   });
-  await runReviewPostEffects(db, params.notifyPort, rev, params.approve, cleanRejectReason, compactWeaverId, now);
+  await runReviewPostEffects(db, params.notifyPort, rev, params.approve, cleanRejectReason, outcome, now);
   return { reviewStatus: nextStatus };
 }

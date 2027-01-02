@@ -62,7 +62,7 @@ const projectPkgItem = (it: PackageItemSnapshot): WeaverSafePackageItemView => {
   const customSpec = pickOrNull(it.customSpec, "text yarnCode customCraftBonusFen");
   return { ...pick(it, "skuCode skuName qty standardMin craftFeeFen saleType"), yarnBomSnapshot: pickList(it.yarnBomSnapshot, "yarnCode consumedG"), ...(customSpec ? { customSpec } : {}) };
 };
-const projectDashPkg = ({ pkg, shipment, offerExpireAt, photoManualCheck, latestRejectPartTags, latestRejectReason }: weaverPortal.WeaverDashboardRawPackage): WeaverDashboardPackageView => ({
+const projectDashPkg = ({ pkg, shipment, offerExpireAt, photoManualCheck, latestRejectPartTags, latestRejectReason, stockQcReviewStatus, stockQcRejectPartTags, stockQcRejectReason }: weaverPortal.WeaverDashboardRawPackage): WeaverDashboardPackageView => ({
   ...pick(pkg, PKG_BASE_SPEC),
   itemsSnapshot: mapObjects(pkg.itemsSnapshot, projectPkgItem),
   ...(shipment ? { shipmentPreview: pick(shipment, SHIP_PREVIEW_SPEC) } : {}),
@@ -70,6 +70,9 @@ const projectDashPkg = ({ pkg, shipment, offerExpireAt, photoManualCheck, latest
   ...(photoManualCheck ? { photoManualCheck: true } : {}),
   ...(latestRejectPartTags?.length ? { latestRejectPartTags: pickStrArr(latestRejectPartTags) } : {}),
   ...(latestRejectReason !== undefined ? { latestRejectReason } : {}),
+  ...(stockQcReviewStatus !== undefined ? { stockQcReviewStatus } : {}),
+  ...(stockQcRejectPartTags?.length ? { stockQcRejectPartTags: pickStrArr(stockQcRejectPartTags) } : {}),
+  ...(stockQcRejectReason !== undefined ? { stockQcRejectReason } : {}),
 });
 const projectYarnClaim = (c: YarnClaimDoc): WeaverSafeYarnClaimView => ({ ...pick(c, "_id weaverId weekKey sendAddrId totalQty shippingFeeFen status receivedConfirmedAt confirmPhotoFileId createdAt"), items: pickList(c.items, "yarnCode qty unitWeightG") });
 const projectPatternStep = (step: PatternDoc["parts"][number]["steps"][number]) => {
@@ -140,6 +143,7 @@ export const routes = defineRoutes({
       starterKit: pickOrNull(raw.starterKit, "status trackingNo carrier shippedAt receivedAt"),
       yarnSummary: { redeemableSkeins: raw.yarnSummary.redeemableSkeins, minShipSkeins: raw.yarnSummary.minShipSkeins, savedYarnDraft: pickNumRecord(raw.yarnSummary.savedYarnDraft) },
       baseYarns: raw.baseYarns.map(projectYarn), packages: raw.packages.map(projectDashPkg), yarnClaims: raw.yarnClaims.map(projectYarnClaim),
+      recentCompletedStockQc: pickList(raw.recentCompletedStockQc, "packageId title qty approvedAt"),
     };
   }),
   "weaver.saveBankCard": withWeaver(async ({ ctx, now, bankCryptoSecret }, p, u) => pick(await supply.bindWeaverBankCard(ctx.db, { weaverId: u._id, realName: reqS(p, "realName", 64), bankName: reqS(p, "bankName", 64), bankCardNo: reqS(p, "bankCardNo", 32), bankCryptoSecret: bankCryptoSecret ?? "", nowUtcMs: now }), "weaverId realName bankName bankCardLast4 bankCardMasked verifyLevel")),

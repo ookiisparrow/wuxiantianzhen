@@ -13,6 +13,7 @@ export type FormattedPackage = {
   isReadyStockReuse: boolean; bagQrCode: string; bagShortDisplay: string; shipmentStatus: string; boundTrackingNo: string; trackingLast4: string;
   expectedPickupText: string; courierName: string; courierPhone: string; reshipRequested: boolean; earlyRefundPending: boolean; pendingStockQc: boolean; isStallPrompted: boolean;
   photoManualCheck: boolean;
+  stockQcReviewStatus?: "pending" | "needs_admin" | "rejected";
   aftersaleState: string; aftersaleNoticeText: string; isFrozen: boolean; hasRejectionHint: boolean; rejectTagsText: string; rejectReasonText: string; rejectBannerText: string;
   labelVerified: boolean; buyerProvince: string; buyerCity: string; title: string; totalQty: number; craftFen: number;
   craftYuan: string; craftYuanShort: string; colorDots: YarnColorMeta[]; yarnNamesText: string; dueText: string;
@@ -141,8 +142,12 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
   const title = items.length > 1
     ? items.map((it) => `${it.skuName || it.skuCode || "手工挂件"}${Number(it.qty || 1) > 1 ? `×${it.qty}` : ""}`).join(" + ")
     : items[0]?.skuName || items[0]?.skuCode || "手工挂件";
-  const rejectTagsText = (p.latestRejectPartTags || []).map((t) => String(t || "").trim()).filter(Boolean).join("、");
-  const rejectReasonText = String(p.latestRejectReason || "").trim();
+  const isPendingStockQc = p.status === "cancelled_made" && Boolean(p.pendingStockQcAt);
+  const stockQcReviewStatus = isPendingStockQc ? p.stockQcReviewStatus : undefined;
+  const rawRejectTags = isPendingStockQc ? (p.stockQcRejectPartTags || p.latestRejectPartTags || []) : (p.latestRejectPartTags || []);
+  const rawRejectReason = isPendingStockQc ? (p.stockQcRejectReason ?? p.latestRejectReason ?? "") : (p.latestRejectReason || "");
+  const rejectTagsText = rawRejectTags.map((t) => String(t || "").trim()).filter(Boolean).join("、");
+  const rejectReasonText = String(rawRejectReason || "").trim();
   const totalQty = items.reduce((s, it) => s + Number(it.qty || 1), 0);
   const craftFen = items.reduce((s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1), 0);
   const seen = new Set<string>(), colorDots: YarnColorMeta[] = [];
@@ -153,11 +158,23 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
   const channel: "mp_wechat" | "douyin_online" = p.channel === "douyin_online" ? "douyin_online" : "mp_wechat";
   const bagQrCode = String(p.bagQrCode || "").trim(), sp = p.shipmentPreview;
   const boundTrackingNo = String(sp?.trackingNo || "").trim(), labelVerified = Boolean(sp?.labelVerifiedAt);
-  const photoManualCheck = Boolean(p.status === "photo_review" && p.photoManualCheck);
+  const photoManualCheck = Boolean(
+    (p.status === "photo_review" && p.photoManualCheck)
+    || (isPendingStockQc && (stockQcReviewStatus === "needs_admin" || p.photoManualCheck)),
+  );
+  const stockStatusText = !p.pendingStockQcAt
+    ? "已取消"
+    : stockQcReviewStatus === "needs_admin"
+      ? "人工核对中"
+      : stockQcReviewStatus === "pending"
+        ? "照片查看中"
+        : stockQcReviewStatus === "rejected"
+          ? "需调整重拍"
+          : "待交图入成品库";
   const statusMap: Record<string, string> = {
     offered: "待确认", making: p.queueSeq === 1 ? "正在做" : `排在第 ${p.queueSeq || 2} 位`, photo_review: photoManualCheck ? "人工核对中" : "照片查看中",
     awaiting_seal: "照片已通过",
-    cancelled_made: p.pendingStockQcAt ? "待交图入成品库" : "已取消",
+    cancelled_made: stockStatusText,
     ready_to_ship: channel === "douyin_online"
       ? (labelVerified ? "面单已核对" : "等快递上门")
       : String(sp?.status || "") === "pickup_scheduled" ? "已约上门取件"
@@ -178,12 +195,15 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
     courierName: String(sp?.courierName || "").trim(), courierPhone: String(sp?.courierPhone || sp?.stationPhone || "").trim(),
     reshipRequested: Boolean(sp?.reshipRequestedAt), earlyRefundPending: Boolean(p.earlyRefundPendingAt), pendingStockQc: Boolean(p.pendingStockQcAt), isStallPrompted: Boolean(p.stallPromptedAt),
     photoManualCheck,
-    aftersaleState: asState, aftersaleNoticeText, isFrozen, hasRejectionHint: Boolean(rejectTagsText || rejectReasonText),
+    ...(stockQcReviewStatus ? { stockQcReviewStatus } : {}),
+    aftersaleState: asState, aftersaleNoticeText, isFrozen, hasRejectionHint: Boolean(rejectTagsText || rejectReasonText || stockQcReviewStatus === "rejected"),
     rejectTagsText, rejectReasonText, rejectBannerText: formatRejectBannerDetail(rejectTagsText, rejectReasonText), labelVerified, buyerProvince: p.buyerProvince || "", buyerCity: p.buyerCity || "",
     title, totalQty, craftFen, craftYuan: fenToYuanText(craftFen), craftYuanShort: formatShortYuan(craftFen),
     colorDots, yarnNamesText: colorDots.map((c) => c.name).join(" · "), dueText: formatDueDateText(p.dueAt, p.isReadyStockReuse),
     ...(typeof p.offerExpireAt === "number" && Number.isFinite(p.offerExpireAt) ? { offerExpireAt: p.offerExpireAt } : {}),
-    stepIndex: p.status === "photo_review" ? 2 : p.status === "awaiting_seal" || p.status === "ready_to_ship" ? 3 : 1,
+    stepIndex: p.status === "photo_review" || (isPendingStockQc && (stockQcReviewStatus === "pending" || stockQcReviewStatus === "needs_admin"))
+      ? 2
+      : p.status === "awaiting_seal" || p.status === "ready_to_ship" ? 3 : 1,
     statusText: statusMap[p.status] || p.status, isHeadMaking: p.status === "making" && p.queueSeq === 1 && !isFrozen,
   };
 }
