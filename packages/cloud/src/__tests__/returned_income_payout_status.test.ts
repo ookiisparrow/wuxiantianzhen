@@ -199,3 +199,169 @@ test("#359: settled pkg_accrue, paid loss_comp, and prior debits never mark late
   assert.equal(chronRetEntry?.paidCraftFeeFen, asFen(0));
   assert.equal(chronRetEntry?.returnPayoutStage, "advance_unpaid");
 });
+
+test("#378: pendingConfirmFen and monthEarnedFen never truncate past 200 normal signed/settled packages while incomeEntries stays capped at 12", async () => {
+  const prevMonthTs = Date.parse("2026-11-15T12:00:00+08:00");
+  const monthStartDay = Date.parse("2026-12-02T10:00:00+08:00");
+  const now = Date.parse("2026-12-25T18:00:00+08:00");
+  const h = createHarness({ now });
+  await seedCatalog(h.db, { now: prevMonthTs, products: true });
+  const weaver = mkWeaver("usr_w_378_norm", {
+    weaverNo: "ZJ26378",
+    pool: "live",
+    doudianAddrSyncState: "synced",
+    weaverOpenid: "oid_w_378_norm",
+  });
+  const items: Array<readonly [typeof COLLECTIONS.USERS | typeof COLLECTIONS.ORDER_PACKAGES | typeof COLLECTIONS.SHIPMENTS, unknown]> = [
+    [COLLECTIONS.USERS, weaver],
+    // Prior-month signed package (still pending confirmation, must count in pendingConfirmFen only)
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_378_prev_signed", {
+      channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+      status: "signed", shippedAt: prevMonthTs - DAY_MS, signedAt: prevMonthTs,
+      settleEligibleAt: now + DAY_MS, updatedAt: prevMonthTs,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_378_prev_signed", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: prevMonthTs - DAY_MS })],
+    // Prior-month signed package settled in current month (must NOT count in current monthEarnedFen)
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_378_prev_settled", {
+      channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+      status: "settled", shippedAt: prevMonthTs - DAY_MS, signedAt: prevMonthTs,
+      settleEligibleAt: prevMonthTs + 7 * DAY_MS, updatedAt: monthStartDay + 1000,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_378_prev_settled", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: prevMonthTs - DAY_MS })],
+    // Current-month signed package whose updatedAt < monthStart (updatedAt < signedAt boundary)
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_378_skew_signed", {
+      channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+      status: "signed", shippedAt: prevMonthTs, signedAt: monthStartDay + 500,
+      settleEligibleAt: now + DAY_MS, updatedAt: prevMonthTs + 1000,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_378_skew_signed", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: prevMonthTs })],
+  ];
+
+  // 120 current-month signed packages (older updatedAt so they fall behind 110 newer settled packages)
+  for (let i = 0; i < 120; i++) {
+    const pid = `pkg_378_signed_${String(i).padStart(3, "0")}`;
+    const ts = monthStartDay + (i + 1) * 60_000;
+    items.push(
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+        status: "signed", shippedAt: ts - DAY_MS, signedAt: ts,
+        settleEligibleAt: ts + 7 * DAY_MS, updatedAt: ts,
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: ts - DAY_MS })],
+    );
+  }
+  // 110 current-month settled packages (newer updatedAt)
+  for (let i = 0; i < 110; i++) {
+    const pid = `pkg_378_settled_${String(i).padStart(3, "0")}`;
+    const ts = monthStartDay + 200 * 60_000 + (i + 1) * 60_000;
+    items.push(
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+        status: "settled", shippedAt: ts - DAY_MS, signedAt: ts,
+        settleEligibleAt: ts + 7 * DAY_MS, updatedAt: ts + 10_000,
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: ts - DAY_MS })],
+    );
+  }
+  await putMany(h.db, items as Parameters<typeof putMany>[1]);
+
+  const dash = await h.weaver<WeaverDashboardResponse>("oid_w_378_norm", "weaver.dashboard", {}, now);
+  assert.equal(dash.account.pendingConfirmFen, asFen(122 * 2800), "pendingConfirmFen must sum all 122 signed packages without 200-row truncation");
+  assert.equal(dash.account.monthEarnedFen, asFen(231 * 2800), "monthEarnedFen must sum all 231 current-month packages without 200-row truncation");
+  assert.equal(dash.incomeEntries.length, 12, "incomeEntries display cap must remain 12");
+  assert.equal(dash.incomeEntries[0]?.packageId, "pkg_378_settled_109");
+  assert.equal(dash.incomeEntries[11]?.packageId, "pkg_378_settled_098");
+});
+
+test("#378: old returned package behind >205 newer packages still counts current-month return_resale_balance in monthEarnedFen and top-12 incomeEntries", async () => {
+  const prevMonthTs = Date.parse("2026-11-10T10:00:00+08:00");
+  const monthStartDay = Date.parse("2026-12-02T10:00:00+08:00");
+  const now = Date.parse("2026-12-25T18:00:00+08:00");
+  const h = createHarness({ now: prevMonthTs });
+  await seedCatalog(h.db, { now: prevMonthTs, products: true });
+  const weaver = mkWeaver("usr_w_378_ret", {
+    weaverNo: "ZJ26377",
+    pool: "live",
+    doudianAddrSyncState: "synced",
+    weaverOpenid: "oid_w_378_ret",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, weaver],
+    [COLLECTIONS.ORDERS, mkOrder("ord_378_old_ret_top", { channel: "douyin_online", externalOrderId: "DY_378_OLD_RET_TOP", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_378_old_ret_top", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_378_old_ret_top"], externalOrderIds: ["DY_378_OLD_RET_TOP"],
+      assignedWeaverId: weaver._id, status: "shipped", shippedAt: prevMonthTs, updatedAt: prevMonthTs,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_378_old_ret_top", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "YT_378_OLD_TOP" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_378_old_ret_early", { channel: "douyin_online", externalOrderId: "DY_378_OLD_RET_EARLY", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_378_old_ret_early", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_378_old_ret_early"], externalOrderIds: ["DY_378_OLD_RET_EARLY"],
+      assignedWeaverId: weaver._id, status: "shipped", shippedAt: prevMonthTs, updatedAt: prevMonthTs,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_378_old_ret_early", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "YT_378_OLD_EARLY" })],
+  ]);
+
+  await bindWeaverBankCard(h.db, {
+    weaverId: weaver._id, realName: "林芳退", bankName: "招商银行杭州分行",
+    bankCardNo: "6214830099887788", bankCryptoSecret: TEST_BANK_KEY, nowUtcMs: prevMonthTs,
+  });
+
+  // Both returned packages signed & returned at station in previous month (advance = 1400 fen each)
+  await confirmPackageSigned(h.db, { packageId: "pkg_378_old_ret_top", signedAtMs: prevMonthTs + DAY_MS, now: prevMonthTs + DAY_MS });
+  await confirmPackageSigned(h.db, { packageId: "pkg_378_old_ret_early", signedAtMs: prevMonthTs + DAY_MS, now: prevMonthTs + DAY_MS });
+  const retTop = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_378_old_ret_top", adminUserId: "usr_admin", nowUtcMs: prevMonthTs + 2 * DAY_MS });
+  const retEarly = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_378_old_ret_early", adminUserId: "usr_admin", nowUtcMs: prevMonthTs + 2 * DAY_MS + 1000 });
+
+  // Pay out previous month's advances (2800 fen total)
+  const prevBatch = await createSettlementBatchAndExportBankCsv(h.db, prevMonthTs + 3 * DAY_MS, TEST_BANK_KEY);
+  await confirmSettlementBatchPaid(h.db, asSettlementBatchId(prevBatch.batchId), prevMonthTs + 3 * DAY_MS + 1000);
+
+  // One old returned package gets resale balance early in current month (will be pushed below top 12 by newer packages)
+  await completeReturnStationResale(h.db, {
+    refundId: retEarly.refund._id, adminUserId: "usr_admin",
+    resaleOrderId: "DY_378_RS_EARLY", resalePriceFen: 5800, nowUtcMs: monthStartDay,
+  });
+
+  // 206 newer settled packages in current month push both old returned packages past the top-200 updatedAt window
+  const newerItems: Array<readonly [typeof COLLECTIONS.ORDER_PACKAGES | typeof COLLECTIONS.SHIPMENTS, unknown]> = [];
+  for (let i = 0; i < 206; i++) {
+    const pid = `pkg_378_new_${String(i).padStart(3, "0")}`;
+    const ts = monthStartDay + (i + 1) * 60_000;
+    newerItems.push(
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+        status: "settled", shippedAt: ts - DAY_MS, signedAt: ts,
+        settleEligibleAt: ts + 7 * DAY_MS, updatedAt: ts + 5000,
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: ts - DAY_MS })],
+    );
+  }
+  newerItems.push(
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_378_ret_uncomp", {
+      channel: "douyin_online", poolTarget: "live", assignedWeaverId: weaver._id,
+      status: "returned", updatedAt: now - 1000,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_378_ret_uncomp", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: monthStartDay })],
+  );
+  await putMany(h.db, newerItems as Parameters<typeof putMany>[1]);
+
+  // The other old returned package gets resale balance at the latest timestamp (must rank #1 in incomeEntries)
+  await completeReturnStationResale(h.db, {
+    refundId: retTop.refund._id, adminUserId: "usr_admin",
+    resaleOrderId: "DY_378_RS_TOP", resalePriceFen: 5800, nowUtcMs: now - 10_000,
+  });
+
+  const dash = await h.weaver<WeaverDashboardResponse>("oid_w_378_ret", "weaver.dashboard", {}, now);
+  assert.equal(
+    dash.account.monthEarnedFen,
+    asFen(206 * 2800 + 1400 + 1400),
+    "monthEarnedFen must include all 206 newer packages plus both current-month return_resale_balance credits (excluding prior-month advances)",
+  );
+  assert.equal(dash.incomeEntries.length, 12, "incomeEntries display cap must remain 12");
+  assert.equal(dash.incomeEntries[0]?.packageId, "pkg_378_old_ret_top", "recently resold old returned package must appear at top of incomeEntries");
+  assert.equal(dash.incomeEntries[0]?.status, "returned");
+  assert.equal(dash.incomeEntries[0]?.craftFeeFen, asFen(2800));
+  assert.equal(dash.incomeEntries[0]?.paidCraftFeeFen, asFen(1400));
+  assert.equal(dash.incomeEntries[0]?.returnPayoutStage, "partial_paid");
+  assert.equal(dash.incomeEntries[1]?.packageId, "pkg_378_new_205");
+});

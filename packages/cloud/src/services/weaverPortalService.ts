@@ -1,11 +1,11 @@
-import { AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, asPhotoReviewId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, asPackageId, asPhotoReviewId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
 import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RefundDoc, RegionCode, ShipmentDoc, ShippingMode, UserDoc, UserId, WeaverDashboardFunnelView, WeaverIncomeEntryView, WeaverReturnPayoutStage, WeaverStarterKitView, YarnCatalogDoc, YarnClaimDoc, YarnClaimId } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress, saveUserAddressNormalized } from "../kit/address.ts";
 import { getDefaultSampleWarehouseAddress, getTypedConfig, type KnownSystemConfigMap, type WarehouseAddressValue } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds } from "../kit/db.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
-import { dispatchOfferId, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, recruitFunnelId, shipmentId, weaverAccountId } from "../kit/ids.ts";
+import { dispatchOfferId, recruitFunnelId, shipmentId, weaverAccountId } from "../kit/ids.ts";
 import { hasActiveAftersaleFreeze, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 
@@ -28,6 +28,10 @@ export interface WeaverDashboardRawData {
   baseYarns: YarnCatalogDoc[]; packages: WeaverDashboardRawPackage[]; yarnClaims: YarnClaimDoc[];
 }
 const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500), DEFAULT_YARN_SHIP_FEE_FEN: Fen = asFen(250), FALLBACK_SKEIN_UNIT_FEN = 500;
+const WEAVER_ACTIVE_AND_SIGNED_STATUSES = [...PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE, "cancelled_made", "signed"] as const;
+const WEAVER_PRE_SHIP_ACTIVE_SET: ReadonlySet<OrderPackageDoc["status"]> = new Set(PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE);
+const WEAVER_POST_SIGNED_INCOME_STATUSES = ["settled_ready", "settled", "lost_compensated"] as const;
+const WEAVER_INCOME_DISPLAY_LIMIT = 12;
 const sumCraft = (list: readonly OrderPackageDoc[]): Fen => list.reduce((s, p) => addFen(s, sumPackageCraftFen(p)), ZERO_FEN);
 function sumLedgerPayableCredit(entry: LedgerEntryDoc | undefined, weaverId: string): number {
   if (!entry) return 0;
@@ -159,15 +163,33 @@ export async function loadWeaverDashboardData(
   defaultSkeinUnitFen = FALLBACK_SKEIN_UNIT_FEN,
 ): Promise<WeaverDashboardRawData> {
   const { startUtcMs: monthStart, endUtcMs: nextMonthStart } = cstMonthBounds(now);
-  const [account, funnel, rawPackages, keptStockPkgs, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, allIncomePkgs] = await Promise.all([
+  const [
+    account, funnel, activeAndSignedPkgs, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress,
+    monthPostSignedPkgs, payeeLedgers, subLedgers,
+  ] = await Promise.all([
     db.get(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)), db.get(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
-    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE } }),
-    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: "cancelled_made" }, (p) => Boolean(p.pendingStockQcAt)),
+    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: WEAVER_ACTIVE_AND_SIGNED_STATUSES } }),
     db.findWhere(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 }),
     db.findWhere(COLLECTIONS.YARN_CATALOG, { status: "active" }),
     getSkeinUnitFen(db, defaultSkeinUnitFen), readInt(db, "yarn", "minShipSkeins", 3, 1, 100), resolveDefaultWeaverSendAddress(db, u),
-    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_INCOME_HISTORY } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 200 }),
+    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: WEAVER_POST_SIGNED_INCOME_STATUSES }, updatedAt: { $gte: monthStart } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" } }),
+    db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { payeeId: u._id }),
+    db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { subAccountIds: u._id }),
   ]);
+  const rawPackages: OrderPackageDoc[] = [], keptStockPkgs: OrderPackageDoc[] = [], allSignedPkgs: OrderPackageDoc[] = [];
+  for (const p of activeAndSignedPkgs) {
+    if (p.status === "signed") allSignedPkgs.push(p);
+    else if (p.status === "cancelled_made") { if (p.pendingStockQcAt) keptStockPkgs.push(p); }
+    else if (WEAVER_PRE_SHIP_ACTIVE_SET.has(p.status)) rawPackages.push(p);
+  }
+  const recentPostSignedPkgs = monthPostSignedPkgs.length >= WEAVER_INCOME_DISPLAY_LIMIT
+    ? monthPostSignedPkgs.slice(0, WEAVER_INCOME_DISPLAY_LIMIT)
+    : await db.findWhere(
+        COLLECTIONS.ORDER_PACKAGES,
+        { assignedWeaverId: u._id, status: { $in: WEAVER_POST_SIGNED_INCOME_STATUSES } },
+        undefined,
+        { orderBy: { field: "updatedAt", direction: "desc" }, limit: WEAVER_INCOME_DISPLAY_LIMIT },
+      );
   let packages = [...rawPackages, ...keptStockPkgs];
   const makingPkgs = packages.filter((p) => p.status === "making"), activeMakingPkgs = makingPkgs.filter((p) => !hasActiveAftersaleFreeze(p)), headMaking = makingPkgs.find((p) => p.queueSeq === 1);
   const hasUnsealedHead = packages.some((p) => (p.status === "photo_review" || p.status === "awaiting_seal") && !hasActiveAftersaleFreeze(p));
@@ -205,81 +227,101 @@ export async function loadWeaverDashboardData(
       ...(rej?.rejectReason ? { latestRejectReason: rej.rejectReason } : {}),
     };
   });
-  const returnedPkgIds = allIncomePkgs.filter((p) => p.status === "returned").map((p) => p._id);
-  const [returnLedgerMap, payeeLedgers, subLedgers, returnRefunds] = returnedPkgIds.length > 0
-    ? await Promise.all([
-        getManyByIds<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, returnedPkgIds.flatMap((pid) => [ledgerKeyReturnAdvance(pid), ledgerKeyReturnResaleBalance(pid)])),
-        findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "payeeId", [u._id]),
-        findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "subAccountIds", [u._id]),
-        findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "packageId", returnedPkgIds),
-      ])
-    : [new Map<string, LedgerEntryDoc>(), [] as LedgerEntryDoc[], [] as LedgerEntryDoc[], [] as RefundDoc[]];
   const dedupWeaverLedgers = new Map<string, LedgerEntryDoc>();
-  for (const e of [...returnLedgerMap.values(), ...payeeLedgers, ...subLedgers]) dedupWeaverLedgers.set(e._id, e);
-  const pkgStatusById = new Map<string, OrderPackageDoc["status"]>(allIncomePkgs.map((p) => [p._id, p.status]));
-  const paidByReturnPkg = returnedPkgIds.length > 0
-    ? allocateReturnedPayablePaidFen(dedupWeaverLedgers.values(), u._id, pkgStatusById)
-    : new Map<string, number>();
-  const refundByPkgId = new Map<string, RefundDoc>();
-  for (const rf of returnRefunds) {
-    if (rf.trigger === "buyer_return_7d" && !refundByPkgId.has(rf.packageId)) refundByPkgId.set(rf.packageId, rf);
+  for (const e of [...payeeLedgers, ...subLedgers]) dedupWeaverLedgers.set(e._id, e);
+  const returnLedgerAggByPkgId = new Map<string, { totalFen: number; monthFen: number; hasResaleBalance: boolean; latestAt: number }>();
+  for (const entry of dedupWeaverLedgers.values()) {
+    if ((entry.eventType !== "return_advance" && entry.eventType !== "return_resale_balance") || !entry.bizId) continue;
+    const credit = sumLedgerPayableCredit(entry, u._id);
+    if (credit <= 0) continue;
+    const cur = returnLedgerAggByPkgId.get(entry.bizId) ?? { totalFen: 0, monthFen: 0, hasResaleBalance: false, latestAt: 0 };
+    cur.totalFen += credit;
+    if (entry.createdAt >= monthStart && entry.createdAt < nextMonthStart) cur.monthFen += credit;
+    if (entry.eventType === "return_resale_balance") cur.hasResaleBalance = true;
+    if (entry.createdAt > cur.latestAt) cur.latestAt = entry.createdAt;
+    returnLedgerAggByPkgId.set(entry.bizId, cur);
   }
-  const returnedCraftByPkgId = new Map<string, { totalFen: Fen; paidFen: Fen; stage: WeaverReturnPayoutStage; monthFen: Fen; latestAt: number }>();
-  for (const pid of returnedPkgIds) {
-    const advEntry = returnLedgerMap.get(ledgerKeyReturnAdvance(pid));
-    const balEntry = returnLedgerMap.get(ledgerKeyReturnResaleBalance(pid));
-    const advFen = sumLedgerPayableCredit(advEntry, u._id);
-    const balFen = sumLedgerPayableCredit(balEntry, u._id);
-    const total = advFen + balFen;
-    if (total <= 0) continue;
-    let monthTotal = 0;
-    if (advEntry && advFen > 0 && advEntry.createdAt >= monthStart && advEntry.createdAt < nextMonthStart) monthTotal += advFen;
-    if (balEntry && balFen > 0 && balEntry.createdAt >= monthStart && balEntry.createdAt < nextMonthStart) monthTotal += balFen;
-    const latestAt = Math.max(advEntry?.createdAt ?? 0, balEntry?.createdAt ?? 0);
-    const paid = Math.min(total, paidByReturnPkg.get(pid) ?? 0);
-    const rf = refundByPkgId.get(pid);
-    const stage: WeaverReturnPayoutStage = total > 0 && paid >= total
-      ? "settled"
-      : paid > 0
-        ? "partial_paid"
-        : balFen > 0 || rf?.returnStationStatus === "resold"
-          ? "resale_unpaid"
-          : "advance_unpaid";
-    returnedCraftByPkgId.set(pid, { totalFen: asFen(total), paidFen: asFen(paid), stage, monthFen: asFen(monthTotal), latestAt });
+  const recentReturnPkgIds = [...returnLedgerAggByPkgId.entries()]
+    .sort((a, b) => b[1].latestAt - a[1].latestAt || a[0].localeCompare(b[0]))
+    .slice(0, WEAVER_INCOME_DISPLAY_LIMIT)
+    .map(([pid]) => asPackageId(pid));
+  const targetReturnPkgIds = [...new Set<PackageId>([
+    ...recentReturnPkgIds,
+    ...[...returnLedgerAggByPkgId.entries()].filter(([, agg]) => agg.monthFen > 0).map(([pid]) => asPackageId(pid)),
+  ])];
+  const targetReturnPkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, targetReturnPkgIds);
+  const validReturnPkgs: OrderPackageDoc[] = [];
+  for (const pkg of targetReturnPkgMap.values()) {
+    if (pkg.status === "returned" && pkg.assignedWeaverId === u._id) validReturnPkgs.push(pkg);
   }
-  const signedPkgs = allIncomePkgs.filter((p) => p.status === "signed");
+  const nonReturnMonthById = new Map<string, OrderPackageDoc>();
+  for (const p of [...monthPostSignedPkgs, ...allSignedPkgs, ...recentPostSignedPkgs]) nonReturnMonthById.set(p._id, p);
   let monthEarnedFen: Fen = ZERO_FEN;
-  for (const p of allIncomePkgs) {
-    if (p.status === "returned") {
-      const retInfo = returnedCraftByPkgId.get(p._id);
-      if (retInfo && retInfo.monthFen > 0) monthEarnedFen = addFen(monthEarnedFen, retInfo.monthFen);
-      continue;
-    }
+  for (const p of nonReturnMonthById.values()) {
     const ts = p.signedAt ?? p.updatedAt;
     if (ts >= monthStart && ts < nextMonthStart) monthEarnedFen = addFen(monthEarnedFen, sumPackageCraftFen(p));
   }
-  const incomeEntries = [...allIncomePkgs]
-    .filter((p) => p.status === "signed" || p.status === "settled_ready" || p.status === "settled" || p.status === "lost_compensated" || (p.status === "returned" && returnedCraftByPkgId.has(p._id)))
-    .sort((a, b) => {
-      const aTs = a.status === "returned" ? Math.max(a.updatedAt, returnedCraftByPkgId.get(a._id)?.latestAt ?? 0) : a.updatedAt;
-      const bTs = b.status === "returned" ? Math.max(b.updatedAt, returnedCraftByPkgId.get(b._id)?.latestAt ?? 0) : b.updatedAt;
-      return bTs - aTs;
-    })
-    .slice(0, 12)
-    .map((p) => {
-      const retInfo = p.status === "returned" ? returnedCraftByPkgId.get(p._id) : undefined;
-      return {
-        packageId: p._id,
-        title: p.itemsSnapshot[0]?.skuName || p.itemsSnapshot[0]?.skuCode || "手工挂件",
-        qty: p.itemsSnapshot.reduce((s, it) => s + it.qty, 0),
-        craftFeeFen: retInfo ? retInfo.totalFen : sumPackageCraftFen(p),
-        ...(retInfo ? { paidCraftFeeFen: retInfo.paidFen, returnPayoutStage: retInfo.stage } : {}),
-        status: p.status,
-        signedAt: p.signedAt,
-        settleEligibleAt: p.settleEligibleAt,
-        updatedAt: p.updatedAt,
-      };
-    });
+  for (const p of validReturnPkgs) {
+    const agg = returnLedgerAggByPkgId.get(p._id);
+    if (agg && agg.monthFen > 0) monthEarnedFen = addFen(monthEarnedFen, asFen(agg.monthFen));
+  }
+  const incomeCandidateById = new Map<string, OrderPackageDoc>();
+  for (const p of [...recentPostSignedPkgs, ...allSignedPkgs, ...validReturnPkgs]) incomeCandidateById.set(p._id, p);
+  const effectiveIncomeTs = (p: OrderPackageDoc): number =>
+    p.status === "returned" ? Math.max(p.updatedAt, returnLedgerAggByPkgId.get(p._id)?.latestAt ?? 0) : p.updatedAt;
+  const topIncomePkgs = [...incomeCandidateById.values()]
+    .sort((a, b) => effectiveIncomeTs(b) - effectiveIncomeTs(a) || a._id.localeCompare(b._id))
+    .slice(0, WEAVER_INCOME_DISPLAY_LIMIT);
+  const topReturnedIds = topIncomePkgs.filter((p) => p.status === "returned").map((p) => p._id);
+  const refundByPkgId = new Map<string, RefundDoc>();
+  let paidByReturnPkg = new Map<string, number>();
+  if (topReturnedIds.length > 0) {
+    const pkgStatusById = new Map<string, OrderPackageDoc["status"]>();
+    for (const p of nonReturnMonthById.values()) pkgStatusById.set(p._id, p.status);
+    for (const p of validReturnPkgs) pkgStatusById.set(p._id, p.status);
+    const missingNormalIds: PackageId[] = [];
+    for (const e of dedupWeaverLedgers.values()) {
+      if ((e.eventType === "pkg_accrue" || e.eventType === "loss_comp") && e.bizId && !pkgStatusById.has(e.bizId)) {
+        missingNormalIds.push(asPackageId(e.bizId));
+      }
+    }
+    const [extraPkgMap, returnRefunds] = await Promise.all([
+      missingNormalIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, missingNormalIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
+      findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "packageId", topReturnedIds),
+    ]);
+    for (const p of extraPkgMap.values()) pkgStatusById.set(p._id, p.status);
+    for (const rf of returnRefunds) {
+      if (rf.trigger === "buyer_return_7d" && !refundByPkgId.has(rf.packageId)) refundByPkgId.set(rf.packageId, rf);
+    }
+    paidByReturnPkg = allocateReturnedPayablePaidFen(dedupWeaverLedgers.values(), u._id, pkgStatusById);
+  }
+  const incomeEntries = topIncomePkgs.map((p) => {
+    const agg = p.status === "returned" ? returnLedgerAggByPkgId.get(p._id) : undefined;
+    let retFields: { paidCraftFeeFen: Fen; returnPayoutStage: WeaverReturnPayoutStage } | undefined;
+    if (agg) {
+      const paid = Math.min(agg.totalFen, paidByReturnPkg.get(p._id) ?? 0);
+      const rf = refundByPkgId.get(p._id);
+      const stage: WeaverReturnPayoutStage = agg.totalFen > 0 && paid >= agg.totalFen
+        ? "settled"
+        : paid > 0
+          ? "partial_paid"
+          : agg.hasResaleBalance || rf?.returnStationStatus === "resold"
+            ? "resale_unpaid"
+            : "advance_unpaid";
+      retFields = { paidCraftFeeFen: asFen(paid), returnPayoutStage: stage };
+    }
+    return {
+      packageId: p._id,
+      title: p.itemsSnapshot[0]?.skuName || p.itemsSnapshot[0]?.skuCode || "手工挂件",
+      qty: p.itemsSnapshot.reduce((s, it) => s + it.qty, 0),
+      craftFeeFen: agg ? asFen(agg.totalFen) : sumPackageCraftFen(p),
+      ...(retFields ?? {}),
+      status: p.status,
+      signedAt: p.signedAt,
+      settleEligibleAt: p.settleEligibleAt,
+      updatedAt: p.updatedAt,
+    };
+  });
   const portfolioRejected = Boolean(portfolioRev?.status === "rejected" || funnel?.portfolioRejected), portfolioRejectReason = portfolioRev?.rejectReason ?? funnel?.portfolioRejectReason, trialReviewStatus = trialRev?.status ?? null, trialRejected = trialReviewStatus === "rejected";
   return {
     defaultAddress: defaultAddress ?? null,
@@ -291,7 +333,7 @@ export async function loadWeaverDashboardData(
       samplePickupWindow: funnel.samplePickupWindow, samplePickupCode: funnel.samplePickupCode, sampleShippedAt: funnel.sampleShippedAt, sampleWarehouse,
       ...(funnel.cooldownUntil !== undefined ? { cooldownUntil: funnel.cooldownUntil } : {}), canReapply: funnel.stage === "rejected" && (!funnel.cooldownUntil || now >= funnel.cooldownUntil),
     } : null,
-    account: { payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN, pendingConfirmFen: sumCraft(signedPkgs), monthEarnedFen }, incomeEntries,
+    account: { payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN, pendingConfirmFen: sumCraft(allSignedPkgs), monthEarnedFen }, incomeEntries,
     starterKit: funnel?.starterKitStatus ? { status: funnel.starterKitStatus, trackingNo: funnel.starterKitTrackingNo, carrier: funnel.starterKitCarrier, shippedAt: funnel.starterKitShippedAt, receivedAt: funnel.starterKitReceivedAt } : null,
     yarnSummary: { redeemableSkeins: computeSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen), minShipSkeins, savedYarnDraft: u.savedYarnDraft ?? {} },
     baseYarns, packages: packagesForClient, yarnClaims,
