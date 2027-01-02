@@ -888,17 +888,10 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
     git(["init", "-q"]);
     git(["config", "user.email", "test@wxtz.local"]);
     git(["config", "user.name", "wxtz-test"]);
-    for (const rel of [
-      "packages/shared/src/index.ts",
-      "packages/cloud/src/index.ts",
-      "packages/workstation/src/index.ts",
-      "packages/admin/src/index.js",
-      "packages/mp-weaver/app.ts",
-      ...VALIDATOR_HASH_FILES,
-    ]) {
+    for (const rel of ["packages/shared/src/index.ts", "packages/cloud/src/index.ts", "packages/workstation/src/index.ts", "packages/admin/src/index.js", "packages/mp-weaver/app.ts", ...VALIDATOR_HASH_FILES]) {
       const abs = path.join(tmpRepo, rel);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, `export const v = 1;\n`, "utf8");
+      fs.writeFileSync(abs, "export const v = 1;\n", "utf8");
     }
     git(["add", "."]);
     git(["commit", "-q", "-m", "chore: seed"]);
@@ -907,8 +900,11 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
 
     const p0Local = makeMinimalValidReceipt(tmpRepo, "P0-single-order", { receiptKind: "local" });
     const p0Milestone = makeMinimalValidReceipt(tmpRepo, "P0-single-order", { receiptKind: "milestone" });
-
     const p3LocalPath = localReceiptPath(tmpRepo, "P3-real-store-wave1");
+    const p3MilestonePath = milestoneReceiptPath(tmpRepo, "P3-real-store-wave1");
+    const p0LocalPath = localReceiptPath(tmpRepo, "P0-single-order");
+    const p0MilestonePath = milestoneReceiptPath(tmpRepo, "P0-single-order");
+
     writeJson(p3LocalPath, p0Local);
     const p3LocalEval = evaluateScenarioStatus(tmpRepo, "P3-real-store-wave1", liveClean);
     assert.equal(p3LocalEval.status, "blocked");
@@ -917,7 +913,6 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
     assert.notEqual(evaluateAllScenarios(tmpRepo).scenarios.find((s) => s.scenarioId === "P3-real-store-wave1")?.status, "verified");
     fs.rmSync(p3LocalPath);
 
-    const p3MilestonePath = milestoneReceiptPath(tmpRepo, "P3-real-store-wave1");
     writeJson(p3MilestonePath, p0Milestone);
     const p3MilestoneEval = evaluateScenarioStatus(tmpRepo, "P3-real-store-wave1", liveClean);
     assert.equal(p3MilestoneEval.status, "blocked");
@@ -926,8 +921,6 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
     assert.throws(() => verifyCommittedReceipts(tmpRepo), /must match scenarioId/);
     fs.rmSync(p3MilestonePath);
 
-    const p0LocalPath = localReceiptPath(tmpRepo, "P0-single-order");
-    const p0MilestonePath = milestoneReceiptPath(tmpRepo, "P0-single-order");
     writeJson(p0LocalPath, p0Milestone);
     const swappedLocalEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
     assert.equal(swappedLocalEval.status, "blocked");
@@ -945,12 +938,8 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
 
     fs.writeFileSync(path.join(tmpRun, "cloud.log"), "ok\n", "utf8");
     const legacyDirtySummary = {
-      ok: false,
-      verdict: "失败",
-      gitHead: liveClean.gitHead,
-      watchedWorktreeClean: false,
-      runId: "run-legacy-dirty-no-hash",
-      externalOrderId: "6926123287248621582",
+      ok: false, verdict: "失败", gitHead: liveClean.gitHead, watchedWorktreeClean: false,
+      runId: "run-legacy-dirty-no-hash", externalOrderId: "6926123287248621582",
       failureDetail: { failedStep: "1　进单", error: "simulated" },
       steps: [{ step: "1　进单", verdict: "失败", evidence: "cloud.log" }],
     };
@@ -959,21 +948,12 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
       () => recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun, commitMilestone: true }),
       /ARTIFACT_DIRTY_RUN_FOR_MILESTONE/,
     );
-
-    const recordedDirtyLocal = await recordRunFromDirectory({
-      repoRoot: tmpRepo,
-      scenarioId: "P0-single-order",
-      runDir: tmpRun,
-      commitMilestone: false,
-    });
+    const recordedDirtyLocal = await recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun, commitMilestone: false });
     assert.equal(recordedDirtyLocal.receipt.watchedWorktreeClean, false);
     assert.equal(JSON.parse(fs.readFileSync(recordedDirtyLocal.localPath, "utf8")).watchedWorktreeClean, false);
     fs.rmSync(p0LocalPath);
 
-    const dirtyLocalPass = makeMinimalValidReceipt(tmpRepo, "P0-single-order", {
-      receiptKind: "local",
-      watchedWorktreeClean: false,
-    });
+    const dirtyLocalPass = makeMinimalValidReceipt(tmpRepo, "P0-single-order", { receiptKind: "local", watchedWorktreeClean: false });
     assert.equal(validateReceiptIntegrity(dirtyLocalPass, "dirty-local-pass").watchedWorktreeClean, false);
     writeJson(p0LocalPath, dirtyLocalPass);
     const dirtyLocalEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
@@ -981,16 +961,48 @@ test("receipt identity binding blocks P0->P3 spoofing, swapped receiptKind, lega
     assert.match(dirtyLocalEval.detail, /receipt_recorded_on_dirty_worktree/);
     fs.rmSync(p0LocalPath);
 
-    const dirtyMilestonePass = makeMinimalValidReceipt(tmpRepo, "P0-single-order", {
-      receiptKind: "milestone",
-      watchedWorktreeClean: false,
-    });
+    const dirtyMilestonePass = makeMinimalValidReceipt(tmpRepo, "P0-single-order", { receiptKind: "milestone", watchedWorktreeClean: false });
     assert.throws(() => validateReceiptIntegrity(dirtyMilestonePass, "dirty-milestone-pass"), /watchedWorktreeClean/);
     writeJson(p0MilestonePath, dirtyMilestonePass);
     assert.throws(() => verifyCommittedReceipts(tmpRepo), /watchedWorktreeClean/);
     const dirtyMilestoneEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
     assert.equal(dirtyMilestoneEval.status, "blocked");
     assert.match(dirtyMilestoneEval.detail, /receipt_integrity_failed.*watchedWorktreeClean/);
+    fs.rmSync(p0MilestonePath);
+
+    const failedMilestone = makeMinimalValidReceipt(tmpRepo, "P0-single-order", {
+      receiptKind: "milestone", outcome: "failed", watchedWorktreeClean: false,
+      failureClass: "product_bug", firstBreakpoint: { stepId: "1　步骤", reason: "boom", issueRef: null },
+    });
+    assert.throws(() => validateReceiptIntegrity(failedMilestone, "failed-milestone"), /milestone receipt must have outcome="passed"/);
+
+    fs.symlinkSync("./missing.json", p0MilestonePath);
+    writeJson(p0LocalPath, p0Local);
+    const symlinkEval = evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean);
+    assert.equal(symlinkEval.status, "blocked");
+    assert.match(symlinkEval.detail, /regular file/);
+    assert.throws(() => verifyCommittedReceipts(tmpRepo), /regular file/);
+    fs.rmSync(p0MilestonePath);
+    fs.rmSync(p0LocalPath);
+
+    const upperCaseMilestonePath = path.join(path.dirname(p0MilestonePath), "P0-single-order.JSON");
+    writeJson(upperCaseMilestonePath, p0Milestone);
+    assert.throws(() => verifyCommittedReceipts(tmpRepo), /must match scenarioId/);
+    assert.equal(evaluateScenarioStatus(tmpRepo, "P0-single-order", liveClean).status, "blocked");
+    fs.rmSync(upperCaseMilestonePath);
+
+    fs.writeFileSync(path.join(tmpRepo, "packages/cloud/src/index.ts"), "export const v = 2;\n", "utf8");
+    const dirtyOnC1 = computeWatchedTreeState(tmpRepo);
+    git(["add", "packages/cloud/src/index.ts"]);
+    git(["commit", "-q", "-m", "feat: commit dirty edit"]);
+    writeJson(path.join(tmpRun, "summary.json"), { ...legacyDirtySummary, gitHead: liveClean.gitHead, watchedTreeHash: dirtyOnC1.watchedTreeHash, watchedWorktreeClean: undefined });
+    const dirtyCommitMismatch = await recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun, commitMilestone: false });
+    assert.equal(dirtyCommitMismatch.receipt.watchedWorktreeClean, false);
+    writeJson(path.join(tmpRun, "summary.json"), { ...legacyDirtySummary, gitHead: liveClean.gitHead, watchedTreeHash: dirtyOnC1.watchedTreeHash, watchedWorktreeClean: true });
+    await assert.rejects(
+      () => recordRunFromDirectory({ repoRoot: tmpRepo, scenarioId: "P0-single-order", runDir: tmpRun, commitMilestone: false }),
+      /ARTIFACT_COMMIT_TREE_MISMATCH/,
+    );
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
     fs.rmSync(tmpRun, { recursive: true, force: true });
